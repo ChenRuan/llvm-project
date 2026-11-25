@@ -1244,15 +1244,6 @@ void EJitOptimizer::runStructFieldPass(
         FAM_.invalidate(F, PA);
       }
   };
-  if (preserveDimensions_) {
-    EJitPreservedFieldPass Pass(registry_, BoundPointers, ctx.fnName, LocalPeriods);
-    Pass.setPreservedDimensions(ctx);
-    Run(Pass);
-    clearAnalyses();
-  } else {
-    EJitStructFieldPass Pass(registry_, BoundPointers, ctx.fnName, LocalPeriods);
-    Run(Pass);
-  }
 }
 
 FunctionPassManager &

@@ -3,6 +3,9 @@
 #include "llvm/ExecutionEngine/EJIT/EJitCompileDriver.h"
 #include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
 #include "EJitCodePoolCounters.h"
+#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
+#include "EJitWorkerVerifier.h"
+#endif
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
@@ -578,6 +581,20 @@ EJitCompileDriver::EJitCompileDriver(const Config &config,
         return static_cast<EJitCompileDriver *>(Ctx)->representativeEntryEnabled(F);
       }, this);
   sharedPool_.setPeriodConstRankingCallback(&sharedPeriodConstRankingThunk, this);
+#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
+  sharedPool_.setWorkerVerifyCallbacks(
+      [](void *Ctx, const EJitCompileRequest &Req, void **Fn) {
+        auto *Driver = static_cast<EJitCompileDriver *>(Ctx);
+        *Fn = Driver->compileNow(Req, /*CollectVerify=*/true);
+        return *Fn != nullptr;
+      },
+      [](void *Ctx, bool Dump) {
+        auto *Driver = static_cast<EJitCompileDriver *>(Ctx);
+        if (Driver->workerVerifier_)
+          Driver->workerVerifier_->idle(Driver->sharedPool_, Dump);
+      },
+      this);
+#endif
   sharedPool_.setWorkerHooks(&EJitCompileDriver::sharedWorkerStart,
                              &EJitCompileDriver::sharedWorkerStop, this);
   // Inject the platform yield so the worker never busy-spins while waiting for
@@ -686,11 +703,21 @@ void EJitCompileDriver::sharedWorkerIdle(void * /*ctx*/, uint32_t ticks) {
 }
 
 bool EJitCompileDriver::sharedOwnerElected(void *ctx) {
-  return static_cast<EJitCompileDriver *>(ctx)->ensureJitEngine();
+  auto *Driver = static_cast<EJitCompileDriver *>(ctx);
+  if (!Driver->ensureJitEngine())
+    return false;
+#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
+  Driver->workerVerifier_ = std::make_unique<EJitWorkerVerifier>();
+#endif
+  return true;
 }
 
 void EJitCompileDriver::sharedOwnerReleased(void *ctx) {
-  static_cast<EJitCompileDriver *>(ctx)->releaseJitEngine();
+  auto *Driver = static_cast<EJitCompileDriver *>(ctx);
+#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
+  Driver->workerVerifier_.reset();
+#endif
+  Driver->releaseJitEngine();
 }
 
 uint64_t EJitCompileDriver::candidateGroupKey(uint32_t funcIndex,
@@ -2215,7 +2242,8 @@ void EJitCompileDriver::registerSymbol(const std::string &name, void *addr) {
 
 void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
                                      bool storeLru,
-                                     const EJitCompileRequest *request) {
+                                     const EJitCompileRequest *request,
+                                     [[maybe_unused]] bool CollectVerify) {
   auto CapturePipelines = make_scope_exit([&] { capturePipelineStats(); });
   const uint32_t Policy = loader_.getVersionPolicy(cacheKey >> 32);
   const bool Representative = representativeEntryEnabled(cacheKey >> 32);
@@ -2322,6 +2350,16 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   ctx.optLevel = config_.optLevel;
   for (unsigned i = 0; i < dimCount; ++i)
     ctx.dimensions.push_back({periodNames[i], dims[i]});
+#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
+  EJitWorkerVerifyCapture VerifyCapture;
+  VerifyCapture.period = EJIT_WORKER_VERIFY_PERIOD;
+  if (CollectVerify && request && workerVerifier_)
+    for (const auto &Dim : ctx.dimensions)
+      if (Dim.periodName == VerifyCapture.period) {
+        ctx.workerVerify = &VerifyCapture;
+        break;
+      }
+#endif
   if (auto Err = applyRequestBoundPointers(request, meta.boundPointerArgIndices, ctx)) {
     const std::string Reason = toString(std::move(Err));
     EJIT_DIAG("compile FAIL key=0x%016lx func=%s: %s", cacheKey,
@@ -2862,6 +2900,11 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   }
 
   void *funcPtr = *addrOrErr;
+#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
+  if (ctx.workerVerify)
+    workerVerifier_->onCompiled(*request, reinterpret_cast<uintptr_t>(funcPtr),
+                                std::move(VerifyCapture));
+#endif
 
   // PGO Tier-1: capture counter addresses for a later Tier-2 synthesis (§5.2).
   // The __profc_*/__profd_* globals were forced External by
@@ -2996,13 +3039,15 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   return funcPtr;
 }
 
-void *EJitCompileDriver::compileNow(const EJitCompileRequest &req) {
+void *EJitCompileDriver::compileNow(const EJitCompileRequest &req,
+                                    bool CollectVerify) {
   if (!EJitSharedTaskPool::validCompileRequest(req))
     return nullptr;
-  return compileNowValidated(req);
+  return compileNowValidated(req, CollectVerify);
 }
 
-void *EJitCompileDriver::compileNowValidated(const EJitCompileRequest &req) {
+void *EJitCompileDriver::compileNowValidated(const EJitCompileRequest &req,
+                                             bool CollectVerify) {
   // PGO tier rides in req.funcIndex's top 2 bits (EJitTaskPoolTypes.h). Strip it to
   // recover the real funcIndex - the loader lookup and cacheKey must NOT carry
   // tier (Tier-1 and Tier-2 of the same (funcIndex, dims) share one cacheKey,
@@ -3064,7 +3109,8 @@ void *EJitCompileDriver::compileNowValidated(const EJitCompileRequest &req) {
     unlockRepGroups();
     if (Failed) return nullptr; // raced a terminal decision: no new source read
   }
-  void *Fn = compileCold(cacheKey, tier, /*storeLru=*/false, &req);
+  void *Fn = compileCold(cacheKey, tier, /*storeLru=*/false, &req,
+                         CollectVerify);
   if (representativeEntryEnabled(funcIdx) && tier == kEJitTierPgoUse) {
     bool Terminal = false;
     if (!Fn) {
@@ -3139,6 +3185,10 @@ void EJitCompileDriver::notifyTaskpoolPublished(const EJitCompileRequest &req,
       }
     unlockRepGroups();
   }
+#ifdef EJIT_WORKER_VERIFY_SUBSTITUTION
+  if (workerVerifier_)
+    workerVerifier_->onPublished(req, published);
+#endif
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
   const uint32_t AuditTier = decodeReqTier(req.funcIndex);
   if (AuditTier == kEJitTierInstrumented) {
