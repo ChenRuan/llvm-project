@@ -1,0 +1,120 @@
+# Preserved-dimension PGO and multiversion code hashes
+
+## Purpose
+
+Separate dimension preservation from physical code sharing when investigating
+multicell performance. `ejit_init_pgo_preserved(config)` runs ordinary per-member
+online PGO with dimension arguments left live and without cross-member sharing.
+It retains the representative mode's authorized-load-only specialization policy.
+It is not ordinary PGO with just an extra logging flag: pointer-period folding
+can also differ from the ordinary specializing pipeline.
+
+Use the same initialization entry on the compiler and business cores. Mixed
+preserved/ordinary policies reject attachment instead of silently using the
+worker's policy. Repeating the same entry is allowed. The C configuration ABI,
+AOT wrapper ABI and required SDK symbols are unchanged. Existing init entries
+retain their behavior. No new product Clang option is required.
+
+## Board use
+
+1. Replace `ejit_init_pgo(cfg)` with `ejit_init_pgo_preserved(cfg)` on both core 6
+   and the owner cores. Keep the existing init-array, registration, activation
+   and PGO lifecycle. The worker automatically enables capture.
+2. Run real traffic through the existing wrapper. Every logical member retains
+   its own ordinary PGO session, 64-call quota and independent T2.
+3. On core 6, after warmup, call:
+
+```c
+ejit_print_version_hash_summary(NULL);
+ejit_print_version_hashes(NULL, 0, 128);
+/* Continue with the printed next index; use the same capture generation. */
+ejit_print_version_hashes(NULL, 128, 128);
+ejit_print_version_hash_summary("entry_name");
+ejit_print_version_hashes("entry_name", 0, 128);
+```
+
+In a shell accepting function plus positional arguments, `NULL` is `0`.
+Limit defaults to 128 and is capped at 256 rows per call. Name may be null or
+`"*"` for all entries. Tier 1 and Tier 2 are reported separately. Core-local
+diagnostics must be called on the compiler core, not the business core.
+
+For ordinary-init or representative-init comparisons, enable collection on the
+compiler core **before compilation** with `ejit_version_hash_enable(1)`.
+`ejit_version_hash_enable(0)` stops new captures but completes issued tickets.
+`ejit_version_hash_reset()` clears diagnostic records only: it does not reset
+PGO, recompile cached code, or recover old hashes. Reset changes `capture`; do
+not concatenate pages with different capture numbers. A reset during a page
+or summary aborts that output explicitly.
+
+These functions are retained by `lipo.py`. They do not require assembly dump
+support and do not regenerate assembly through a second compiler pipeline.
+
+## What is hashed
+
+| Field | Evidence |
+| --- | --- |
+| `ir_raw` | Module immediately after the actual optimization pipeline |
+| `ir_norm` | Same module with dump/source names, debug information, SSA names and audit site IDs removed |
+| `ir_entry_norm` | Printed entry body from that normalized module (metadata references, not all referenced node contents) |
+| `entry_raw` | Actual entry symbol bytes after JITLink fixups |
+| `exec_raw` | Executable blocks in that linked graph, including helpers/stubs, in address order |
+| `entry_norm` | Entry bytes plus relocation evidence, with supported relocation fields normalized |
+
+Semantic attributes, branch weights, constants and external references are not
+discarded from normalized IR. Executable-block hashes exclude unmapped gaps,
+rodata and GOT contents; separate stub/GOT sizes and block counts are printed.
+Linked is not published: hashes do not certify publication, permissions or that
+a business core executed the version. Failed/unsupported/truncated records are
+explicitly excluded from comparable summary groups.
+
+Raw code can differ solely because its linked addresses differ. Normalization
+supports known x86-64 and AArch64 fixups, retains kind/addend/target evidence,
+and keeps external target identities. Unsupported fixups report the kind and
+offset instead of declaring equality. Internal helper addresses and literal
+pointer constants can still distinguish otherwise similar code. Normalized
+hash equality is diagnostic evidence, **not** a replacement for exact sharing
+eligibility checks or a correctness verifier.
+
+Summary groups by entry and tier. `same_module_ir_multi_code` counts normalized
+module-IR groups with multiple normalized machine-code hashes; inspect those
+rows and relocations first. It is not by itself a compiler miscompile count.
+`same_entry_body_multi_code` is a weaker printed-entry-body comparison: metadata
+node contents and helper definitions can differ even when the entry text matches.
+
+## Bounds and correlation
+
+The worker-local arena holds 16,384 append-only rows, approximately 12 MiB.
+130 entries x 6 cells x 6 TRPs x 2 tiers requires 9,360 rows. Retries and later
+generations consume additional rows. Full storage increments `full` without
+overwriting earlier evidence; it never blocks compilation. IR and assembly
+texts are not retained. IR cloning and summary maps use additional temporary
+memory, so arena size is not peak memory.
+
+Automatic capture is owned by the compiler engine and stops on its destruction
+or failed creation. Explicit user arming persists until explicitly disabled.
+Outstanding tickets are indexed separately from retained history; disabled
+compilation and failed lookup do not scan all saved records.
+
+Each new JITDylib has a process-unique attempt suffix, even when capture is off
+or full. The optimization capture issues a one-use link ticket. Retry, disable,
+reset and delayed failure callbacks cannot attach new machine code to an old
+IR row. Limits and failures yield unknown/unavailable evidence, never zero
+hashes counted as equal.
+
+Hashing runs on the compiler core and adds diagnostic compilation cost. There
+is no added hash call or record update in business JIT code. For performance
+measurements compare steady state after compilation, use the same diagnostic
+settings and separately control profile-collection policy. Independent PGO
+and representative PGO collect different profiles; this comparison alone does
+not attribute a measured 4% regression to merging.
+
+## Validation scope
+
+Native tests execute 130 x 36 independently linked T1/T2 pairs, exercise 64
+T1 calls per pair (299,520 calls), check live dimension arguments, assert
+4,680 distinct T2 pointers, and compare captured hashes with executable bytes.
+Negative tests cover full storage, reset and stale callbacks, retry identity,
+disabled capture, truncated labels, real unresolved-symbol failure/retry,
+and compiler/peer policy mismatch. Big-endian object compilation and lipo root
+checks complement native tests; SDK final linking and real multicore board
+acceptance remain separate product validation.

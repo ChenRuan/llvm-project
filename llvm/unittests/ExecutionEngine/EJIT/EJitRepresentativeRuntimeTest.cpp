@@ -41,6 +41,7 @@
 #include "llvm/ExecutionEngine/EJIT/EJitRuntimeState.h"
 #include "llvm/ExecutionEngine/EJIT/EJitSharedTaskPool.h"
 #include "llvm/ExecutionEngine/EJIT/EJitTaskPoolTypes.h"
+#include "llvm/ExecutionEngine/EJIT/EJitVersionHashes.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -2694,6 +2695,40 @@ TEST(EJitCrossCoreRuntime, BoundDescriptorMustMatchAnAnnotatedPointerFormal) {
 TEST(EJitCrossCoreRuntime, PrivateStateFallbackReusesFinalIRForAllSixMembers) {
   checkBoundPointerMemberSharing(false, false, false, false,
                                  PreparedDataCase::PrivateCounter);
+}
+
+TEST(EJitCrossCoreRuntime,
+     VersionHashesCoverSharingAndPreparedIndependentFallback) {
+  ASSERT_TRUE(configureVersionHashes(true));
+  auto Cleanup = make_scope_exit([] {
+    configureVersionHashes(false);
+    resetVersionHashes();
+  });
+  for (bool Private : {false, true}) {
+    resetVersionHashes();
+    checkBoundPointerMemberSharing(false, false, false, false,
+                                   Private ? PreparedDataCase::PrivateCounter
+                                           : PreparedDataCase::None);
+    const auto Stats = versionHashStats();
+    EXPECT_EQ(Stats.count, 7u); // One representative T1 and six logical T2s.
+    unsigned Physical = 0, Reused = 0;
+    for (unsigned I = 0; I != Stats.count; ++I) {
+      VersionHashRecord R;
+      ASSERT_TRUE(getVersionHash(I, R));
+      EXPECT_TRUE(R.irValid);
+      EXPECT_TRUE(R.machine.valid);
+      if (R.tier != unsigned(CompileTier::PGOUse))
+        continue;
+      Physical += R.stage == VersionHashStage::Linked;
+      Reused += R.stage == VersionHashStage::Reused;
+      if (R.stage == VersionHashStage::Reused) {
+        EXPECT_GT(R.reusedFrom, 0u);
+        EXPECT_LT(R.reusedFrom, R.sequence);
+      }
+    }
+    EXPECT_EQ(Physical, Private ? 6u : 1u);
+    EXPECT_EQ(Reused, Private ? 0u : 5u);
+  }
 }
 
 TEST(EJitCrossCoreRuntime,

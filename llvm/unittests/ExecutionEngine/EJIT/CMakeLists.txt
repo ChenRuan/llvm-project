@@ -28,6 +28,8 @@ add_llvm_unittest(EJITTests
   EJitLinkOptimizationPluginTest.cpp
   EJitPgoTest.cpp
   EJitSreHostPlatformTest.cpp
+  EJitVersionHashesTest.cpp
+  EJitVersionCodeHashTest.cpp
   EJitVpMergeTest.cpp
   EJitVpScalarSpecTest.cpp
   EJitVpPipelineTest.cpp

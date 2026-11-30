@@ -1,8 +1,8 @@
 //===-- EJitStructFieldPass.cpp - JIT Constant Substitution ---------------===//
 
 #include "llvm/ExecutionEngine/EJIT/EJitStructFieldPass.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
@@ -21,8 +21,8 @@
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Debug.h"
-#include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/EmbeddedJIT/EJitFreeDim.h"
+#include "llvm/Transforms/Utils/Local.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
@@ -2499,7 +2499,8 @@ void EJitStructFieldPass::initPreservedDimensions(Module &M) {
       Function *Callee = getDirectCallee(*CB);
       if (!Callee || Callee->isDeclaration() || !Callee->hasLocalLinkage() ||
           Callee->hasAddressTaken() || Callee->isVarArg() ||
-          hasMDStringEntry(Callee->getMetadata(MD_EJIT_METADATA), TAG_EJIT_ENTRY) ||
+          hasMDStringEntry(Callee->getMetadata(MD_EJIT_METADATA),
+                           TAG_EJIT_ENTRY) ||
           !preservedFunctions_.count(CB->getFunction()))
         continue;
       Changed |= preservedFunctions_.insert(Callee).second;
@@ -2570,8 +2571,9 @@ void EJitStructFieldPass::initPreservedDimensions(Module &M) {
   for (const auto &Witness : freeDimAssumptions_.values) {
     const auto *Arg = dyn_cast<Argument>(Witness.first);
     const auto *Inst = dyn_cast<Instruction>(Witness.first);
-    const Function *Parent =
-        Arg ? Arg->getParent() : Inst ? Inst->getFunction() : nullptr;
+    const Function *Parent = Arg    ? Arg->getParent()
+                             : Inst ? Inst->getFunction()
+                                    : nullptr;
     if (!preservedFunctions_.count(Parent))
       continue;
     preservedLoadArgs_.values.try_emplace(Witness.first, Witness.second);
@@ -2602,7 +2604,8 @@ getPreservedOffset(const Value *Ptr, const DataLayout &DL,
     const auto *GEP = dyn_cast<GEPOperator>(Ptr);
     if (!GEP || GEP->getNumIndices() > 16)
       return std::nullopt;
-    for (auto TI = gep_type_begin(GEP), TE = gep_type_end(GEP); TI != TE; ++TI) {
+    for (auto TI = gep_type_begin(GEP), TE = gep_type_end(GEP); TI != TE;
+         ++TI) {
       auto Index = evalWithAssumed(TI.getOperand(), Assumed, 0);
       if (!Index || TI.isVector() || Index->isNegative() ||
           !Index->isSignedIntN(64))
@@ -2612,8 +2615,9 @@ getPreservedOffset(const Value *Ptr, const DataLayout &DL,
         if (Index->getActiveBits() > 32 ||
             Index->getZExtValue() >= TI.getStructType()->getNumElements())
           return std::nullopt;
-        uint64_t Offset = DL.getStructLayout(TI.getStructType())->getElementOffset(
-            static_cast<unsigned>(Index->getZExtValue()));
+        uint64_t Offset = DL.getStructLayout(TI.getStructType())
+                              ->getElementOffset(
+                                  static_cast<unsigned>(Index->getZExtValue()));
         if (Offset > INT64_MAX)
           return std::nullopt;
         Part = APInt(64, Offset);
@@ -2624,8 +2628,8 @@ getPreservedOffset(const Value *Ptr, const DataLayout &DL,
         if (Stride.isScalable() || Stride.getFixedValue() > INT64_MAX)
           return std::nullopt;
         bool Overflow = false;
-        Part = Index->sextOrTrunc(64).smul_ov(
-            APInt(64, Stride.getFixedValue()), Overflow);
+        Part = Index->sextOrTrunc(64).smul_ov(APInt(64, Stride.getFixedValue()),
+                                              Overflow);
         if (Overflow)
           return std::nullopt;
       }
@@ -2640,15 +2644,15 @@ getPreservedOffset(const Value *Ptr, const DataLayout &DL,
 }
 
 static Constant *readPreservedConstant(const uint8_t *Data, uint64_t Size,
-                                        uint64_t Offset, Type *Ty,
-                                        const DataLayout &DL) {
+                                       uint64_t Offset, Type *Ty,
+                                       const DataLayout &DL) {
   if (!(Ty->isIntegerTy() && Ty->getIntegerBitWidth() <= 64) &&
       !Ty->isFloatTy() && !Ty->isDoubleTy())
     return nullptr;
   const unsigned Bytes = DL.getTypeStoreSize(Ty).getFixedValue();
   uint64_t Bits;
   if (!llvm::ejit::detail::readPreservedScalar(Data, Size, Offset, Bytes,
-                                  DL.isLittleEndian(), Bits))
+                                               DL.isLittleEndian(), Bits))
     return nullptr;
   if (Ty->isIntegerTy())
     return ConstantInt::get(Ty, APInt(Ty->getIntegerBitWidth(), Bits));
@@ -2659,7 +2663,7 @@ static Constant *readPreservedConstant(const uint8_t *Data, uint64_t Size,
 }
 
 Constant *EJitStructFieldPass::tryReplacePreservedLoad(LoadInst *LI,
-                                                     const DataLayout &DL) {
+                                                       const DataLayout &DL) {
   auto Reject = [](const char *Reason) -> Constant * {
     (void)Reason;
     EJIT_DIAG_VERBOSE("preserved-dim load kept: %s", Reason);
@@ -2668,12 +2672,12 @@ Constant *EJitStructFieldPass::tryReplacePreservedLoad(LoadInst *LI,
   if (!preservedFunctions_.count(LI->getFunction()) || LI->isVolatile() ||
       LI->isAtomic())
     return nullptr;
-  bool Authorized = isPeriodConstLoad(LI, periodConstFieldMap_, DL,
-                                   preservedLoadArgs_);
+  bool Authorized =
+      isPeriodConstLoad(LI, periodConstFieldMap_, DL, preservedLoadArgs_);
   for (const BoundPointerState &State : boundStates_)
-    Authorized |= isBoundPeriodConstLoad(LI, State.boundArguments,
-                                      State.periodConstFields, DL,
-                                      preservedLoadArgs_);
+    Authorized |=
+        isBoundPeriodConstLoad(LI, State.boundArguments,
+                               State.periodConstFields, DL, preservedLoadArgs_);
   if (!Authorized)
     return nullptr;
   Type *Ty = LI->getType();
@@ -2762,17 +2766,19 @@ Constant *EJitStructFieldPass::tryReplacePreservedLoad(LoadInst *LI,
       return Reject("missing-bound-contract");
     auto *Period = dyn_cast<MDString>(BoundMD->getOperand(1));
     auto *Size = mdconst::dyn_extract<ConstantInt>(BoundMD->getOperand(3));
-    auto Instance = Period ? preservedInstance(Period->getString()) : std::nullopt;
+    auto Instance =
+        Period ? preservedInstance(Period->getString()) : std::nullopt;
     if (!Instance || State.view.periodInstance != *Instance)
       return Reject("missing-bound-lifecycle-dependency");
     if (!Size || Size->getValue().getActiveBits() > 32 ||
         !Size->getZExtValue() || Size->getZExtValue() > State.view.size ||
         It->second > UINT64_MAX - Offset ||
-        !isBoundPeriodConstLoad(LI, State.boundArguments, State.periodConstFields,
-                             DL, preservedLoadArgs_))
+        !isBoundPeriodConstLoad(LI, State.boundArguments,
+                                State.periodConstFields, DL,
+                                preservedLoadArgs_))
       return nullptr;
     return readPreservedConstant(State.view.rawPtr, Size->getZExtValue(),
-                                  It->second + Offset, Ty, DL);
+                                 It->second + Offset, Ty, DL);
   }
   return nullptr;
 }
@@ -2821,12 +2827,12 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
 
       if (preserveDimensions_) {
 #ifdef EJIT_DIAG_ENABLE
-        bool IsMayConst = isPeriodConstLoad(LI, periodConstFieldMap_, DL,
-                                        preservedLoadArgs_);
+        bool IsMayConst =
+            isPeriodConstLoad(LI, periodConstFieldMap_, DL, preservedLoadArgs_);
         for (const BoundPointerState &State : boundStates_)
-          IsMayConst |= isBoundPeriodConstLoad(
-              LI, State.boundArguments, State.periodConstFields, DL,
-              preservedLoadArgs_);
+          IsMayConst |= isBoundPeriodConstLoad(LI, State.boundArguments,
+                                               State.periodConstFields, DL,
+                                               preservedLoadArgs_);
         periodConstLoads += IsMayConst;
 #endif
         if (Constant *C = tryReplacePreservedLoad(LI, DL))

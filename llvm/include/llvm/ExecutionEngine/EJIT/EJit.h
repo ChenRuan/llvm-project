@@ -64,6 +64,10 @@ public:
 
   // Configuration
   CompileMode getCompileMode() const { return config_.compileMode; }
+  bool preservesDimensions() const { return config_.preserveDimensions; }
+  bool usesRepresentativeSharing() const {
+    return config_.enableRepresentativeSharing;
+  }
   void setOptimizationLevel(OptimizationLevel level);
   OptimizationLevel getOptimizationLevel() const;
 

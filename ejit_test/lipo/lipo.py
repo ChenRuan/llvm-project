@@ -377,6 +377,9 @@ def doit_gc_merge(args):
         "ejit_print_version",
     ]
     optional_api = [
+        "ejit_init_pgo_preserved", "ejit_version_hash_enable",
+        "ejit_print_version_hashes", "ejit_version_hash_reset",
+        "ejit_print_version_hash_summary",
         "ejit_register_lifecycle", "ejit_register_funcindex",
         "ejit_taskpool_compile_or_get", "ejit_taskpool_compile_or_get_bound",
         "ejit_taskpool_compile_or_get_bound_v",
