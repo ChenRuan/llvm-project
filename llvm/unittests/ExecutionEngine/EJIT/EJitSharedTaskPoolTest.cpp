@@ -3806,7 +3806,8 @@ TEST_F(SharedTaskPoolTest, FourKAbiVersionAndRangeFieldSemantics) {
   // publish/cancel/reset of the same bucket's observation identity. The v22
   // word lives in the bucket header padding, so the blob size and every slot
   // offset stay unchanged.
-  EXPECT_EQ(kEJitSharedAbiVersion, 31u);
+  // v32 adds exact candidate-budget rejection accounting to the shared blob.
+  EXPECT_EQ(kEJitSharedAbiVersion, 32u);
   EXPECT_EQ(offsetof(EJitSharedCacheBucket, observationLock), 12u);
   EXPECT_EQ(offsetof(EJitSharedCacheBucket, slots), 16u);
   EXPECT_TRUE(std::is_standard_layout<EJitSharedPoolSplit>::value);
@@ -9041,6 +9042,167 @@ TEST_F(RetainedCandidateCapacityTest, BusyPeerMissReturnsWithoutBurningToken) {
   Owner.getDiagnostics(D);
   EXPECT_EQ(D.attemptRejectedBusy, 1u);
   EXPECT_EQ(D.attemptRejectedFull, 0u);
+}
+
+class CandidateBudgetRejectionTest : public RetainedCandidateCapacityTest {
+protected:
+  void SetUp() override {
+    RetainedCandidateCapacityTest::SetUp();
+    Owner.setCandidateClassifyCallback(
+        +[](void *Ctx, const EJitCompileRequest &Req) {
+          auto &Self = *static_cast<CandidateBudgetRejectionTest *>(Ctx);
+          Self.Last = Req;
+          Self.Retained.push_back(Req);
+          EXPECT_TRUE(Self.Owner.rejectCandidateBudget(Req.attemptToken));
+          EXPECT_TRUE(Self.Owner.completeRequestBorrow(Req.attemptToken));
+          return true;
+        },
+        this);
+  }
+
+  void reject(uint32_t Func, const EJitDimPair *Dims, uint32_t N,
+              const EJitBoundPtrDescriptor *Bounds = nullptr,
+              uint32_t Count = 0) {
+    EJitCoreId::setCurrentForTest(1);
+    ASSERT_EQ(Peer.compileOrGet(Func, Dims, N, nullptr, Bounds, Count).status,
+              EJitCompileOrGetStatus::EnqueuedPending);
+    EJitCoreId::setCurrentForTest(0);
+    ASSERT_TRUE(Owner.pollOne());
+    ASSERT_EQ(Owner.liveRequestAttemptCount(), 0u);
+    ASSERT_EQ(Owner.pendingCount(), 0u);
+  }
+};
+
+TEST_F(CandidateBudgetRejectionTest, ManyFunctionsAndDimensionsStopRetrying) {
+  constexpr uint32_t Count = 130 * 6 * 6;
+  if (kEJitSharedRequestAttemptCapacity < Count)
+    GTEST_SKIP() << "requires product-sized attempt storage";
+  for (uint32_t I = 0; I < Count; ++I) {
+    EJitDimPair Dims[] = {{0, (I / 6) % 6}, {1, I % 6}};
+    reject(100 + I / 36, Dims, 2);
+  }
+  const uint64_t Token = state_->nextAttemptToken.loadAcquire();
+  for (unsigned Round = 0; Round < 3; ++Round)
+    for (uint32_t I = 0; I < Count; ++I) {
+      EJitDimPair Dims[] = {{0, (I / 6) % 6}, {1, I % 6}};
+      EJitCoreId::setCurrentForTest(1);
+      EXPECT_EQ(Peer.compileOrGet(100 + I / 36, Dims, 2, nullptr).status,
+                EJitCompileOrGetStatus::PgoAdmissionDeferred);
+    }
+  EXPECT_EQ(state_->nextAttemptToken.loadAcquire(), Token);
+  EXPECT_EQ(Retained.size(), Count);
+  EJitSharedDiagnostics D{};
+  Owner.getDiagnostics(D);
+  EXPECT_EQ(D.candidateBudgetRetained, Count);
+  EXPECT_EQ(D.candidateBudgetSuppressed, 3 * Count);
+  EXPECT_EQ(D.candidateBudgetEvicted, 0u);
+  EXPECT_EQ(D.attemptLiveCount, 0u);
+  EXPECT_EQ(D.queueDepth, 0u);
+  EXPECT_EQ(D.pgoActiveFunctionCount, 0u);
+}
+
+TEST_F(CandidateBudgetRejectionTest, BoundsAndLifecycleAndResetAreExact) {
+  EJitDimPair Dims[] = {{0, 0}, {1, 0}};
+  uint32_t Values[4] = {};
+  EJitBoundPtrDescriptor Bounds[] = {{&Values[0], 4, 3}, {&Values[1], 4, 4}};
+  reject(100, Dims, 2, Bounds, 2);
+  std::swap(Bounds[0], Bounds[1]);
+  EXPECT_EQ(Peer.compileOrGet(100, Dims, 2, nullptr, Bounds, 2).status,
+            EJitCompileOrGetStatus::PgoAdmissionDeferred);
+  EXPECT_EQ(Owner.compileOrGet(100, Dims, 2, nullptr, Bounds, 2).status,
+            EJitCompileOrGetStatus::PgoAdmissionDeferred);
+  Bounds[0].size = 8;
+  reject(100, Dims, 2, Bounds, 2);
+  Bounds[0].rawPtr = &Values[0];
+  reject(100, Dims, 2, Bounds, 2);
+  Bounds[0].argIndex = 5;
+  reject(100, Dims, 2, Bounds, 2);
+  EXPECT_EQ(state_->candidateBudgetRetained.loadAcquire(), 4u);
+
+  ASSERT_TRUE(Owner.setInstanceEnabled(0, 0, false));
+  EXPECT_EQ(state_->candidateBudgetRetained.loadAcquire(), 0u);
+  ASSERT_TRUE(Owner.setInstanceEnabled(0, 0, true));
+  reject(100, Dims, 2, Bounds, 2);
+  ASSERT_TRUE(Owner.clearCandidateBudgetRejections());
+  EXPECT_EQ(state_->candidateBudgetRetained.loadAcquire(), 0u);
+  reject(100, Dims, 2, Bounds, 2);
+  const uint64_t PreviousToken = Last.attemptToken;
+  Owner.ownerShutdown();
+  ASSERT_EQ(Owner.init(), EJitSharedTaskPool::InitResult::BecameOwner);
+  EXPECT_EQ(state_->candidateBudgetRetained.loadAcquire(), 0u);
+  ASSERT_TRUE(Owner.setInstanceEnabled(0, 0, true));
+  ASSERT_TRUE(Owner.setInstanceEnabled(1, 0, true));
+  ASSERT_EQ(Peer.init(), EJitSharedTaskPool::InitResult::AttachedReady);
+  reject(100, Dims, 2, Bounds, 2);
+  EXPECT_GT(Last.attemptToken, PreviousToken);
+}
+
+TEST_F(CandidateBudgetRejectionTest, MarkedRejectionClosesRetirementWindow) {
+  using ThisTest = std::remove_reference_t<decltype(*this)>;
+  Owner.setCandidateClassifyCallback(
+      +[](void *Ctx, const EJitCompileRequest &Req) {
+        auto &Self = *static_cast<ThisTest *>(Ctx);
+        Self.Last = Req;
+        EXPECT_TRUE(Self.Owner.rejectCandidateBudget(Req.attemptToken));
+        EXPECT_FALSE(Self.Owner.clearCandidateBudgetRejections());
+        EXPECT_TRUE(Self.Owner.completeRequestBorrow(Req.attemptToken));
+        // Model runCompile releasing its coarse claim before final settlement.
+        const uint32_t Func = stripReqTier(Req.funcIndex);
+        Self.state_->inFlight[Func].storeRelease(0);
+        uint64_t Token = UINT64_MAX;
+        auto R =
+            Self.Peer.compileOrGet(Func, Req.dims, Req.numDims, nullptr,
+                                   Req.boundPointers, Req.boundCount, &Token);
+        EXPECT_EQ(R.status, EJitCompileOrGetStatus::PgoAdmissionDeferred);
+        EXPECT_EQ(Token, 0u);
+        EXPECT_EQ(Self.Owner.liveRequestAttemptCount(), 1u);
+        return true;
+      },
+      this);
+  EJitDimPair Dims[] = {{0, 0}, {1, 0}};
+  reject(100, Dims, 2);
+  EXPECT_EQ(state_->candidateBudgetSuppressed.loadAcquire(), 1u);
+  EXPECT_EQ(state_->candidateBudgetRetained.loadAcquire(), 1u);
+}
+
+TEST_F(CandidateBudgetRejectionTest, LifecycleCancelsMarkedLiveRejection) {
+  using ThisTest = std::remove_reference_t<decltype(*this)>;
+  Owner.setCandidateClassifyCallback(
+      +[](void *Ctx, const EJitCompileRequest &Req) {
+        auto &Self = *static_cast<ThisTest *>(Ctx);
+        Self.Last = Req;
+        EXPECT_TRUE(Self.Owner.rejectCandidateBudget(Req.attemptToken));
+        EXPECT_TRUE(Self.Owner.setInstanceEnabled(0, 0, false));
+        EXPECT_FALSE(Self.Owner.rejectCandidateBudget(Req.attemptToken));
+        EXPECT_TRUE(Self.Owner.completeRequestBorrow(Req.attemptToken));
+        return true;
+      },
+      this);
+  EJitDimPair Dims[] = {{0, 0}, {1, 0}};
+  reject(100, Dims, 2);
+  EXPECT_EQ(state_->candidateBudgetRetained.loadAcquire(), 0u);
+  EJitSharedTaskPool::RequestAttemptSnapshot S;
+  ASSERT_TRUE(Owner.requestAttemptStatus(Last.attemptToken, S));
+  EXPECT_EQ(S.terminalReason, EJitRequestAttemptReason::LifecycleChanged);
+}
+
+TEST_F(CandidateBudgetRejectionTest, FullRejectionStorageDoesNotBlockNewWork) {
+  for (uint32_t I = 0; I < kEJitSharedRequestAttemptCapacity; ++I) {
+    EJitDimPair Dims[] = {{0, (I / 6) % 6}, {1, I % 6}};
+    reject(100 + I / 36, Dims, 2);
+  }
+  EXPECT_EQ(state_->candidateBudgetRetained.loadAcquire(),
+            kEJitSharedRequestAttemptCapacity);
+  Owner.setSamplingAdmissionCallback(
+      +[](void *, uint32_t, const EJitDimPair *, uint32_t, uint32_t, uint64_t) {
+        return EJitSharedTaskPool::SamplingAdmission::Independent;
+      },
+      nullptr);
+  ASSERT_EQ(Peer.compileOrGet(900, nullptr, 0, nullptr).status,
+            EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  EXPECT_NE(findReadySlot(900), nullptr);
+  EXPECT_EQ(state_->candidateBudgetEvicted.loadAcquire(), 1u);
 }
 
 class DeferredCandidateAdmissionTest : public RetainedCandidateCapacityTest {

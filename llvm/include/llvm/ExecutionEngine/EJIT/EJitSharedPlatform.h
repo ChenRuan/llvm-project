@@ -56,8 +56,9 @@ namespace ejit {
 /// value so a partially-zeroed or foreign blob is rejected.
 constexpr uint32_t kEJitSharedAbiMagic = 0x456A5370u; // "EjSp"
 
-/// Shared ABI. Bump on a layout or protocol change; peers must match the owner's
-/// ABI, generation and registration fingerprint before resolving an entry.
+/// Shared ABI. Bump on a layout or protocol change; peers must match the
+/// owner's ABI, generation and registration fingerprint before resolving an
+/// entry.
 ///
 /// Published code and counters use separate page ranges. On a fixed RX
 /// pool, each core prepares executable pages and makes only the counter
@@ -80,7 +81,8 @@ constexpr uint32_t kEJitSharedAbiMagic = 0x456A5370u; // "EjSp"
 /// must agree on both this ABI and the configured request-attempt capacity.
 /// v31 retains deferred sampling admissions and indexes live requests by
 /// function for exact-identity coalescing without a global hot-miss scan.
-constexpr uint32_t kEJitSharedAbiVersion = 31u;
+/// v32 remembers exact candidate-budget rejections without retaining a borrow.
+constexpr uint32_t kEJitSharedAbiVersion = 32u;
 
 /// Sentinel "no core" id. Out of any plausible core-id range.
 constexpr uint32_t kEJitInvalidCoreId = 0xFFFFFFFFu;

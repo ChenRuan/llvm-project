@@ -3258,6 +3258,106 @@ void checkCandidateAotFallback(EJitCandidateLimits Limits,
   EXPECT_EQ(OwnerMeta.candidateBindings, 0u);
   EXPECT_EQ(OP->liveRequestAttemptCount(), 0u);
   EXPECT_EQ(OP->pendingCount(), 0u);
+  if (!MissingBinding) {
+    const uint64_t NextToken = OP->state()->nextAttemptToken.loadAcquire();
+    for (unsigned I = 0; I < 10000; ++I) {
+      uint64_t Token = UINT64_MAX;
+      auto Retry = PP->compileOrGet(RepresentativeRuntime::funcIndex(), Dims, 2,
+                                    nullptr, nullptr, 0, &Token);
+      ASSERT_EQ(Retry.status, EJitCompileOrGetStatus::PgoAdmissionDeferred);
+      ASSERT_EQ(Token, 0u);
+    }
+    EXPECT_EQ(OP->state()->nextAttemptToken.loadAcquire(), NextToken);
+    EXPECT_EQ(Owner.representativeDriverMetadataForTest().candidateBudgetDefers,
+              OwnerMeta.candidateBudgetDefers);
+    EJitSharedDiagnostics Diag{};
+    OP->getDiagnostics(Diag);
+    EXPECT_EQ(Diag.candidateBudgetRetained, 1u);
+    EXPECT_EQ(Diag.candidateBudgetSuppressed, 10000u);
+    EXPECT_EQ(Diag.attemptLiveCount, 0u);
+    EXPECT_EQ(Diag.queueDepth, 0u);
+    EXPECT_EQ(Diag.pgoActiveFunctionCount, 0u);
+    EJitSharedTaskPool::RequestAttemptSnapshot Attempt;
+    ASSERT_TRUE(OP->requestAttemptStatus(BudgetToken, Attempt));
+    EXPECT_EQ(Attempt.terminalReason,
+              EJitRequestAttemptReason::CandidateBudget);
+
+    ASSERT_TRUE(
+        OP->setInstanceEnabled(RepresentativeRuntime::cellSlot(), 0, false));
+    EXPECT_EQ(
+        OP->instanceBorrowStatus(
+            RepresentativeRuntime::cellSlot(), 0,
+            OP->state()->generation.loadAcquire(),
+            OP->instanceVersionPublic(RepresentativeRuntime::cellSlot(), 0)),
+        EJitSharedTaskPool::BorrowScopeStatus::Complete);
+    ASSERT_TRUE(
+        OP->setInstanceEnabled(RepresentativeRuntime::cellSlot(), 0, true));
+    uint64_t RetryToken = 0;
+    ASSERT_EQ(PP->compileOrGet(RepresentativeRuntime::funcIndex(), Dims, 2,
+                               nullptr, nullptr, 0, &RetryToken)
+                  .status,
+              EJitCompileOrGetStatus::EnqueuedPending);
+    EXPECT_GT(RetryToken, BudgetToken);
+    for (unsigned Wait = 0; Wait != 1000 && OP->liveRequestAttemptCount();
+         ++Wait)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_EQ(OP->liveRequestAttemptCount(), 0u);
+    EXPECT_EQ(Owner.representativeDriverMetadataForTest().candidateBudgetDefers,
+              OwnerMeta.candidateBudgetDefers + 1);
+    std::printf("[BUDGET-SUPPRESSION] cell=0 trp=1 calls=10000 "
+                "new_attempts=0 reclassifications=0 lifecycle_retry=1\n");
+
+    EJitCandidateLimits Restored;
+    Restored.maxGroups = 1;
+    Owner.setCandidateLimitsForTest(Restored);
+    void *T1 = nullptr;
+    void *T2 = nullptr;
+    unsigned Samples = 0;
+    for (unsigned Try = 0; Try < 16000 && !T2; ++Try) {
+      auto Hit = PP->compileOrGet(RepresentativeRuntime::funcIndex(), Dims, 2,
+                                  nullptr);
+      ASSERT_TRUE(crossCoreRoutingStatus(Hit.status));
+      if (Hit.fnPtr) {
+        if (!T1)
+          T1 = Hit.fnPtr;
+        if (Hit.fnPtr == T1) {
+          ++Samples;
+          executeAndCheck(Hit.fnPtr, 0, 1, Samples);
+        } else {
+          T2 = Hit.fnPtr;
+          executeAndCheck(T2, 0, 1, 65);
+        }
+      }
+      if (Hit.hasReadToken)
+        PP->releaseRead(Hit.bucketIndex);
+      if (!Hit.fnPtr)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_NE(T2, nullptr);
+    EXPECT_EQ(Samples, kQuota);
+
+    Rows[1].gain = Rows[0].gain;
+    Rows[1].live[0] = Rows[1].live[1] = 0;
+    ASSERT_TRUE(
+        OP->setInstanceEnabled(RepresentativeRuntime::cellSlot(), 1, true));
+    const EJitDimPair MemberDims[] = {{RepresentativeRuntime::cellSlot(), 1},
+                                      {RepresentativeRuntime::trpSlot(), 1}};
+    void *Member = nullptr;
+    for (unsigned Try = 0; Try < 16000 && !Member; ++Try) {
+      auto Hit = PP->compileOrGet(RepresentativeRuntime::funcIndex(),
+                                  MemberDims, 2, nullptr);
+      ASSERT_TRUE(crossCoreRoutingStatus(Hit.status));
+      if (Hit.fnPtr) {
+        Member = Hit.fnPtr;
+        executeAndCheck(Member, 1, 1, 7);
+      }
+      if (Hit.hasReadToken)
+        PP->releaseRead(Hit.bucketIndex);
+      if (!Member)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(Member, T2) << "an exact existing group must work at maxGroups";
+  }
 }
 
 TEST(EJitCrossCoreRuntime, CandidateGroupBudgetUsesAotAdmission) {

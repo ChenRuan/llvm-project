@@ -951,6 +951,10 @@ void ejit_taskpool_print_stats() {
                   static_cast<unsigned long long>(d.attemptRejectedBusy),
                   static_cast<unsigned long long>(d.attemptRejectedStale),
                   static_cast<unsigned long long>(d.attemptRejectedToken));
+    EJIT_DIAG_RAW("  candidate_budget retained=%u suppressed=%llu evicted=%llu",
+                  d.candidateBudgetRetained,
+                  static_cast<unsigned long long>(d.candidateBudgetSuppressed),
+                  static_cast<unsigned long long>(d.candidateBudgetEvicted));
     EJIT_DIAG_RAW("  initState=%u ownerCore=%u gen=%u lastInitErr=%u "
                   "initAttempts=%u share=%u",
                   d.initState, d.ownerCoreId, d.generation, d.lastInitError,

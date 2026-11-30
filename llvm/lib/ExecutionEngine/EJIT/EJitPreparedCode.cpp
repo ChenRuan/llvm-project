@@ -933,27 +933,36 @@ bool sameCandidate(const CandidateIdentity &A, const CandidateIdentity &B) {
          A.schema.size() == B.schema.size() &&
          llvm::equal(A.schema, B.schema, sameSchema) && A.ir == B.ir;
 }
-bool candidateInputFits(uint64_t Limit, const EJitCodeIdentityScope &Scope,
-                        ArrayRef<EJitCodeBinding> Bindings,
-                        ArrayRef<PgoFunctionSchema> Schema,
-                        StringRef CanonicalIR = {}) {
+Error checkCandidateInputBudget(uint64_t Limit,
+                                const EJitCodeIdentityScope &Scope,
+                                ArrayRef<EJitCodeBinding> Bindings,
+                                ArrayRef<PgoFunctionSchema> Schema,
+                                StringRef CanonicalIR = {}) {
   uint64_t Bytes = sizeof(CandidateIdentity);
   auto Add = [&](uint64_t N) {
-    if (Bytes > Limit || N > Limit - Bytes)
+    if (N > std::numeric_limits<uint64_t>::max() - Bytes) {
+      Bytes = std::numeric_limits<uint64_t>::max();
       return false;
+    }
     Bytes += N;
-    return true;
+    return Bytes <= Limit;
+  };
+  auto TooLarge = [&] {
+    return exhausted("candidate identity budget exceeded: single identity, "
+                     "requestedBytesAtLeast=" +
+                     std::to_string(Bytes) +
+                     ", maxIdentityBytes=" + std::to_string(Limit));
   };
   if (!Add(Scope.entry.size()) || !Add(Scope.compilerPolicy.size()) ||
       !Add(CanonicalIR.size()))
-    return false;
+    return TooLarge();
   for (const auto &B : Bindings)
     if (!Add(sizeof(B)) || !Add(B.name.size()))
-      return false;
+      return TooLarge();
   for (const auto &S : Schema)
     if (!Add(sizeof(S)) || !Add(S.pgoName.size()))
-      return false;
-  return true;
+      return TooLarge();
+  return Error::success();
 }
 Expected<CandidateIdentity>
 makeCandidate(std::string CanonicalIR, EJitCodeIdentityScope Scope,
@@ -1024,9 +1033,9 @@ Expected<EJitCandidateResult> EJitCandidateDirectory::classifyCanonical(
     std::string CanonicalIR, EJitCodeIdentityScope Scope,
     ArrayRef<EJitCodeBinding> Bindings, ArrayRef<PgoFunctionSchema> Schema,
     EJitIdentityDiagnosticOptions Diag, const EJitFrozenSnapshot *Frozen) {
-  if (!candidateInputFits(P->limits.maxIdentityBytes, Scope, Bindings, Schema,
-                          CanonicalIR))
-    return exhausted("candidate identity budget exceeded");
+  if (Error E = checkCandidateInputBudget(P->limits.maxIdentityBytes, Scope,
+                                          Bindings, Schema, CanonicalIR))
+    return std::move(E);
   auto Made = makeCandidate(std::move(CanonicalIR), std::move(Scope), Bindings,
                             Schema);
   if (!Made)
@@ -1039,10 +1048,20 @@ Expected<EJitCandidateResult> EJitCandidateDirectory::classifyCanonical(
     for (const auto &E : It->second)
       if (sameCandidate(E.second, ID))
         return EJitCandidateResult{E.first, true};
-  if (P->count >= P->limits.maxGroups ||
-      P->bytes > P->limits.maxIdentityBytes ||
+  auto DirectoryFull = [&](const char *Reason) {
+    return exhausted(
+        std::string("candidate directory budget exceeded: ") + Reason +
+        ", groups=" + std::to_string(P->count) +
+        ", maxGroups=" + std::to_string(P->limits.maxGroups) +
+        ", identityBytes=" + std::to_string(P->bytes) +
+        ", maxIdentityBytes=" + std::to_string(P->limits.maxIdentityBytes) +
+        ", requestedBytes=" + std::to_string(IdentityBytes));
+  };
+  if (P->count >= P->limits.maxGroups)
+    return DirectoryFull("group count");
+  if (P->bytes > P->limits.maxIdentityBytes ||
       IdentityBytes > P->limits.maxIdentityBytes - P->bytes)
-    return exhausted("candidate directory budget exceeded");
+    return DirectoryFull("total identity bytes");
   uint64_t G = P->nextGroup++;
   EJitCandidateResult Result{G, false};
   if (Diag.explain) {
@@ -1087,11 +1106,12 @@ EJitCandidateCapture::EJitCandidateCapture(EJitCandidateDirectory &D,
                                            ArrayRef<EJitCodeBinding> B,
                                            EJitIdentityDiagnosticOptions Diag)
     : Directory(D), Scope(std::move(S)), Diag(Diag) {
-  if (!candidateInputFits(Directory.P->limits.maxIdentityBytes, Scope, B, {})) {
+  if (Error E = checkCandidateInputBudget(Directory.P->limits.maxIdentityBytes,
+                                          Scope, B, {})) {
     // Error move-assignment requires the current value (including Success) to
     // have been checked before it is replaced.
     consumeError(std::move(Failure));
-    Failure = exhausted("candidate identity budget exceeded");
+    Failure = std::move(E);
     return;
   }
   Bindings.assign(B.begin(), B.end());
