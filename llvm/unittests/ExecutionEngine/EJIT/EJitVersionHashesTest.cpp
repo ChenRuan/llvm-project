@@ -286,6 +286,22 @@ TEST_F(EJitVersionHashes, RealPGO130FunctionsSixCellsSixTrps) {
 
 static int hashResolvedTarget() { return 42; }
 
+TEST_F(EJitVersionHashes, FailureBeforeGraphPluginConsumesPendingTicketOnce) {
+  LLVMContext C;
+  auto M = module(C);
+  SpecializationContext Ctx;
+  Ctx.fnName = "entry";
+  const auto Seq = captureVersionIR(*M, Ctx, "pre-plugin-failure");
+  ASSERT_NE(Seq, 0u);
+  failPendingVersionIR("pre-plugin-failure");
+  failPendingVersionIR("pre-plugin-failure");
+  VersionHashRecord R;
+  EXPECT_FALSE(findVersionHash("pre-plugin-failure", R));
+  ASSERT_TRUE(getVersionHash(0, R));
+  EXPECT_EQ(R.stage, VersionHashStage::Failed);
+  EXPECT_EQ(versionHashStats().failed, 1u);
+}
+
 TEST_F(EJitVersionHashes, SecondAutomaticOwnerDoesNotUndoExplicitDisable) {
   ASSERT_TRUE(acquireAutomaticVersionHashes());
   configureVersionHashes(false);

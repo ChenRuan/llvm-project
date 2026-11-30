@@ -299,6 +299,16 @@ void llvm::ejit::completeVersionHash(uint64_t Sequence,
   ++S.stats.stale;
 }
 
+void llvm::ejit::failPendingVersionIR(StringRef Dylib) {
+  VersionHashRecord R;
+  if (!findVersionHash(Dylib, R))
+    return;
+  VersionMachineHashes Failed;
+  Failed.rawStatus = Failed.execStatus = Failed.normStatus =
+      unsigned(VersionHashStatus::LinkFailed);
+  completeVersionHash(R.sequence, Failed, VersionHashStage::Failed);
+}
+
 static std::string hexDigest(const VersionDigest &D) {
   static const char Hex[] = "0123456789abcdef";
   std::string Out(64, '0');

@@ -1248,6 +1248,7 @@ Expected<void *> EJitOrcEngine::lookup(uint64_t cacheKey,
 
   auto addr = P->J->lookup(*it->second, name);
   if (!addr) {
+    failPendingVersionIR(it->second->getName());
     EJIT_DIAG("lookup FAIL key=0x%016lx name=%s: symbol not found", cacheKey,
               name.c_str());
     return addr.takeError();

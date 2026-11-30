@@ -69,6 +69,7 @@ uint64_t captureVersionIR(const Module &M, const SpecializationContext &Ctx,
                           StringRef Dylib);
 bool findVersionHash(StringRef Dylib, VersionHashRecord &Out);
 void discardPendingVersionIR(StringRef Dylib);
+void failPendingVersionIR(StringRef Dylib);
 void completeVersionHash(uint64_t Sequence, const VersionMachineHashes &Code,
                          VersionHashStage Stage = VersionHashStage::Linked);
 void printVersionHashes(const char *Name, uint32_t Start, uint32_t Limit);
