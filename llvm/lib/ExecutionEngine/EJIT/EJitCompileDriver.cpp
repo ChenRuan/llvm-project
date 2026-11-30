@@ -299,9 +299,9 @@ bool EJitCompileDriver::startSharedTaskPool() {
   // Publish this core's funcIndex/dimType registration digest so a peer with a
   // divergent mapping is cleanly rejected at attach (spec §11), never silently
   // running against mismatched indices.
-  sharedPool_.setRegistrationFingerprint(
-      EJitFuncRegistry::instance().fingerprint() * 0x9e3779b97f4a7c15ULL ^
-      EJitLifecycleRegistry::instance().fingerprint());
+  sharedPool_.setRegistrationFingerprint(sharedCompilePolicyFingerprint(
+      EJitFuncRegistry::instance().fingerprint(),
+      EJitLifecycleRegistry::instance().fingerprint(), config_));
   EJitSharedTaskPool::InitResult r = sharedPool_.init();
   switch (r) {
   case EJitSharedTaskPool::InitResult::BecameOwner:
@@ -320,7 +320,9 @@ bool EJitCompileDriver::startSharedTaskPool() {
     EJIT_DIAG("shared taskpool init FAILED: ABI mismatch (magic/version/size)");
     return false;
   case EJitSharedTaskPool::InitResult::FingerprintMismatch:
-    EJIT_DIAG("shared taskpool init FAILED: registration fingerprint mismatch");
+    EJIT_DIAG("shared taskpool init FAILED: registration or compile policy "
+              "fingerprint mismatch (local preserved_dims=%u)",
+              unsigned(config_.preserveDimensions));
     return false;
   case EJitSharedTaskPool::InitResult::NoState:
     EJIT_DIAG("shared taskpool init FAILED: no shared state bound");

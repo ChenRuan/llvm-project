@@ -77,6 +77,8 @@ set(EJIT_SOURCES
   EJitRuntime.cpp
   EJitDiag.cpp
   EJitOrcEngine.cpp
+  EJitVersionHashes.cpp
+  EJitVersionCodeHash.cpp
   EJitLinkDiagPlugin.cpp
   EJitLinkOptimizationPlugin.cpp
   EJitLibcallStubs.cpp
