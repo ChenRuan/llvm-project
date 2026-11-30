@@ -462,3 +462,101 @@ checks passed, explicitly including `ejit_taskpool_print_stats`. Evidence is
 `same-function-concurrent*.log/xml`, `same-function-be.log` and
 `same-function-lipo*.log` beside the preceding evidence. The original board log
 is not committed. No final product SDK link or board acceptance is claimed.
+
+## Follow-up: prepare once and emit or share (2026-11-30)
+
+The next board run drained all queues and attempts, with 100 completed 64-call
+sampling sessions and 594 logical T2 publications. Sixty entries shared all six
+members, one entry split into two identities, and 38 entries emitted independently
+(36 rejected for defined data, two for inline assembly). These are code-object
+counts, not product speedups. The old rejection path optimized each T2, discarded
+the optimized module, and then optimized the original bitcode again for ordinary
+emission. This follow-up removes that duplicate work for eligibility rejections.
+
+The runtime order remains:
+
+```text
+business miss -> nonblocking owner queue -> candidate prefix + profile schema
+  new group -> representative T1 -> exactly 64 dispatches + final leave
+            -> priority T2 optimization -> emission -> publication
+  member    -> wait for representative publication -> own T2 optimization
+            -> exact final IR + binding comparison -> reuse or separate emission
+```
+
+An optimized module that is valid but ineligible for sharing is now returned to
+the same compile request and emitted through the ordinary specialization
+JITDylib using IRCompileLayer directly. It does not pass through IRTransformLayer
+a second time. The lookup root is exported after optimization, exactly as on
+the shared emitter path. Linking alone is still not publication: existing code
+pool flush/seal, peer execution preparation and cache publication remain required.
+The fallback object remains private, never gets a shared identity/code ID, and
+does not outlive the owning compilation except as normal emitted code. There is
+no retained per-member IR cache and no added business-core compiler work.
+
+Invalid IR, target errors and preparation budget errors do not return an
+independent module. Existing non-eligibility error/retry policy is unchanged;
+this change does not claim to eliminate all retries or all optimization work.
+In particular, a candidate match is not permission to skip the member's final
+optimization and exact comparison. The member's configuration and effective
+bindings still participate in identity.
+
+Defined data has two additional legal paths:
+
+* A definition with a concrete registered AOT data symbol is converted to an
+  external declaration before candidate, representative T1 and T2 optimization.
+  The same exact binding is used for linking and identity, preserving AOT state
+  and address identity across tiers and members. An arbitrary unqualified local
+  name cannot bind another translation unit's same-named object. TLS and other
+  address spaces are not converted into absolute shared data.
+* An unbound immutable lookup table need not have `unnamed_addr` or local
+  linkage when a bounded use walk proves that its address is only used for
+  ordinary loads through supported pointer operations. Observable unbound
+  addresses and mutable private state still require independent code. Existing
+  local `unnamed_addr` constants keep their previous eligibility.
+
+The existing `ejit_taskpool_print_stats` entry prints owner-local cumulative
+pipeline submissions, mirrored after completed worker steps. The diagnostic
+reads the driver's atomic snapshot, never an engine that an owner handoff may
+have destroyed:
+
+```text
+pipeline candidate=6 final=6 ordinary=1 independent_prepared=6
+```
+
+This example is one group of six independently emitted T2s: one ordinary T1
+pipeline and six final pipelines, with all six final modules reused for emission
+instead of another six ordinary optimizations. The counters count pipeline/load
+submissions, including retries, not successful publications or elapsed time.
+The mirror survives engine release and is refreshed by the next engine's work;
+it is not a global cross-owner total or an atomic multi-counter transaction.
+`REUSE_DIAG` uses `action=EMIT_PREPARED` when a rejected module can take this path;
+its detail includes the rejected data object's name and attributes. The ABI,
+Clang options, lipo exports, sampler quota and worker throttling do not change.
+
+Validation on this follow-up (serialized builds, at most `-j8`, audit/diagnostics
+enabled):
+
+* Full native suite: 438/438 passed, with the same two pre-existing disabled
+  cases. The 33 focused eligibility, AOT-binding, emission and lifecycle cases
+  passed 20 consecutive rounds.
+* Mixed real-ORC pressure: 130 entries x 6 cells x 6 TRPs, six concurrent caller
+  runtimes, 4680 logical T2 publications, 131 representative sessions and
+  exactly 8384 real T1 dispatches (131 x 64). This passed in the full suite and
+  two additional repeated rounds. One unequal member remained separate;
+  injected representative T2 failure/retry and full queue/attempt drain passed.
+* The mixed run produced 95 shared physical objects plus 1296 independent
+  emissions for 36 private-state entries. It ran 4680 final pipelines and only
+  131 ordinary pipelines (T1), not another 1296 ordinary T2 pipelines. This
+  validates removed duplicate optimization, not a product timing prediction.
+* Rejected private modules execute correct independent state; registered AOT
+  mutable state persists across T1/T2 and cells. Unsupported registered TLS and
+  address spaces fail before optimization. Failed module insertion can retry
+  the same key; diagnostic reads remain valid through engine release.
+* Seven changed/consuming EJIT objects compiled as AArch64 MSB without undefined
+  `wmemchr`. Bound-pointer lipo roots and real AArch64 BE archive GC/link tests
+  passed, explicitly including `ejit_taskpool_print_stats`.
+
+Evidence is in `prepared-reuse-final.log/xml`, `prepared-reuse-repeat.log/xml`,
+`prepared-reuse-mixed-repeat.log/xml`, `prepared-reuse-be.log` and
+`prepared-reuse-lipo-*.log` beside the preceding evidence. No final product SDK
+link, product speedup or board acceptance is inferred from host tests.

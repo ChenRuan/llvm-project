@@ -3,17 +3,18 @@
 #include "llvm/ExecutionEngine/EJIT/EJitCompileDriver.h"
 #include "EJitCodePoolCounters.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ExecutionEngine/EJIT/EJitAtomic.h"
 #include "llvm/ExecutionEngine/EJIT/EJitCommon.h"
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
-#include <cassert>
 #include "llvm/ExecutionEngine/EJIT/EJitOptimizer.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOrcEngine.h"
 #include "llvm/ExecutionEngine/EJIT/EJitProfileMerge.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRepresentativeGroup.h"
-#include "llvm/ExecutionEngine/EJIT/EJitRuntime.h"
 #include "llvm/ExecutionEngine/EJIT/EJitReuseDiagnostics.h"
+#include "llvm/ExecutionEngine/EJIT/EJitRuntime.h"
+#include <cassert>
 #ifdef EJIT_SRE_CODE_POOL
 #include "llvm/ExecutionEngine/EJIT/EJitSrePlatform.h"
 #endif
@@ -95,9 +96,10 @@ EJitReuseDiagnostic makeReuseDiagnostic(
 }
 void logReuseFailure(const EJitCompileRequest &Req, StringRef Entry,
                      StringRef Reason, StringRef Detail, uint64_t Group,
-                     uint64_t GroupGeneration) {
-  auto R = makeReuseDiagnostic(Req, Entry, "FINAL", Reason, "ORDINARY_ROUTE",
-                               Group, GroupGeneration);
+                     uint64_t GroupGeneration,
+                     StringRef Action = "ORDINARY_ROUTE") {
+  auto R = makeReuseDiagnostic(Req, Entry, "FINAL", Reason, Action, Group,
+                               GroupGeneration);
   if (!R.level) return;
   R.truncated |= EJitReuseDiagnosticStore::copyText(R.detail, Detail);
   if (R.level >= 2) {
@@ -879,6 +881,7 @@ bool EJitCompileDriver::classifyRepresentativeRequest(const EJitCompileRequest &
   CandidateAdmissionRoute Route = CandidateAdmissionRoute::Group;
   auto Candidate =
       jitEngine_->classifyCandidate(*BC, Ctx, *candidateDirectory_, Scope);
+  capturePipelineStats();
   if (Candidate) {
     Group = Candidate->groupId;
     ExistingCandidate = Candidate->existing;
@@ -1708,7 +1711,8 @@ void *EJitCompileDriver::sharePhysicalTier2(
     const EJitCompileRequest *Request, uint64_t CacheKey,
     const std::string &FuncName, StringRef Bitcode,
     const SpecializationContext &Ctx, const EJitGroupHandle &G,
-    const EJitRepresentativeSession &RepSession, bool HaveRepSession) {
+    const EJitRepresentativeSession &RepSession, bool HaveRepSession,
+    orc::ThreadSafeModule &IndependentModule) {
   if (!repGroups_ || !jitEngine_ || !Request)
     return nullptr;
   EJitPreparedCodeEmitter *Emitter = jitEngine_->preparedEmitter();
@@ -1774,20 +1778,24 @@ void *EJitCompileDriver::sharePhysicalTier2(
   // module, so a later compare can never qualify code the pipeline did not
   // produce.
   jitEngine_->setActiveContext(&Ctx);
-  auto Prepared =
-      jitEngine_->prepareFinalCode(Bitcode, CacheKey, FuncName, Scope);
+  auto Prepared = jitEngine_->prepareFinalCode(Bitcode, CacheKey, FuncName,
+                                               Scope, &IndependentModule);
   jitEngine_->setActiveContext(nullptr);
   if (!Prepared) {
     const std::string ErrorText = toString(Prepared.takeError());
     logReuseFailure(*Request, FuncName,
                     StringRef(ErrorText).contains("target mismatch")
-                        ? "TARGET_MISMATCH" : "PREPARE_REJECTED",
-                    ErrorText, G.groupId, G.generation);
+                        ? "TARGET_MISMATCH"
+                        : "PREPARE_REJECTED",
+                    ErrorText, G.groupId, G.generation,
+                    IndependentModule ? "EMIT_PREPARED" : "ORDINARY_ROUTE");
     EJIT_DIAG("representative group %llu gen %llu: key=0x%016lx final-code "
-              "preparation rejected (%s), ordinary route",
+              "preparation rejected (%s), %s",
               static_cast<unsigned long long>(G.groupId),
               static_cast<unsigned long long>(G.generation), CacheKey,
-              ErrorText.c_str());
+              ErrorText.c_str(),
+              IndependentModule ? "independent emission, pipeline reused"
+                                : "ordinary route");
     return nullptr;
   }
 
@@ -2054,6 +2062,7 @@ bool EJitCompileDriver::ensureJitEngine() {
 }
 
 void EJitCompileDriver::releaseJitEngine() {
+  capturePipelineStats();
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
   // This runs on the outgoing owner. No peer cancellation callback touches
   // these maps; settle their shared sessions here before owner-private state
@@ -2081,6 +2090,22 @@ void EJitCompileDriver::releaseJitEngine() {
   jitEngine_.reset();
 }
 
+void EJitCompileDriver::capturePipelineStats() {
+  if (!jitEngine_)
+    return;
+  const auto S = jitEngine_->pipelineStats();
+  candidatePipelines_.storeRelease(S.candidate);
+  finalPipelines_.storeRelease(S.final);
+  ordinaryPipelines_.storeRelease(S.ordinary);
+  independentPreparedLoads_.storeRelease(S.independentPrepared);
+}
+
+EJitPipelineStats EJitCompileDriver::pipelineStats() const {
+  return {candidatePipelines_.loadAcquire(), finalPipelines_.loadAcquire(),
+          ordinaryPipelines_.loadAcquire(),
+          independentPreparedLoads_.loadAcquire()};
+}
+
 void EJitCompileDriver::registerSymbol(const std::string &name, void *addr) {
   userSymbols_.emplace_back(name, addr);
   if (jitEngine_)
@@ -2090,6 +2115,7 @@ void EJitCompileDriver::registerSymbol(const std::string &name, void *addr) {
 void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
                                      bool storeLru,
                                      const EJitCompileRequest *request) {
+  auto CapturePipelines = make_scope_exit([&] { capturePipelineStats(); });
 #ifdef EJIT_SRE_TASKPOOL_TESTING
   if (repGroups_ && tier == kEJitTierPgoUse) {
     EJitSharedTaskPool::RequestAttemptSnapshot Status;
@@ -2659,6 +2685,7 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   // The representative's own Tier-2 emits that first object through the same
   // emitter. Nothing here runs unless the opt-in created the registry and this
   // request really belongs to a published generation.
+  orc::ThreadSafeModule IndependentModule;
   if (repGroups_ && ctx.tier == CompileTier::PGOUse && PgoGroup.valid() &&
       GroupBundle) {
 #ifdef EJIT_SRE_TASKPOOL_TESTING
@@ -2667,9 +2694,9 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
         failRepresentativeT2_.compareExchange(BeforeLink, 0))
       return nullptr;
 #endif
-    void *SharedFn =
-        sharePhysicalTier2(request, cacheKey, funcName, bitcode, ctx, PgoGroup,
-                           RepSessionForPhysical, HaveRepSessionForPhysical);
+    void *SharedFn = sharePhysicalTier2(
+        request, cacheKey, funcName, bitcode, ctx, PgoGroup,
+        RepSessionForPhysical, HaveRepSessionForPhysical, IndependentModule);
     if (SharedFn) {
 #ifdef EJIT_SRE_TASKPOOL_TESTING
       uint32_t AfterLink = 3;
@@ -2687,11 +2714,17 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
 
   jitEngine_->setActiveContext(&ctx);
 
-  if (auto Err = jitEngine_->loadBitcodeModule(bitcode, cacheKey, funcName)) {
+  const bool ReuseOptimizedIR = static_cast<bool>(IndependentModule);
+  Error LoadError =
+      ReuseOptimizedIR
+          ? jitEngine_->loadOptimizedModule(std::move(IndependentModule),
+                                            cacheKey, funcName)
+          : jitEngine_->loadBitcodeModule(bitcode, cacheKey, funcName);
+  if (LoadError) {
     jitEngine_->setActiveContext(nullptr);
     EJIT_DIAG("compile FAIL key=0x%016lx func=%s: load bitcode module failed",
               cacheKey, funcName.c_str());
-    consumeError(std::move(Err));
+    consumeError(std::move(LoadError));
     return nullptr;
   }
 

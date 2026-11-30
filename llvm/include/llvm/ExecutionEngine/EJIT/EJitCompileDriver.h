@@ -146,6 +146,9 @@ public:
   EJitModuleLoader &getLoader() { return loader_; }
   const Config &getConfig() { return config_; }
   EJitOrcEngine *getJitEngine() { return jitEngine_.get(); }
+  /// Best-effort counters mirrored at completed worker steps. Does not borrow
+  /// the engine, which may be destroyed during an owner handoff.
+  EJitPipelineStats pipelineStats() const;
 
   void setJitEngine(std::unique_ptr<EJitOrcEngine> engine);
 
@@ -187,6 +190,11 @@ private:
   EJitModuleLoader &loader_;
 
   std::unique_ptr<EJitOrcEngine> jitEngine_;
+  EJitAtomicU64 candidatePipelines_{0};
+  EJitAtomicU64 finalPipelines_{0};
+  EJitAtomicU64 ordinaryPipelines_{0};
+  EJitAtomicU64 independentPreparedLoads_{0};
+  void capturePipelineStats();
   /// Durable record of every user symbol, replayed into whichever engine this
   /// driver ends up building (see ensureJitEngine).
   std::vector<std::pair<std::string, void *>> userSymbols_;
@@ -251,7 +259,8 @@ private:
                            const SpecializationContext &Ctx,
                            const EJitGroupHandle &G,
                            const EJitRepresentativeSession &RepSession,
-                           bool HaveRepSession);
+                           bool HaveRepSession,
+                           orc::ThreadSafeModule &IndependentModule);
   /// The pool's admission decision for a request of this identity: Grant (own
   /// the ordinary sampling admission - the representative or a non-grouped
   /// identity), Deny (a represented member with no published bundle: stay on

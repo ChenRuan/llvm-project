@@ -34,6 +34,7 @@
 #include "llvm/ExecutionEngine/EJIT/EJitFuncRegistry.h"
 #include "llvm/ExecutionEngine/EJIT/EJitLibcallStubs.h"
 #include "llvm/ExecutionEngine/EJIT/EJitModuleLoader.h"
+#include "llvm/ExecutionEngine/EJIT/EJitOrcEngine.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRepresentativeGroup.h"
 #include "llvm/ExecutionEngine/EJIT/EJitReuseDiagnostics.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRuntime.h"
@@ -478,6 +479,154 @@ struct CrossCoreOwnerShutdown {
       Pool->ownerShutdown();
   }
 };
+
+void checkRejectedPrivateState(bool FailAdd) {
+  LLVMContext Context;
+  auto M = std::make_unique<Module>("private-prepared", Context);
+  M->setTargetTriple(Triple(sys::getDefaultTargetTriple()));
+  IRBuilder<> B(Context);
+  auto *Counter = new GlobalVariable(*M, B.getInt32Ty(), false,
+                                     GlobalValue::InternalLinkage,
+                                     B.getInt32(0), "f.counter");
+  auto *F = Function::Create(FunctionType::get(B.getInt32Ty(), false),
+                             GlobalValue::ExternalLinkage, "f", *M);
+  F->setMetadata(
+      "ejit.metadata",
+      MDNode::get(
+          Context,
+          {MDNode::get(Context, {MDString::get(Context, "ejit_entry")})}));
+  B.SetInsertPoint(BasicBlock::Create(Context, "entry", F));
+  auto *Old = B.CreateLoad(B.getInt32Ty(), Counter);
+  Old->setVolatile(true);
+  auto *Next = B.CreateAdd(Old, B.getInt32(1));
+  B.CreateStore(Next, Counter)->setVolatile(true);
+  B.CreateRet(Next);
+  std::string BC;
+  raw_string_ostream OS(BC);
+  WriteBitcodeToFile(*M, OS);
+  Config C;
+  C.enableRepresentativeSharing = true;
+  EJitRuntimeState State;
+  auto EngineOrErr = EJitOrcEngine::Create(C, State.getRegistry(), State);
+  ASSERT_TRUE(bool(EngineOrErr)) << toString(EngineOrErr.takeError());
+  auto Engine = std::move(*EngineOrErr);
+  SpecializationContext Spec;
+  Spec.fnName = "f";
+  Spec.tier = CompileTier::PGOUse;
+  Spec.optLevel = OptimizationLevel::L2;
+  EJitCodeIdentityScope Scope;
+  Scope.source.fill(1);
+  Scope.entry = "f";
+  Scope.compilerPolicy = "test/independent-prepared";
+  Scope.bindingGeneration = 1;
+  Engine->setActiveContext(&Spec);
+  std::array<void *, 6> Functions{};
+  for (unsigned I = 0; I < Functions.size(); ++I) {
+    orc::ThreadSafeModule Independent;
+    auto Prepared =
+        Engine->prepareFinalCode(BC, I + 1, "f", Scope, &Independent);
+    ASSERT_FALSE(bool(Prepared));
+    EXPECT_EQ(errorToErrorCode(Prepared.takeError()),
+              std::make_error_code(std::errc::operation_not_supported));
+    ASSERT_TRUE(bool(Independent));
+    if (FailAdd && I == 0) {
+      Independent.withModuleDo([](Module &M) {
+        auto *I32 = Type::getInt32Ty(M.getContext());
+        new GlobalVariable(M, I32, false, GlobalValue::ExternalLinkage,
+                           ConstantInt::get(I32, 0), "memcpy");
+      });
+      auto Failure =
+          Engine->loadOptimizedModule(std::move(Independent), 1, "f");
+      ASSERT_TRUE(bool(Failure));
+      consumeError(std::move(Failure));
+      auto Retry = Engine->prepareFinalCode(BC, 1, "f", Scope, &Independent);
+      ASSERT_FALSE(bool(Retry));
+      consumeError(Retry.takeError());
+      ASSERT_TRUE(bool(Independent));
+    }
+    auto Err = Engine->loadOptimizedModule(std::move(Independent), I + 1, "f");
+    ASSERT_FALSE(bool(Err)) << toString(std::move(Err));
+    auto Address = Engine->lookup(I + 1, "f");
+    ASSERT_TRUE(bool(Address)) << toString(Address.takeError());
+    Functions[I] = *Address;
+#ifdef EJIT_SRE_CODE_POOL
+    auto Flush = Engine->flushPendingCode();
+    ASSERT_FALSE(bool(Flush)) << toString(std::move(Flush));
+    ASSERT_TRUE(Engine->isCodeReady(Functions[I]));
+#endif
+    EXPECT_EQ(reinterpret_cast<uint32_t (*)()>(Functions[I])(), 1u);
+  }
+  for (void *Fn : Functions)
+    EXPECT_EQ(reinterpret_cast<uint32_t (*)()>(Fn)(), 2u);
+  const auto Counts = Engine->pipelineStats();
+  EXPECT_EQ(Counts.final, FailAdd ? 7u : 6u);
+  EXPECT_EQ(Counts.ordinary, 0u);
+  EXPECT_EQ(Counts.independentPrepared, FailAdd ? 7u : 6u);
+  EXPECT_EQ(Engine->preparedEmitterStats().codeObjects, 0u);
+  Engine->setActiveContext(nullptr);
+}
+
+TEST(EJitPreparedRuntime, RejectedPrivateStateEmitsWithoutAnotherPipeline) {
+  checkRejectedPrivateState(false);
+}
+
+TEST(EJitPreparedRuntime, IndependentAddFailureCanRetrySameKey) {
+  checkRejectedPrivateState(true);
+}
+
+TEST(EJitPreparedRuntime, UnsupportedAotRegistrationsNeverCreatePrivateCopies) {
+  for (bool TLS : {true, false}) {
+    LLVMContext Context;
+    auto M = std::make_unique<Module>("unsupported-aot-data", Context);
+    M->setTargetTriple(Triple(sys::getDefaultTargetTriple()));
+    IRBuilder<> B(Context);
+    auto *Data = new GlobalVariable(*M, B.getInt32Ty(), false,
+                                    GlobalValue::ExternalLinkage, B.getInt32(1),
+                                    "aot_data", nullptr,
+                                    TLS ? GlobalVariable::GeneralDynamicTLSModel
+                                        : GlobalVariable::NotThreadLocal,
+                                    TLS ? 0u : 1u);
+    auto *F = Function::Create(FunctionType::get(B.getInt32Ty(), false),
+                               GlobalValue::ExternalLinkage, "f", *M);
+    B.SetInsertPoint(BasicBlock::Create(Context, "entry", F));
+    B.CreateRet(B.CreateLoad(B.getInt32Ty(), Data));
+    std::string BC;
+    raw_string_ostream OS(BC);
+    WriteBitcodeToFile(*M, OS);
+    Config C;
+    C.enableRepresentativeSharing = true;
+    EJitRuntimeState State;
+    auto EngineOrErr = EJitOrcEngine::Create(C, State.getRegistry(), State);
+    ASSERT_TRUE(bool(EngineOrErr)) << toString(EngineOrErr.takeError());
+    auto Engine = std::move(*EngineOrErr);
+    uint32_t Original = 7;
+    Engine->addUserSymbol("aot_data", &Original);
+    SpecializationContext Spec;
+    Spec.fnName = "f";
+    Spec.tier = CompileTier::PGOUse;
+    Engine->setActiveContext(&Spec);
+    auto Err = Engine->loadBitcodeModule(BC, 1, "f");
+    ASSERT_TRUE(bool(Err));
+    consumeError(std::move(Err));
+    EJitCodeIdentityScope Scope;
+    Scope.source.fill(1);
+    Scope.entry = "f";
+    Scope.compilerPolicy = "test/unsupported-aot-data";
+    Scope.bindingGeneration = 1;
+    EJitCandidateDirectory Directory;
+    auto Candidate = Engine->classifyCandidate(BC, Spec, Directory, Scope);
+    ASSERT_FALSE(bool(Candidate));
+    consumeError(Candidate.takeError());
+    orc::ThreadSafeModule Independent;
+    auto Final = Engine->prepareFinalCode(BC, 1, "f", Scope, &Independent);
+    ASSERT_FALSE(bool(Final));
+    consumeError(Final.takeError());
+    EXPECT_FALSE(Independent);
+    EXPECT_EQ(Engine->pipelineStats().candidate, 0u);
+    EXPECT_EQ(Engine->pipelineStats().final, 0u);
+    EXPECT_EQ(Engine->pipelineStats().ordinary, 0u);
+  }
+}
 
 bool crossCoreHostCodeAlreadyExecutable(void *, const void *) { return true; }
 
@@ -2289,9 +2438,12 @@ TEST(EJitCrossCoreRuntime, FrozenProfileWaitersDoNotExpireUnderQueueDelay) {
   checkPeerExecutes64T1AndConsumesOwnerTier2(true, true, 2, true);
 }
 
-void checkBoundPointerMemberSharing(bool FoldBound, bool Unequal,
-                                    bool CancelBeforeSampling = false,
-                                    bool RejectWrongFormal = false) {
+enum class PreparedDataCase { None, PrivateCounter, BoundAotCounter };
+
+void checkBoundPointerMemberSharing(
+    bool FoldBound, bool Unequal, bool CancelBeforeSampling = false,
+    bool RejectWrongFormal = false,
+    PreparedDataCase Data = PreparedDataCase::None) {
   CrossCoreReset Reset;
   initRuntimeOnce();
   std::array<uint32_t, 6> Values{};
@@ -2304,6 +2456,19 @@ void checkBoundPointerMemberSharing(bool FoldBound, bool Unequal,
   LLVMContext Ctx;
   auto M = buildEntryModule(Ctx, RepresentativeRuntime::entryName(), "cfg",
                             true, FoldBound);
+  uint32_t AotCounter = 0;
+  if (Data != PreparedDataCase::None) {
+    auto *F = M->getFunction(RepresentativeRuntime::entryName());
+    IRBuilder<> B(&*F->getEntryBlock().getFirstInsertionPt());
+    const bool Bind = Data == PreparedDataCase::BoundAotCounter;
+    auto *Counter = new GlobalVariable(
+        *M, B.getInt32Ty(), false,
+        Bind ? GlobalValue::ExternalLinkage : GlobalValue::InternalLinkage,
+        B.getInt32(0), Bind ? "rep_aot_counter" : "entry.private_counter");
+    auto *Old = B.CreateLoad(B.getInt32Ty(), Counter);
+    Old->setVolatile(true);
+    B.CreateStore(B.CreateAdd(Old, B.getInt32(1)), Counter)->setVolatile(true);
+  }
   ASSERT_FALSE(verifyModule(*M, &errs()));
   std::string BC;
   raw_string_ostream OS(BC);
@@ -2320,6 +2485,8 @@ void checkBoundPointerMemberSharing(bool FoldBound, bool Unequal,
   EJitCompileDriver Owner(C, OwnerState, OwnerLoader);
   EJitCompileDriver Peer(C, PeerState, PeerLoader);
   registerCrossCoreOwnerSymbols(Owner);
+  if (Data == PreparedDataCase::BoundAotCounter)
+    Owner.registerSymbol("rep_aot_counter", &AotCounter);
   auto *OP = Owner.sharedTaskPool();
   auto *PP = Peer.sharedTaskPool();
   OP->setCodeSharingEnabled(true);
@@ -2408,6 +2575,7 @@ void checkBoundPointerMemberSharing(bool FoldBound, bool Unequal,
     RetiredSessions = 1;
   }
   std::array<void *, 6> Final{};
+  uint32_t Executions = 0;
   auto Drive = [&] {
     for (unsigned Round = 0; Round < 8192; ++Round) {
       bool Complete = true;
@@ -2419,8 +2587,10 @@ void checkBoundPointerMemberSharing(bool FoldBound, bool Unequal,
         EXPECT_TRUE(crossCoreRoutingStatus(R.status));
         Final[Cell] = R.fnPtr;
         Complete &= R.fnPtr != nullptr;
-        if (R.fnPtr)
+        if (R.fnPtr) {
+          ++Executions;
           executeAndCheckRows(Rows, R.fnPtr, Cell, 1, Round % 63 + 1, &Values[Cell]);
+        }
         if (R.hasReadToken) PP->releaseRead(R.bucketIndex);
       }
       if (Complete && OP->liveRequestAttemptCount() == 0 &&
@@ -2431,10 +2601,12 @@ void checkBoundPointerMemberSharing(bool FoldBound, bool Unequal,
     return false;
   };
   ASSERT_TRUE(Drive());
-  for (unsigned Cell = 1; Cell < 5; ++Cell)
-    EXPECT_EQ(Final[Cell], Final[0]);
-  if (Unequal) EXPECT_NE(Final[5], Final[0]);
-  else EXPECT_EQ(Final[5], Final[0]);
+  for (unsigned Cell = 1; Cell < 6; ++Cell) {
+    if (Data == PreparedDataCase::PrivateCounter || (Unequal && Cell == 5))
+      EXPECT_NE(Final[Cell], Final[0]);
+    else
+      EXPECT_EQ(Final[Cell], Final[0]);
+  }
 
   EJitGroupDiagnostics D;
   EJitGroupSnapshot S;
@@ -2445,11 +2617,40 @@ void checkBoundPointerMemberSharing(bool FoldBound, bool Unequal,
   EXPECT_EQ(D.representativeSessions, Groups + RetiredSessions);
   EXPECT_GE(D.representativeDispatches, Groups * kQuota);
   EXPECT_LE(D.representativeDispatches, Groups * kQuota + RetiredSessions);
-  EXPECT_EQ(D.physicalCodeObjects, Groups);
+  EXPECT_EQ(D.physicalCodeObjects,
+            Data == PreparedDataCase::PrivateCounter ? 0u : Groups);
   EJitSharedDiagnostics Pool{};
   OP->getDiagnostics(Pool);
   EXPECT_EQ(Pool.tier1Compiles, Groups + RetiredSessions);
   EXPECT_EQ(Pool.tier2Compiles, 6u);
+  if (Data != PreparedDataCase::None) {
+    const auto Counts = Owner.pipelineStats();
+    EXPECT_EQ(Counts.candidate, 6u);
+    EXPECT_EQ(Counts.final, 6u);
+    EXPECT_EQ(Counts.ordinary, 1u); // Only the representative T1.
+    EXPECT_EQ(Counts.independentPrepared,
+              Data == PreparedDataCase::PrivateCounter ? 6u : 0u);
+    EXPECT_EQ(D.representativeDispatches, kQuota);
+    EXPECT_EQ(Pool.compileFailed, 0u);
+    EXPECT_EQ(OP->liveRequestAttemptCount(), 0u);
+    if (Data == PreparedDataCase::BoundAotCounter)
+      EXPECT_EQ(AotCounter, Executions);
+    if (Data == PreparedDataCase::PrivateCounter) {
+      std::atomic<bool> Stop{false}, Valid{true};
+      std::thread Reader([&] {
+        while (!Stop.load()) {
+          auto S = Owner.pipelineStats();
+          if (S.final != 6 || S.ordinary != 1 || S.independentPrepared != 6)
+            Valid.store(false);
+        }
+      });
+      OP->ownerShutdown();
+      Stop.store(true);
+      Reader.join();
+      EXPECT_TRUE(Valid.load());
+      EXPECT_EQ(Owner.pipelineStats().independentPrepared, 6u);
+    }
+  }
 
   if (FoldBound && !Unequal) {
     // Only an inactive version may replace the bound object's contents.
@@ -2490,11 +2691,24 @@ TEST(EJitCrossCoreRuntime, BoundDescriptorMustMatchAnAnnotatedPointerFormal) {
   checkBoundPointerMemberSharing(true, false, false, true);
 }
 
-static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers) {
+TEST(EJitCrossCoreRuntime, PrivateStateFallbackReusesFinalIRForAllSixMembers) {
+  checkBoundPointerMemberSharing(false, false, false, false,
+                                 PreparedDataCase::PrivateCounter);
+}
+
+TEST(EJitCrossCoreRuntime,
+     AotBoundStatePersistsAcrossRepresentativeTiersAndCells) {
+  checkBoundPointerMemberSharing(false, false, false, false,
+                                 PreparedDataCase::BoundAotCounter);
+}
+
+static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers,
+                                                   bool MixedPrivate = false) {
   CrossCoreReset Reset;
   initRuntimeOnce();
   constexpr unsigned Entries = 130, Cells = 6, Trps = 6;
   constexpr unsigned Identities = Entries * Cells * Trps;
+  const unsigned PrivateEntries = MixedPrivate ? 36 : 0;
   std::vector<CellRow> Rows(Entries * kCells);
   std::vector<uint32_t> Values(Identities, 19);
   Values.back() = 41; // An unequal authorized field must not reuse wrong code.
@@ -2518,6 +2732,17 @@ static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers) {
       Rows[E * kCells + Cell].gain = 7 + E;
     LLVMContext Context;
     auto M = buildEntryModule(Context, Names[E], Configs[E], true, true);
+    if (E < PrivateEntries) {
+      auto *F = M->getFunction(Names[E]);
+      IRBuilder<> B(&*F->getEntryBlock().getFirstInsertionPt());
+      auto *Counter = new GlobalVariable(
+          *M, B.getInt32Ty(), false, GlobalValue::InternalLinkage,
+          B.getInt32(0), "entry.private_counter");
+      auto *Old = B.CreateLoad(B.getInt32Ty(), Counter);
+      Old->setVolatile(true);
+      B.CreateStore(B.CreateAdd(Old, B.getInt32(1)), Counter)
+          ->setVolatile(true);
+    }
     ASSERT_FALSE(verifyModule(*M, &errs()));
     raw_string_ostream OS(Bitcodes[E]);
     WriteBitcodeToFile(*M, OS);
@@ -2671,7 +2896,7 @@ static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers) {
       << " failures=" << Diag.compileFailed;
   for (unsigned E = 0; E < Entries; ++E)
     for (unsigned I = 1; I < Cells * Trps; ++I)
-      if (E == Entries - 1 && I == Cells * Trps - 1)
+      if (E < PrivateEntries || (E == Entries - 1 && I == Cells * Trps - 1))
         EXPECT_NE(Final[E * Cells * Trps + I], Final[E * Cells * Trps]);
       else
         EXPECT_EQ(Final[E * Cells * Trps + I], Final[E * Cells * Trps]);
@@ -2690,7 +2915,7 @@ static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers) {
   ::testing::Test::RecordProperty("physical_t2_objects", D.physicalCodeObjects);
   EXPECT_EQ(D.representativeSessions, Entries + 1u);
   EXPECT_EQ(D.representativeDispatches, (Entries + 1u) * kQuota);
-  EXPECT_EQ(D.physicalCodeObjects, Entries + 1u);
+  EXPECT_EQ(D.physicalCodeObjects, Entries + 1u - PrivateEntries);
   EXPECT_EQ(D.bundlePublications, Entries + 1u);
   EXPECT_EQ(OP->liveRequestAttemptCount(), 0u);
   EXPECT_EQ(OP->pendingCount(), 0u);
@@ -2700,6 +2925,16 @@ static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers) {
   EXPECT_EQ(Diag.tier1Compiles, Entries + 1u);
   EXPECT_GE(Diag.ownerPgoServiced, Entries + 1u);
   EXPECT_GE(Diag.compileFailed, 1u);
+  if (MixedPrivate) {
+    const auto Pipelines = Owner.pipelineStats();
+    EXPECT_EQ(Pipelines.final, Identities);
+    EXPECT_EQ(Pipelines.ordinary, Entries + 1u);
+    EXPECT_EQ(Pipelines.independentPrepared, PrivateEntries * Cells * Trps);
+    ::testing::Test::RecordProperty("final_pipelines", Pipelines.final);
+    ::testing::Test::RecordProperty("ordinary_pipelines", Pipelines.ordinary);
+    ::testing::Test::RecordProperty("independent_prepared",
+                                    Pipelines.independentPrepared);
+  }
   const uint64_t NextAttempt = OP->state()->nextAttemptToken.loadAcquire();
   for (unsigned E = 0; E < Entries; ++E)
     for (unsigned Cell = 0; Cell < Cells; ++Cell)
@@ -2721,6 +2956,10 @@ TEST(EJitCrossCoreRuntime, PgoFirst130EntriesSixCellsSixTrps) {
 
 TEST(EJitCrossCoreRuntime, PgoFirst130EntriesSixConcurrentCellCallers) {
   checkPgoFirst130EntriesSixCellsSixTrps(true);
+}
+
+TEST(EJitCrossCoreRuntime, MixedSharing130EntriesSixConcurrentCellCallers) {
+  checkPgoFirst130EntriesSixCellsSixTrps(true, true);
 }
 
 TEST(EJitCrossCoreRuntime,

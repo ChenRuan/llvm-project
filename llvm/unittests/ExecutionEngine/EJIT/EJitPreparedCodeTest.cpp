@@ -720,7 +720,7 @@ TEST(EJitFinalCodeIdentity, RejectsIndependentOrAddressObservableState) {
   }
 }
 
-TEST(EJitFinalCodeIdentity, AotExtractedExternalConstLookupIsConservative) {
+TEST(EJitFinalCodeIdentity, AotExtractedExternalConstLookupIsShareable) {
   auto Aot = parse(R"(
     @lut = dso_local constant [8 x i32]
       [i32 29119416, i32 -9472851, i32 340682231, i32 1148365025,
@@ -758,8 +758,7 @@ TEST(EJitFinalCodeIdentity, AotExtractedExternalConstLookupIsConservative) {
   ASSERT_FALSE(Table->isDeclaration());
   ASSERT_FALSE(Table->use_empty());
 
-  // The same prefix can group, but the still-defined table keeps the final
-  // module from sharing even though the entry only reads it.
+  // Both prefix grouping and final preparation accept this lookup.
   EJitCandidateDirectory Directory;
   const PgoFunctionSchema Schema{"f", 1, 2, 1, 0, 0, 0};
   auto First = Directory.classify(M, scope(), {}, {Schema});
@@ -782,11 +781,157 @@ TEST(EJitFinalCodeIdentity, AotExtractedExternalConstLookupIsConservative) {
   auto Final = EJitPreparedCode::create(
       orc::ThreadSafeModule(std::move(*Extracted), std::move(Context)), scope(),
       {});
-  ASSERT_FALSE(bool(Final));
-  const std::string Reason = toString(Final.takeError());
-  EXPECT_TRUE(StringRef(Reason).contains(
-      "private state or address-observable defined global"));
-  RecordProperty("final_rejection", Reason);
+  ASSERT_TRUE(bool(Final)) << toString(Final.takeError());
+}
+
+TEST(EJitFinalCodeIdentity, LookupProofFollowsMixedAndLoopCarriedPointers) {
+  EXPECT_TRUE(prepare(R"(
+    @Foo.xxx = internal constant [2 x i32] [i32 1, i32 2]
+    define i32 @f(ptr %other, i1 %c) {
+    entry:
+      %s = select i1 %c, ptr %other,
+        ptr getelementptr ([2 x i32], ptr @Foo.xxx, i64 0, i64 1)
+      br label %loop
+    loop:
+      %p = phi ptr [ %s, %entry ], [ %p, %loop ]
+      %addr = bitcast ptr %p to ptr
+      %r = load i32, ptr %addr
+      br i1 %c, label %exit, label %loop
+    exit:
+      ret i32 %r
+    })"));
+}
+
+TEST(EJitFinalCodeIdentity, PrivateStringPassedToPutsNeedsUnnamedAddr) {
+  for (bool Unnamed : {true, false}) {
+    std::string IR = "@msg = private ";
+    if (Unnamed)
+      IR += "unnamed_addr ";
+    IR += R"(constant [3 x i8] c"ok\00"
+      declare i32 @puts(ptr)
+      define i32 @f() {
+        %r = call i32 @puts(ptr @msg)
+        ret i32 %r
+      })";
+    auto P =
+        EJitPreparedCode::create(parse(IR), scope(), {{"puts", 4096, true}});
+    if (Unnamed) {
+      ASSERT_TRUE(bool(P)) << toString(P.takeError());
+    } else {
+      ASSERT_FALSE(bool(P));
+      std::string Reason = toString(P.takeError());
+      EXPECT_TRUE(StringRef(Reason).contains(
+          "address-observable defined global: call: @msg"))
+          << Reason;
+    }
+  }
+}
+
+TEST(EJitFinalCodeIdentity, LookupProofRejectsEveryNonReadExit) {
+  for (StringRef Body :
+       {"%r = icmp eq ptr %p, %out", "%r = ptrtoint ptr %p to i64",
+        "%r = addrspacecast ptr %p to ptr addrspace(1)",
+        "store ptr %p, ptr %out", "store i32 9, ptr %p",
+        "store i32 9, ptr @Foo.xxx", "call void @sink(ptr %p)",
+        "%r = load volatile i32, ptr %p",
+        "%r = load atomic i32, ptr %p monotonic, align 4",
+        "%r = atomicrmw add ptr %p, i32 1 monotonic",
+        "store i64 ptrtoint (ptr @Foo.xxx to i64), ptr %out"}) {
+    SCOPED_TRACE(Body.str());
+    auto M = parse((Twine("@Foo.xxx = private constant i32 0\n"
+                          "declare void @sink(ptr)\n"
+                          "define void @f(i1 %c, ptr %out) {\n"
+                          "%p = select i1 %c, ptr @Foo.xxx, ptr %out\n"
+                          "%ok = load i32, ptr %p\n") +
+                    Body + "\nret void }")
+                       .str());
+    auto P =
+        EJitPreparedCode::create(std::move(M), scope(), {{"sink", 4096, true}});
+    ASSERT_FALSE(bool(P));
+    std::string Why = toString(P.takeError());
+    EXPECT_TRUE(StringRef(Why).contains("address-observable")) << Why;
+    EXPECT_TRUE(StringRef(Why).contains("@Foo.xxx linkage=private constant=1"))
+        << Why;
+  }
+}
+
+TEST(EJitFinalCodeIdentity, RepeatedPhiEdgesConsumeLookupBudget) {
+  auto M = parse(R"(
+    @lut = internal constant i32 9
+    define i32 @f(i32 %i) {
+    entry:
+      switch i32 %i, label %join [
+        i32 0, label %join  i32 1, label %join  i32 2, label %join
+        i32 3, label %join  i32 4, label %join  i32 5, label %join
+        i32 6, label %join  i32 7, label %join ]
+    join:
+      %p = phi ptr [@lut,%entry], [@lut,%entry], [@lut,%entry],
+                   [@lut,%entry], [@lut,%entry], [@lut,%entry],
+                   [@lut,%entry], [@lut,%entry], [@lut,%entry]
+      %v = load i32, ptr %p
+      ret i32 %v
+    })");
+  EJitPreparedCodeLimits Limits;
+  Limits.maxIRNodes = 8;
+  orc::ThreadSafeModule Independent;
+  auto P =
+      EJitPreparedCode::create(std::move(M), scope(), {}, Limits, &Independent);
+  ASSERT_FALSE(bool(P));
+  EXPECT_EQ(errorToErrorCode(P.takeError()),
+            std::make_error_code(std::errc::no_buffer_space));
+  EXPECT_FALSE(Independent);
+}
+
+TEST(EJitFinalCodeIdentity, PrivateStateDiagnosticBoundsOnlyTheName) {
+  std::string Name(1024, 'x');
+  auto P = EJitPreparedCode::create(
+      parse("@" + Name + " = internal global i32 0\n" + Simple), scope(), {});
+  ASSERT_FALSE(bool(P));
+  std::string Why = toString(P.takeError());
+  EXPECT_TRUE(StringRef(Why).contains(
+      "@" + Name.substr(0, EJitIdentityDiagnostic::MaxValueBytes) +
+      "... linkage=internal constant=0 unnamed_addr=0 tls=0 addrspace=0"));
+  EXPECT_FALSE(StringRef(Why).contains(Name));
+}
+
+TEST(EJitFinalCodeIdentity, ExternalizeOnlyExactRegisteredData) {
+  auto TSM = parse(R"(
+    @x = internal global i32 1
+    @ejit_static.x = private global i32 2
+    @ejit_static.a_c.0x123456789abcdef0.x = internal global i32 3
+    @tls = thread_local global i32 4
+    @space = addrspace(1) global i32 5
+    @plain = global i32 6
+    @direct = dso_local global i32 7
+    define void @f() { ret void }
+  )");
+  TSM.withModuleDo([](Module &M) {
+    for (const char *Name :
+         {"x", "ejit_static.x", "ejit_static.b_c.0x123456789abcdef0.x"})
+      EXPECT_FALSE(cantFail(EJitExternalizeBoundData(M, {Name, 4096, false})));
+    for (const EJitCodeBinding &B :
+         std::vector<EJitCodeBinding>{{"tls", 4096, false},
+                                      {"space", 4096, false},
+                                      {"f", 4096, false},
+                                      {"plain", 0, false},
+                                      {"plain", 4096, true}}) {
+      auto R = EJitExternalizeBoundData(M, B);
+      ASSERT_FALSE(bool(R));
+      consumeError(R.takeError());
+    }
+    for (const auto &G : M.globals())
+      EXPECT_TRUE(G.hasInitializer());
+    for (const char *Name :
+         {"ejit_static.a_c.0x123456789abcdef0.x", "plain", "direct"}) {
+      auto *G = M.getNamedGlobal(Name);
+      const bool WasDSOLocal = G->isDSOLocal();
+      EXPECT_TRUE(cantFail(EJitExternalizeBoundData(M, {Name, 4096, false})));
+      EXPECT_TRUE(G->isDeclaration());
+      EXPECT_EQ(G->isDSOLocal(), WasDSOLocal) << Name;
+      EXPECT_FALSE(cantFail(EJitExternalizeBoundData(M, {Name, 4096, false})));
+    }
+    EXPECT_FALSE(verifyModule(M));
+  });
 }
 
 TEST(EJitFinalCodeIdentity,
@@ -920,7 +1065,7 @@ TEST_F(PreparedCodeNative, AotBoundConstLookupPreservesObjectIdentity) {
   const uint32_t AotTable[] = {7, 11, 19, 23};
   const uint32_t OtherTable[] = {7, 11, 19, 23};
   constexpr StringLiteral IR = R"(
-    @lut = external constant [4 x i32]
+    @lut = constant [4 x i32] zeroinitializer
     define i32 @f(i64 %slot, ptr %out) {
       %idx = and i64 %slot, 3
       %p = getelementptr inbounds [4 x i32], ptr @lut, i64 0, i64 %idx
@@ -939,11 +1084,15 @@ TEST_F(PreparedCodeNative, AotBoundConstLookupPreservesObjectIdentity) {
   auto Rejected = EJitPreparedCode::create(std::move(Unbound), scope(), {});
   ASSERT_FALSE(bool(Rejected));
   const std::string Reason = toString(Rejected.takeError());
-  EXPECT_TRUE(StringRef(Reason).contains(
-      "private state or address-observable defined global"));
+  EXPECT_TRUE(StringRef(Reason).contains("address-observable defined global"));
 
   auto Emit = [&](const uint32_t *Table) {
-    return prepared(IR, {{"lut", reinterpret_cast<uintptr_t>(Table), false}});
+    EJitCodeBinding B{"lut", reinterpret_cast<uintptr_t>(Table), false};
+    auto M = module(IR);
+    M.withModuleDo([&](Module &IRModule) {
+      EXPECT_TRUE(cantFail(EJitExternalizeBoundData(IRModule, B)));
+    });
+    return cantFail(EJitPreparedCode::create(std::move(M), scope(), {B}));
   };
   EJitPreparedCodeEmitter E(*J, 1);
   auto First = cantFail(E.link(Emit(AotTable)));
@@ -963,6 +1112,27 @@ TEST_F(PreparedCodeNative, AotBoundConstLookupPreservesObjectIdentity) {
     EXPECT_EQ(reinterpret_cast<Fn>(Other.fn)(Slot, &Seen), OtherTable[Slot & 3]);
     EXPECT_EQ(Seen, &OtherTable[Slot & 3]);
   }
+}
+
+TEST_F(PreparedCodeNative, BoundWritableDefinitionUpdatesRegisteredState) {
+  int32_t State = 41;
+  auto M = module(R"(
+    @state = global i32 0
+    define ptr @f() {
+      %v = load i32, ptr @state
+      %n = add i32 %v, 1
+      store i32 %n, ptr @state
+      ret ptr @state
+    })");
+  EJitCodeBinding B{"state", reinterpret_cast<uintptr_t>(&State), false};
+  M.withModuleDo([&](Module &IRModule) {
+    EXPECT_TRUE(cantFail(EJitExternalizeBoundData(IRModule, B)));
+  });
+  EJitPreparedCodeEmitter E(*J, 1);
+  auto Code = cantFail(
+      E.link(cantFail(EJitPreparedCode::create(std::move(M), scope(), {B}))));
+  EXPECT_EQ(reinterpret_cast<int32_t *(*)()>(Code.fn)(), &State);
+  EXPECT_EQ(State, 42);
 }
 
 TEST_F(PreparedCodeNative, SreBigEndianNormalizationLinksAndReuses) {

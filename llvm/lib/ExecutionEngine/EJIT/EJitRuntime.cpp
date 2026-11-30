@@ -941,6 +941,16 @@ void ejit_taskpool_print_stats() {
                   d.ownerPgoReady,
                   static_cast<unsigned long long>(d.ownerPgoServiced));
 #ifdef EJIT_DIAG_ENABLE
+    if (auto *Driver = gEJIT->compileDriver()) {
+      const auto Counts = Driver->pipelineStats();
+      EJIT_DIAG_RAW(
+          "  pipeline candidate=%llu final=%llu ordinary=%llu "
+          "independent_prepared=%llu (completed worker-step snapshot)",
+          static_cast<unsigned long long>(Counts.candidate),
+          static_cast<unsigned long long>(Counts.final),
+          static_cast<unsigned long long>(Counts.ordinary),
+          static_cast<unsigned long long>(Counts.independentPrepared));
+    }
     for (uint32_t I = 0; I < kEJitSharedMaxConcurrentProfiles; ++I) {
       const auto P = sp->getPgoProgress(I);
       if (!P.active)

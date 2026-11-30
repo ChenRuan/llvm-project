@@ -268,6 +268,11 @@ struct EJitOrcEngine::Impl {
   /// J so it is destroyed BEFORE the LLJIT it links into: a successful emitter
   /// JD is owned by the LLJIT, so the emitter must not outlive it.
   std::unique_ptr<EJitPreparedCodeEmitter> preparedEmitter;
+  EJitAtomicU64 candidatePipelines{0};
+  EJitAtomicU64 finalPipelines{0};
+  EJitAtomicU64 ordinaryPipelines{0};
+  EJitAtomicU64 independentPreparedLoads{0};
+  bool bindRepresentativeData = false;
   PeriodArrayRegistry *periodReg = nullptr;
   EJitRuntimeState *runtimeState = nullptr;
   const SpecializationContext *activeCtx = nullptr;
@@ -798,6 +803,7 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
   auto engine = std::unique_ptr<EJitOrcEngine>(new EJitOrcEngine());
   engine->P->periodReg = &periodReg;
   engine->P->runtimeState = &runtimeState;
+  engine->P->bindRepresentativeData = config.enableRepresentativeSharing;
 #ifdef EJIT_DUMP_SUPPORT
   engine->P->dumpJITDir = config.dumpJITDir;
 #endif
@@ -988,6 +994,7 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
           }
 #endif
 
+          engine->P->ordinaryPipelines.fetchAdd(1);
           engine->P->optimizer->runPipeline(M, *ctx);
 
 #ifdef EJIT_DUMP_SUPPORT
@@ -1183,13 +1190,36 @@ void normalizeModuleForJIT(Module &M, const std::string &origFnName,
 #endif
 }
 
-/// Resolve the effective bindings of every REFERENCED external declaration of
-/// \p M through the same resolution environment loadBitcodeModule defines
-/// symbols from: the period-array registry (array bases / static vars), the
-/// registered user symbols and the SRE libcall table. Returns false with
-/// \p Missing set when a referenced symbol has no binding, so the caller can
-/// fall back to the ordinary ORC route instead of sharing code with an
-/// unresolved external. An unreferenced declaration needs no binding.
+/// Recover AOT state only from an explicit registered data identity, before
+/// any optimizer can fold a JIT-private initializer or create a private copy.
+Error bindRegisteredData(Module &M, PeriodArrayRegistry &Reg,
+                         const std::map<std::string, void *> &UserSymbols) {
+  for (GlobalVariable &GV : M.globals()) {
+    if (GV.isDeclaration() || GV.getName().empty())
+      continue;
+    const std::string Name = GV.getName().str();
+    void *Address = nullptr;
+    if (const auto *Info = Reg.getArrayInfo(Name))
+      Address = Info->baseAddr;
+    else
+      Address = Reg.getStaticVarAddr(Name);
+    if (!Address) {
+      auto It = UserSymbols.find(Name);
+      if (It != UserSymbols.end())
+        Address = It->second;
+    }
+    if (!Address)
+      continue;
+    auto Bound = EJitExternalizeBoundData(
+        M, {Name, reinterpret_cast<uintptr_t>(Address), false});
+    if (!Bound)
+      return Bound.takeError();
+  }
+  return Error::success();
+}
+
+/// Resolve referenced declarations through the same registry/user/libcall
+/// environment used for ordinary linking. Missing bindings cannot be shared.
 bool collectEffectiveBindings(
     Module &M, PeriodArrayRegistry &Reg,
     const std::map<std::string, void *> &UserSymbols,
@@ -1271,6 +1301,8 @@ Expected<EJitCandidateResult> EJitOrcEngine::classifyCandidate(
   Ctx.tier = CompileTier::Instrumented;
   Ctx.samplingSessionId = 0; // no runtime collector or private T1 is allocated
   normalizeModuleForJIT(M, Ctx.fnName, &Ctx);
+  if (auto Err = bindRegisteredData(M, *P->periodReg, P->userSymbols))
+    return std::move(Err);
   std::vector<EJitCodeBinding> Bindings;
   std::string Missing;
   if (!collectEffectiveBindings(M, *P->periodReg, P->userSymbols, Bindings, Missing))
@@ -1283,14 +1315,19 @@ Expected<EJitCandidateResult> EJitOrcEngine::classifyCandidate(
       EJitIdentityDiagnosticOptions{DiagLevel != 0, DiagLevel >= 2 ? 256u : 0u});
   Ctx.candidateCapture = &Capture;
   P->optimizer->clearAnalyses();
+  P->candidatePipelines.fetchAdd(1);
   P->optimizer->runPipeline(M, Ctx);
   P->optimizer->clearAnalyses();
   return Capture.takeResult();
 }
 
-Expected<std::unique_ptr<EJitPreparedCode>> EJitOrcEngine::prepareFinalCode(
-    StringRef bitcodeData, uint64_t cacheKey, const std::string &origFnName,
-    const EJitCodeIdentityScope &Scope) {
+Expected<std::unique_ptr<EJitPreparedCode>>
+EJitOrcEngine::prepareFinalCode(StringRef bitcodeData, uint64_t cacheKey,
+                                const std::string &origFnName,
+                                const EJitCodeIdentityScope &Scope,
+                                orc::ThreadSafeModule *IndependentModule) {
+  if (IndependentModule)
+    *IndependentModule = {};
   const SpecializationContext *Ctx = P->activeCtx;
   if (!Ctx)
     return make_error<StringError>("no active specialization context",
@@ -1315,10 +1352,13 @@ Expected<std::unique_ptr<EJitPreparedCode>> EJitOrcEngine::prepareFinalCode(
     return std::move(Err);
 
   normalizeModuleForJIT(M, origFnName, Ctx);
+  if (auto Err = bindRegisteredData(M, *P->periodReg, P->userSymbols))
+    return std::move(Err);
 
   // The REAL pipeline, identical to the ORC transform layer's, with this
   // engine's active context (profile bundle, tier, dimensions, bound pointers).
   P->optimizer->clearAnalyses();
+  P->finalPipelines.fetchAdd(1);
   P->optimizer->runPipeline(M, *Ctx);
   P->optimizer->clearAnalyses();
   if (verifyModule(M))
@@ -1336,7 +1376,13 @@ Expected<std::unique_ptr<EJitPreparedCode>> EJitOrcEngine::prepareFinalCode(
   BindingScope.bindingGeneration = EJitBindingGeneration(Bindings);
   return EJitPreparedCode::create(
       orc::ThreadSafeModule(std::move(*ModuleOrErr), std::move(CtxOwner)),
-      BindingScope, Bindings);
+      BindingScope, Bindings, {}, IndependentModule);
+}
+
+EJitOrcEngine::PipelineStats EJitOrcEngine::pipelineStats() const {
+  return {P->candidatePipelines.loadAcquire(), P->finalPipelines.loadAcquire(),
+          P->ordinaryPipelines.loadAcquire(),
+          P->independentPreparedLoads.loadAcquire()};
 }
 
 EJitPreparedCodeEmitter *EJitOrcEngine::preparedEmitter() {
@@ -1382,11 +1428,53 @@ Error EJitOrcEngine::loadBitcodeModule(StringRef bitcodeData, uint64_t cacheKey,
   // owner-side prepared-code route (normalizeModuleForJIT) so the two can never
   // diverge.
   normalizeModuleForJIT(**ModuleOrErr, origFnName, P->activeCtx);
+  if (P->bindRepresentativeData)
+    if (auto Err =
+            bindRegisteredData(**ModuleOrErr, *P->periodReg, P->userSymbols))
+      return Err;
+
+  return loadNormalizedModule(
+      orc::ThreadSafeModule(std::move(*ModuleOrErr), std::move(Ctx)), cacheKey,
+      origFnName, false);
+}
+
+Error EJitOrcEngine::loadOptimizedModule(orc::ThreadSafeModule Module,
+                                         uint64_t cacheKey,
+                                         const std::string &origFnName) {
+  if (!Module || !P->J || !P->activeCtx ||
+      P->activeCtx->tier != CompileTier::PGOUse)
+    return make_error<StringError>(
+        "independent prepared emission requires Tier-2",
+        inconvertibleErrorCode());
+  if (Module.withModuleDo([&](llvm::Module &M) {
+        auto *Entry = M.getFunction(origFnName);
+        if (!Entry || Entry->isDeclarationForLinker() ||
+            M.getTargetTriple() != P->J->getTargetTriple() ||
+            M.getDataLayout() != P->J->getDataLayout() || verifyModule(M))
+          return true;
+        // The optimizer may internalize the root before eligibility fails.
+        // Match prepared-code emission's lookup export without rerunning
+        // passes.
+        if (Entry->hasLocalLinkage())
+          Entry->setLinkage(GlobalValue::ExternalLinkage);
+        return false;
+      }))
+    return make_error<StringError>("invalid independent prepared module/target",
+                                   inconvertibleErrorCode());
+  P->independentPreparedLoads.fetchAdd(1);
+  return loadNormalizedModule(std::move(Module), cacheKey, origFnName, true);
+}
+
+Error EJitOrcEngine::loadNormalizedModule(orc::ThreadSafeModule Module,
+                                          uint64_t cacheKey,
+                                          const std::string &origFnName,
+                                          bool Optimized) {
+  llvm::Module &M = *Module.getModuleUnlocked();
 
   // Collect global variable addresses from the registry for symbols
   // that appear as external declarations in the bitcode module.
   orc::SymbolMap globalSymbols;
-  for (GlobalVariable &GV : (*ModuleOrErr)->globals()) {
+  for (GlobalVariable &GV : M.globals()) {
     if (!GV.isDeclaration() || GV.getName().empty())
       continue;
     void *addr = nullptr;
@@ -1413,8 +1501,7 @@ Error EJitOrcEngine::loadBitcodeModule(StringRef bitcodeData, uint64_t cacheKey,
   auto it = P->specDylibs.find(cacheKey);
   if (it != P->specDylibs.end()) {
     if (auto Err = P->J->getExecutionSession().removeJITDylib(*it->second))
-      EJIT_DIAG("loadBitcode key=0x%016lx: remove stale JD FAILED: %s",
-                cacheKey, toString(std::move(Err)).c_str());
+      return Err;
     P->specDylibs.erase(it);
   }
 
@@ -1432,7 +1519,7 @@ Error EJitOrcEngine::loadBitcodeModule(StringRef bitcodeData, uint64_t cacheKey,
 
   // Resolve undefined function symbols from user-registered table.
   // Required for bare-metal where dynamic lookup (dlsym) is unavailable.
-  for (Function &F : (*ModuleOrErr)->functions()) {
+  for (Function &F : M.functions()) {
     if (!F.isDeclaration() || F.getName().empty() ||
         isEJitLocalFreeDimFunction(F))
       continue;
@@ -1445,7 +1532,7 @@ Error EJitOrcEngine::loadBitcodeModule(StringRef bitcodeData, uint64_t cacheKey,
     globalSymbols[P->J->mangleAndIntern(name)] = orc::ExecutorSymbolDef(
         orc::ExecutorAddr::fromPtr(it->second), JITSymbolFlags::Exported);
   }
-  for (GlobalVariable &GV : (*ModuleOrErr)->globals()) {
+  for (GlobalVariable &GV : M.globals()) {
     if (!GV.isDeclaration() || GV.getName().empty())
       continue;
     std::string name = GV.getName().str();
@@ -1461,7 +1548,7 @@ Error EJitOrcEngine::loadBitcodeModule(StringRef bitcodeData, uint64_t cacheKey,
   if (gEJitDiagLevel >= EJIT_LOG_LVL_DEBUG) {
     SmallPtrSet<const Function *, 16> Funcs;
     SmallPtrSet<const GlobalVariable *, 16> Globals;
-    collectReferencedExternalDecls(**ModuleOrErr, Funcs, Globals);
+    collectReferencedExternalDecls(M, Funcs, Globals);
     SmallVector<std::string, 16> Names;
     size_t NF = 0, NG = 0;
     auto tally = [&](const GlobalValue &GV, StringRef Prefix, size_t &Count) {
@@ -1471,11 +1558,11 @@ Error EJitOrcEngine::loadBitcodeModule(StringRef bitcodeData, uint64_t cacheKey,
       if (Names.size() < 32)
         Names.push_back((Prefix + GV.getName()).str());
     };
-    for (const Function &F : (*ModuleOrErr)->functions())
+    for (const Function &F : M.functions())
       if (Funcs.contains(&F) && !F.getName().empty() &&
           !isEJitLocalFreeDimFunction(F))
         tally(F, "f:", NF);
-    for (const GlobalVariable &GV : (*ModuleOrErr)->globals())
+    for (const GlobalVariable &GV : M.globals())
       if (Globals.contains(&GV))
         tally(GV, "g:", NG);
     if (NF || NG)
@@ -1517,19 +1604,19 @@ Error EJitOrcEngine::loadBitcodeModule(StringRef bitcodeData, uint64_t cacheKey,
   // Define all collected symbols in the spec JITDylib before loading the
   // IR module so the JIT linker can resolve external references.
   if (!globalSymbols.empty()) {
-    size_t nGlobals = globalSymbols.size();
-    (void)nGlobals;
     if (auto Err =
             JDOrErr->define(orc::absoluteSymbols(std::move(globalSymbols))))
-      EJIT_DIAG("loadBitcode key=0x%016lx: define %zu global(s) FAILED: %s",
-                cacheKey, nGlobals, toString(std::move(Err)).c_str());
+      return joinErrors(std::move(Err),
+                        P->J->getExecutionSession().removeJITDylib(*JDOrErr));
   }
 
-  if (auto Err = P->J->addIRModule(
-          *JDOrErr,
-          orc::ThreadSafeModule(std::move(*ModuleOrErr), std::move(Ctx)))) {
+  Error AddError =
+      Optimized ? P->J->getIRCompileLayer().add(*JDOrErr, std::move(Module))
+                : P->J->addIRModule(*JDOrErr, std::move(Module));
+  if (AddError) {
     EJIT_DIAG("loadBitcode FAIL key=0x%016lx: add IR module error", cacheKey);
-    return Err;
+    return joinErrors(std::move(AddError),
+                      P->J->getExecutionSession().removeJITDylib(*JDOrErr));
   }
 
   P->specDylibs[cacheKey] = &*JDOrErr;
