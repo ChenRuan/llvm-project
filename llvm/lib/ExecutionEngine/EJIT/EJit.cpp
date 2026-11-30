@@ -325,7 +325,9 @@ EJit::EJit(const Config &config) : config_(config) {
   if (!initFailed_) {
     regPhase_ = RegistrationPhase::Frozen;
     if (config_.compileMode == CompileMode::Async) {
-      if (config_.enablePgo || config_.enableProfileAudit)
+      // ASAN mode has priority: it never arms the PGO/audit tier flow.
+      if ((config_.enablePgo || config_.enableProfileAudit) &&
+          !config_.enableAsan)
         compileDriver_->sharedTaskPool()->setPgoEnabled(
             true, kEJitRepresentativeDispatchQuota,
             EJIT_SRE_PGO_MAX_CONCURRENT_PROFILES,

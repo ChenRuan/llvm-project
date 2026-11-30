@@ -11,6 +11,8 @@
 
 #include "llvm/ExecutionEngine/EJIT/EJitFieldFoldSupport.h"
 
+namespace llvm::ejit {
+
 struct EJitAsanCapture;
 
 /// PASS6: JIT-time specialization pass. Scans the module for load instructions
@@ -27,6 +29,13 @@ public:
   void setAsanCapture(EJitAsanCapture *Capture) {
     asanCapture_ = Capture;
   }
+
+  /// Final-module drift walk (pipeline end, BEFORE stub emission): classify
+  /// every surviving annotated load — bound-anchored survivors become
+  /// drift entry records, others count into driftUncovered with a reason —
+  /// and enumerate every registered object's annotated fields into the
+  /// capture for the full-scope probe watch.
+  void captureDriftSites(const Module &M, EJitAsanCapture &Capture) const;
 #endif
 
 private:

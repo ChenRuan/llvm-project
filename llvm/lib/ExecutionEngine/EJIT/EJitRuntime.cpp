@@ -100,13 +100,6 @@ static_assert(kEJitMaxFuncIndex == kEJitSharedMaxFuncIndex,
 
 static EJit *gEJIT = nullptr;
 
-#ifdef EJIT_ASAN
-// ejit_enable_asan_mode() staging: read exactly once by ejitInitImpl and
-// folded into Config; calls after init are rejected with a log line (the
-// emitted stubs of already-compiled versions would be missing otherwise).
-static bool gEJitAsanEntryChecksRequested = false;
-#endif
-
 #ifdef EJIT_DIAG_ENABLE
 EJitAtomicU64 gIcacheNullFillSkips;
 constexpr uint64_t kIcacheNullFillLogEvery = 1000;
@@ -149,14 +142,17 @@ static_assert(sizeof(ejit_config_t) == (sizeof(void *) == 8 ? 24 : 16));
 static_assert(std::is_standard_layout<ejit_config_t>::value,
               "ejit_config_t must be standard-layout for a stable C ABI");
 
-// Shared init implementation for ejit_init / ejit_init_pgo. \p forcePgo forces
-// the online-PGO auto-trigger on regardless of the (unversioned) config.
-// \p forceRepresentative additionally forces the default-off representative-PGO
-// group opt-in; the group admission gate still rejects a configuration that
-// cannot satisfy the V1 policy (async + normal online PGO).
+// Shared init implementation for ejit_init / ejit_init_pgo /
+// ejit_init_representative / ejit_init_pgo_preserved / ejit_init_asan.
+// \p forcePgo forces the online-PGO auto-trigger on regardless of the
+// (unversioned) config; \p forceRepresentative additionally forces the
+// default-off representative-PGO group opt-in; \p preserveDimensions the
+// preserved-dimension PGO variant; \p forceAsan does the same for the
+// EJIT-ASAN mode.
 static ejit_status_t ejitInitImpl(const ejit_config_t *config, bool forcePgo,
                                   bool forceRepresentative = false,
-                                  bool preserveDimensions = false) {
+                                  bool preserveDimensions = false,
+                                  bool forceAsan = false) {
   if (gEJIT) {
     if (gEJIT->preservesDimensions() !=
             (preserveDimensions || forceRepresentative) ||
@@ -191,7 +187,7 @@ static ejit_status_t ejitInitImpl(const ejit_config_t *config, bool forcePgo,
   cfg.preserveDimensions = preserveDimensions || forceRepresentative;
   cfg.enableVersionHashes = cfg.preserveDimensions;
 #ifdef EJIT_ASAN
-  cfg.enableAsanEntryChecks = gEJitAsanEntryChecksRequested;
+  cfg.enableAsan = forceAsan;
 #endif
 
   gEJIT = new (std::nothrow) EJit(cfg);
@@ -241,6 +237,15 @@ ejit_status_t ejit_pgo_set_sample_interval(uint32_t interval) {
   EJIT_DIAG("PGO sample interval=1/%u quota=%u", interval,
             pool->tier2Threshold());
   return EJIT_OK;
+}
+
+ejit_status_t ejit_init_asan(const ejit_config_t *config) {
+#ifdef EJIT_ASAN
+  return ejitInitImpl(config, /*forcePgo=*/false, /*forceRepresentative=*/false,
+                     /*preserveDimensions=*/false, /*forceAsan=*/true);
+#else
+  return EJIT_ERR_DISABLED;
+#endif
 }
 
 ejit_status_t ejit_init_representative(const ejit_config_t *config) {
@@ -1656,41 +1661,45 @@ ejit_status_t ejit_asan_dump(void) {
 #endif
 }
 
-ejit_status_t ejit_enable_asan_mode(void) {
-#ifdef EJIT_ASAN
-  if (gEJIT) {
-    EJIT_DIAG("enable_asan_mode ignored: ejit_init already done");
-    return EJIT_ERR_INVALID_PARAM;
-  }
-  gEJitAsanEntryChecksRequested = true;
-  EJIT_DIAG("asan entry instrumentation requested: subsequent compiles "
-            "emit entry stubs");
-  return EJIT_OK;
-#else
-  return EJIT_ERR_DISABLED;
-#endif
-}
-
 ejit_status_t ejit_asan_rotation_status(void) {
 #ifdef EJIT_ASAN
   // Read-only snapshot of the shared rotation state, callable from any core
   // at any time (the blob is static storage; no owner or init gate). Cores
   // that never served a check stay silent to keep the serial ring small.
   const uint32_t UsedSlots = gEJitAsanState.slotsUsed.loadAcquire();
-  EJIT_DIAG_RAW("[EJIT-ASAN] rotation slots=%u/%d sites=%u",
-                UsedSlots, EJIT_ASAN_MAX_SLOTS,
-                gEJitAsanState.siteCounter.loadRelaxed());
+  const uint32_t Sites = gEJitAsanState.siteCounter.loadRelaxed();
+  uint32_t DriftSites = 0;
+  for (uint32_t Si = 0; Si < Sites && Si < EJIT_ASAN_MAX_SITES; ++Si)
+    if (gEJitAsanState.sites[Si].published.loadAcquire() &&
+        gEJitAsanState.sites[Si].kind == kEJitAsanKindDrift)
+      ++DriftSites;
+  EJIT_DIAG_RAW("[EJIT-ASAN] rotation slots=%u/%d sites=%u drift_sites=%u",
+                UsedSlots, EJIT_ASAN_MAX_SLOTS, Sites, DriftSites);
+  // Per-slot lines are audit depth: VERBOSE only.
+  for (uint32_t I = 0; I < UsedSlots && I < EJIT_ASAN_MAX_SLOTS; ++I) {
+    const EJitAsanSlot &S = gEJitAsanState.slots[I];
+    EJIT_DIAG_VERBOSE("[EJIT-ASAN] rotation slot=%u(%s) bound=%u sites=%u",
+                      I, S.name, S.boundCount.loadRelaxed(),
+                      S.activeSites.loadRelaxed());
+  }
   for (uint32_t I = 0; I < EJIT_ASAN_MAX_CORES; ++I) {
     const EJitAsanCell &C = gEJitAsanState.cells[I];
     if (C.checks == 0 && C.cycles == 0)
       continue;
     const char *Name = C.slot < UsedSlots ? gEJitAsanState.slots[C.slot].name
                                           : "";
+    // Sub the NEXT activated call will check: (bound*W - countdown)/W; a
+    // fully drained window reports the last sub-window served.
+    const uint32_t W = EJIT_ASAN_ROTATION_WINDOW;
+    const uint32_t Bound = C.bound ? C.bound : 1;
+    const uint32_t Total = Bound * W;
+    uint32_t Sub = (Total - C.countdown) / W;
+    if (Sub >= Bound)
+      Sub = Bound - 1;
     EJIT_DIAG_RAW(
-        "[EJIT-ASAN] rotation core=%u slot=%u(%s) window=%u/%d cycles=%u "
-        "checks=%u",
-        I, C.slot, Name, C.countdown, EJIT_ASAN_ROTATION_WINDOW, C.cycles,
-        C.checks);
+        "[EJIT-ASAN] rotation core=%u slot=%u(%s) sub=%u bound=%u "
+        "window=%u/%u cycles=%u checks=%u",
+        I, C.slot, Name, Sub, Bound, C.countdown, Total, C.cycles, C.checks);
   }
   return EJIT_OK;
 #else
