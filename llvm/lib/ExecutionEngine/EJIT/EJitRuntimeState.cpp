@@ -26,6 +26,17 @@ PeriodArrayRegistry::getPointerPeriodBounds(const std::string &varName) const {
   return It == pointerBounds_.end() ? nullptr : &It->second;
 }
 
+bool PeriodArrayRegistry::isWithinExplicitPointerBounds(const void *Base,
+                                                        uintptr_t Address,
+                                                        uint64_t Bytes) const {
+  const uintptr_t Start = reinterpret_cast<uintptr_t>(Base);
+  for (const auto &[Name, Bounds] : pointerBounds_)
+    if (Bounds.base == Base && (Address < Start || Bytes > Bounds.size ||
+                                Address - Start > Bounds.size - Bytes))
+      return false;
+  return true;
+}
+
 std::optional<PointerPeriodBounds>
 PeriodArrayRegistry::resolvePointerPeriodBounds(const std::string &varName,
                                                const void *Pointee) const {

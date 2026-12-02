@@ -147,6 +147,7 @@ private:
   std::optional<uint8_t> preservedInstance(StringRef Period) const;
   void initPreservedDimensions(Module &M);
   Constant *tryReplacePreservedLoad(LoadInst *LI, const DataLayout &DL);
+  Constant *tryReplacePreservedPointerLoad(LoadInst *LI, const DataLayout &DL);
 
   struct BoundPointerState {
     EJitBoundPointerView view;

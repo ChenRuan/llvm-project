@@ -62,8 +62,12 @@ void EJitStructFieldPass::initFromModule(Module &M) {
         auto *PN = dyn_cast<MDString>(Sub->getOperand(1));
         size_t sz = 0;
         if (Sub->getNumOperands() >= 3)
-          if (auto *CI = mdconst::dyn_extract<ConstantInt>(Sub->getOperand(2)))
+          if (auto *CI =
+                  mdconst::dyn_extract<ConstantInt>(Sub->getOperand(2))) {
+            if (CI->getValue().getActiveBits() > 64)
+              continue;
             sz = CI->getZExtValue();
+          }
         if (PN)
           gvPeriodMap_[&GV] = {PN->getString().str(), true, sz};
       } else if (Tag->getString() == TAG_EJIT_GROUP) {
@@ -1344,8 +1348,16 @@ struct AbsoluteGEPChain {
       : RootAddress(PointerBits, 0) {}
 };
 
+struct PreservedPointerWitness {
+  const AssumedArgMap &dimensions;
+  const SmallVectorImpl<std::pair<std::string, uint8_t>> &instances;
+  const LoadInst *root = nullptr;
+  uintptr_t address = 0;
+};
+
 static std::optional<AbsoluteGEPChain>
-collectAbsoluteGEPChain(const Value *Ptr, const DataLayout &DL) {
+collectAbsoluteGEPChain(const Value *Ptr, const DataLayout &DL,
+                        const PreservedPointerWitness *Witness = nullptr) {
   constexpr unsigned HostPointerBits = sizeof(uintptr_t) * 8;
   if (!Ptr || !Ptr->getType()->isPointerTy() ||
       Ptr->getType()->getPointerAddressSpace() != 0 ||
@@ -1356,15 +1368,26 @@ collectAbsoluteGEPChain(const Value *Ptr, const DataLayout &DL) {
   AbsoluteGEPChain Chain(HostPointerBits);
   const Value *V = Ptr;
   while (V) {
-    V = V->stripPointerCasts();
+    if (Witness) {
+      while (const auto *Cast = dyn_cast<BitCastOperator>(V))
+        V = Cast->getOperand(0);
+    } else {
+      V = V->stripPointerCasts();
+    }
     auto *GEP = dyn_cast<GEPOperator>(V);
     if (!GEP)
       break;
+    if (Witness && Chain.LeafToRoot.size() == 16)
+      return std::nullopt;
     Chain.LeafToRoot.push_back(GEP);
     V = GEP->getPointerOperand();
   }
 
   V = V ? V->stripPointerCasts() : nullptr;
+  if (Witness && Witness->root && V == Witness->root) {
+    Chain.RootAddress = APInt(HostPointerBits, Witness->address);
+    return Chain;
+  }
   auto *IntToPtr = dyn_cast_or_null<ConstantExpr>(V);
   if (!IntToPtr || IntToPtr->getOpcode() != Instruction::IntToPtr ||
       !IntToPtr->getType()->isPointerTy() ||
@@ -1380,9 +1403,10 @@ collectAbsoluteGEPChain(const Value *Ptr, const DataLayout &DL) {
 static std::optional<APInt>
 getAbsoluteTarget(const Value *Ptr, const DataLayout &DL,
                   const EJitFreeDimAssumptions &Assumed,
-                  bool *UsedAssumption = nullptr) {
+                  bool *UsedAssumption = nullptr,
+                  const PreservedPointerWitness *Witness = nullptr) {
   constexpr unsigned HostPointerBits = sizeof(uintptr_t) * 8;
-  auto Chain = collectAbsoluteGEPChain(Ptr, DL);
+  auto Chain = collectAbsoluteGEPChain(Ptr, DL, Witness);
   if (!Chain)
     return std::nullopt;
 
@@ -1497,11 +1521,12 @@ static bool absoluteAddressInObject(const APInt &Address, uintptr_t ObjectBase,
 /// insufficient: every flagged intermediate address must stay within the
 /// same allocation, and an inbounds GEP's base must already be in that
 /// allocation (or one-past it).
-static bool absoluteGEPChainFitsObject(const Value *Ptr, const DataLayout &DL,
-                                       const EJitFreeDimAssumptions &Assumed,
-                                       uintptr_t ObjectBase,
-                                       uint64_t ObjectSize) {
-  auto Chain = collectAbsoluteGEPChain(Ptr, DL);
+static bool
+absoluteGEPChainFitsObject(const Value *Ptr, const DataLayout &DL,
+                           const EJitFreeDimAssumptions &Assumed,
+                           uintptr_t ObjectBase, uint64_t ObjectSize,
+                           const PreservedPointerWitness *Witness = nullptr) {
+  auto Chain = collectAbsoluteGEPChain(Ptr, DL, Witness);
   if (!Chain)
     return false;
 
@@ -1623,13 +1648,17 @@ static bool boundedPointerFieldAuthorized(const GlobalVariable &GV,
 
 // Retain a fixed outer-element selector, not just a nonzero result obtained
 // by setting an arbitrary dynamic outer index to its free-dim witness.
-static bool hasConstantWitnessElement(const AbsoluteGEPChain &Chain,
-                                      uintptr_t Base, uint64_t Stride,
-                                      uint64_t Element, const DataLayout &DL,
-                                      const EJitFreeDimAssumptions &Assumed) {
+static bool
+hasConstantWitnessElement(const AbsoluteGEPChain &Chain, uintptr_t Base,
+                          uint64_t Stride, uint64_t Element,
+                          const DataLayout &DL,
+                          const EJitFreeDimAssumptions &Assumed,
+                          const PreservedPointerWitness *Witness = nullptr) {
   APInt Current = Chain.RootAddress;
   EJitFreeDimAssumptions NoAssumed;
   NoAssumed.phiInputs = Assumed.phiInputs;
+  if (Witness)
+    NoAssumed.values = Witness->dimensions;
   for (auto It = Chain.LeafToRoot.rbegin(); It != Chain.LeafToRoot.rend();
        ++It) {
     const GEPOperator *GEP = *It;
@@ -1662,15 +1691,16 @@ static bool hasConstantWitnessElement(const AbsoluteGEPChain &Chain,
 // This trusted minimum extent is never registered or used by strict checking.
 static const char *checkLightweightPointerWitness(
     const GlobalVariable &GV, LoadInst *LI, uintptr_t Base, uintptr_t Target,
-    uint64_t AccessSize, const PeriodConstOffsetMap &Fields, const DataLayout &DL,
-    const EJitFreeDimAssumptions &Assumed) {
+    uint64_t AccessSize, const PeriodConstOffsetMap &Fields,
+    const DataLayout &DL, const EJitFreeDimAssumptions &Assumed,
+    const PreservedPointerWitness *Witness = nullptr) {
   if (!Base)
     return "null-pointer-base";
   if (Target < Base)
     return "witness-before-pointer-base";
   const uint64_t Relative = Target - Base;
-  auto Chain = collectAbsoluteGEPChain(LI->getPointerOperand(), DL);
-  if (!Chain || Chain->LeafToRoot.empty())
+  auto Chain = collectAbsoluteGEPChain(LI->getPointerOperand(), DL, Witness);
+  if (!Chain || (Chain->LeafToRoot.empty() && !Witness))
     return "invalid-gep-witness";
   bool Present = false;
   auto Layout = getPointerFieldLayout(GV, Present);
@@ -1684,6 +1714,8 @@ static const char *checkLightweightPointerWitness(
   } else {
     // Legacy offsets alone do not describe a field's width. Preserve typed
     // witnesses; opaque byte chains without layout stay live.
+    if (Chain->LeafToRoot.empty())
+      return "legacy-witness-missing-type";
     if (Chain->RootAddress.getZExtValue() != Base)
       return "legacy-witness-missing-type";
     Type *RootTy = Chain->LeafToRoot.back()->getSourceElementType();
@@ -1708,7 +1740,7 @@ static const char *checkLightweightPointerWitness(
     return "nonzero-witness-unanchored-root";
   if (Relative >= Stride &&
       !hasConstantWitnessElement(*Chain, Base, Stride, Relative / Stride, DL,
-                                 Assumed))
+                                 Assumed, Witness))
     return "nonzero-witness-dynamic-element";
   const uint64_t ElementOffset = Relative - Relative % Stride;
   if (ElementOffset > std::numeric_limits<uint64_t>::max() - Stride)
@@ -1718,10 +1750,14 @@ static const char *checkLightweightPointerWitness(
   if (!absoluteRangeContains(Base, Extent, Target, AccessSize, CheckedRelative))
     return "witness-extent-overflow";
   if (!absoluteGEPChainFitsObject(LI->getPointerOperand(), DL, Assumed, Base,
-                                  Extent))
+                                  Extent, Witness))
     return "invalid-gep-witness";
   return nullptr;
 }
+
+static Constant *readPreservedConstant(const uint8_t *Data, uint64_t Size,
+                                       uint64_t Offset, Type *Ty,
+                                       const DataLayout &DL);
 
 /// Resolve a period_const load after IPSCCP/InstCombine has propagated a period
 /// pointer into a callee and folded its GEP into an absolute address. For a
@@ -1731,10 +1767,11 @@ static const char *checkLightweightPointerWitness(
 /// witness checks. Unbounded pointers additionally accept anchored free-dim
 /// witnesses under the deployment's readable-pointee and lifecycle contract.
 /// Allocator-discovered bounds add strict folds only after legacy matching.
-static Constant *tryReplacePeriodAbsoluteAddress(
+static const uint8_t *findPeriodAbsoluteAddress(
     LoadInst *LI, const Function &F, const GVPeriodMap &gvMap,
     const PeriodConstOffsetMap &periodConstFieldMap, PeriodArrayRegistry &reg,
-    const DataLayout &DL, const EJitFreeDimAssumptions &Assumed) {
+    const DataLayout &DL, const EJitFreeDimAssumptions &Assumed,
+    const PreservedPointerWitness *Witness = nullptr) {
   if (LI->isVolatile() || LI->isAtomic())
     return nullptr;
   TypeSize AccessTypeSize = DL.getTypeStoreSize(LI->getType());
@@ -1743,7 +1780,7 @@ static Constant *tryReplacePeriodAbsoluteAddress(
   const uint64_t AccessSize = AccessTypeSize.getFixedValue();
   bool UsedAssumption = false;
   auto TargetValue = getAbsoluteTarget(LI->getPointerOperand(), DL, Assumed,
-                                        &UsedAssumption);
+                                       &UsedAssumption, Witness);
   if (!TargetValue)
     return nullptr;
   const uintptr_t Target = static_cast<uintptr_t>(TargetValue->getZExtValue());
@@ -1777,11 +1814,18 @@ static Constant *tryReplacePeriodAbsoluteAddress(
       void *Pointee = nullptr;
       std::memcpy(&Pointee, PointerSlot, sizeof(Pointee));
       const uintptr_t PointeeBase = reinterpret_cast<uintptr_t>(Pointee);
+      if (Witness &&
+          !reg.isWithinExplicitPointerBounds(Pointee, Target, AccessSize)) {
+        EJIT_DIAG_VERBOSE("preserved-dim pointer load kept: "
+                          "explicit-alias-bounds gv=%s",
+                          GV->getName().str().c_str());
+        continue;
+      }
       const std::string Name = GV->getName().str();
       const bool Explicit = reg.getPointerPeriodBounds(Name);
       // Preserve existing constant-address matches before consulting discovery.
       // Explicit bounds always select strict checking, including on failure.
-      if (!Explicit && !UsedAssumption && PointeeBase &&
+      if (!Witness && !Explicit && !UsedAssumption && PointeeBase &&
           Target >= PointeeBase) {
         const uint64_t FieldOffset = Target - PointeeBase;
         auto FieldIt = periodConstFieldMap.find(GV);
@@ -1803,12 +1847,27 @@ static Constant *tryReplacePeriodAbsoluteAddress(
         if (Bounds)
           StrictBases.push_back(reinterpret_cast<uintptr_t>(Bounds->base));
       }
+      if (Witness) {
+        bool Present = false;
+        auto Layout = getPointerFieldLayout(*GV, Present);
+        auto Instance = llvm::find_if(Witness->instances, [&](const auto &I) {
+          return I.first == Info.periodName;
+        });
+        if (!Layout || Instance == Witness->instances.end() || !PointeeBase ||
+            Target < PointeeBase ||
+            (Target - PointeeBase) / Layout->Stride != Instance->second) {
+          EJIT_DIAG_VERBOSE("preserved-dim pointer load kept: "
+                            "untracked-element-or-layout gv=%s",
+                            GV->getName().str().c_str());
+          continue;
+        }
+      }
       uint64_t Relative = 0;
       const char *Rejection = nullptr;
-      if (!Bounds && !Explicit && UsedAssumption) {
-        Rejection = checkLightweightPointerWitness(*GV, LI, PointeeBase, Target,
-                                                   AccessSize, periodConstFieldMap,
-                                                   DL, Assumed);
+      if (!Bounds && !Explicit && (UsedAssumption || Witness)) {
+        Rejection = checkLightweightPointerWitness(
+            *GV, LI, PointeeBase, Target, AccessSize, periodConstFieldMap, DL,
+            Assumed, Witness);
         if (!Rejection) {
           LightweightBases.push_back(PointeeBase);
           continue;
@@ -1823,7 +1882,7 @@ static Constant *tryReplacePeriodAbsoluteAddress(
                                       AccessSize, Relative))
         Rejection = "access-out-of-bounds";
       else if (!absoluteGEPChainFitsObject(LI->getPointerOperand(), DL, Assumed,
-                                           PointeeBase, Bounds->size))
+                                           PointeeBase, Bounds->size, Witness))
         Rejection = "invalid-gep-witness";
       else if (!boundedPointerFieldAuthorized(*GV, Bounds->size, Relative,
                                               AccessSize))
@@ -1861,7 +1920,7 @@ static Constant *tryReplacePeriodAbsoluteAddress(
     if (!absoluteRangeContains(ObjectBase, Object->size, Target, AccessSize,
                                Relative) ||
         !absoluteGEPChainFitsObject(LI->getPointerOperand(), DL, Assumed,
-                                    ObjectBase, Object->size) ||
+                                    ObjectBase, Object->size, Witness) ||
         !absoluteFieldAuthorized(GV, Info, periodConstFieldMap, Relative,
                                  AccessSize, DL))
       continue;
@@ -1876,7 +1935,7 @@ static Constant *tryReplacePeriodAbsoluteAddress(
   // arbitrary map entry from winning. Cross-lifecycle or otherwise eligible
   // overlap remains ambiguous.
   if (!Matches && DiscoveredMatches == 1)
-    return createConstantFromMemory(DiscoveredCandidate, LI->getType(), DL);
+    return DiscoveredCandidate;
   // Existing strict/legacy winners keep their precedence. A second global
   // name must not rescue strict rejection of the same pointer allocation.
   if (!Matches && !DiscoveredMatches && !LightweightBases.empty()) {
@@ -1891,8 +1950,7 @@ static Constant *tryReplacePeriodAbsoluteAddress(
       EJIT_DIAG_VERBOSE("period absolute load folded fn=%s "
                         "reason=lightweight-anchored-element-witness",
                         F.getName().str().c_str());
-      return createConstantFromMemory(reinterpret_cast<const uint8_t *>(Target),
-                                      LI->getType(), DL);
+      return reinterpret_cast<const uint8_t *>(Target);
     }
     EJIT_DIAG_VERBOSE("period absolute load rejected fn=%s "
                       "reason=ambiguous-lightweight-registration matches=%zu",
@@ -1904,7 +1962,23 @@ static Constant *tryReplacePeriodAbsoluteAddress(
                       F.getName().str().c_str(), Matches, DiscoveredMatches);
   if (Matches != 1)
     return nullptr;
-  return createConstantFromMemory(Candidate, LI->getType(), DL);
+  return Candidate;
+}
+
+static Constant *tryReplacePeriodAbsoluteAddress(
+    LoadInst *LI, const Function &F, const GVPeriodMap &gvMap,
+    const PeriodConstOffsetMap &periodConstFieldMap, PeriodArrayRegistry &reg,
+    const DataLayout &DL, const EJitFreeDimAssumptions &Assumed,
+    const PreservedPointerWitness *Witness = nullptr) {
+  const uint8_t *Address = findPeriodAbsoluteAddress(
+      LI, F, gvMap, periodConstFieldMap, reg, DL, Assumed, Witness);
+  if (!Address)
+    return nullptr;
+  return Witness
+             ? readPreservedConstant(
+                   Address, DL.getTypeStoreSize(LI->getType()).getFixedValue(),
+                   0, LI->getType(), DL)
+             : createConstantFromMemory(Address, LI->getType(), DL);
 }
 
 static Constant *tryReplaceBoundPointer(LoadInst *LI, const uint8_t *Data,
@@ -2356,8 +2430,7 @@ static void logReplaceFailure(LoadInst *LI, const GVPeriodMap &gvMap,
 }
 #endif
 
-// The preserved-dimension policy never falls back to the legacy pointer-base
-// or absolute-address patterns. A failed proof costs a fold, not correctness.
+// Dimension identities are evaluator facts, never substitutions in live IR.
 void EJitStructFieldPass::setPreservedDimensions(
     const SpecializationContext &Ctx) {
   preserveDimensions_ = true;
@@ -2635,6 +2708,105 @@ static Constant *readPreservedConstant(const uint8_t *Data, uint64_t Size,
                          APFloat(Semantics, APInt(Bytes * 8, Bits)));
 }
 
+Constant *
+EJitStructFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
+                                                    const DataLayout &DL) {
+  if (DL.getPointerSizeInBits(0) != sizeof(uintptr_t) * 8 ||
+      DL.getIndexSizeInBits(0) != sizeof(uintptr_t) * 8 ||
+      DL.isNonIntegralAddressSpace(0))
+    return nullptr;
+  Function *Root = LI->getModule()->getFunction(boundRootFunction_);
+  if (!Root)
+    return nullptr;
+
+  GVPeriodMap Eligible;
+  for (const auto &[GV, Info] : gvPeriodMap_) {
+    if (!GV->getValueType()->isPointerTy() || GV->getAddressSpace() != 0 ||
+        GV->getValueType()->getPointerAddressSpace() != 0 ||
+        !preservedInstance(Info.periodName) ||
+        !hasAbsoluteAddressContract(*Root, Info.periodName))
+      continue;
+    unsigned Tags = 0;
+    bool ValidShape = true;
+    for (const MDOperand &Op : GV->getMetadata(MD_EJIT_METADATA)->operands())
+      if (auto *Sub = dyn_cast<MDNode>(Op.get()))
+        if (Sub->getNumOperands() >= 1)
+          if (auto *Tag = dyn_cast<MDString>(Sub->getOperand(0)))
+            if (Tag->getString() == TAG_EJIT_GROUP_INDEXED) {
+              ++Tags;
+              auto *Size =
+                  Sub->getNumOperands() == 3
+                      ? mdconst::dyn_extract<ConstantInt>(Sub->getOperand(2))
+                      : nullptr;
+              ValidShape &= Size && Size->getValue().getActiveBits() <= 64 &&
+                            Size->getZExtValue() == Info.arraySize;
+            } else if (Tag->getString() == TAG_EJIT_GROUP) {
+              ++Tags;
+              ValidShape &= Sub->getNumOperands() == 2;
+            }
+    if (Tags != 1 || !ValidShape)
+      continue;
+    if (Info.isArray) {
+      const auto *Registered = registry_.getArrayInfo(GV->getName().str());
+      if (!Registered || Registered->periodName != Info.periodName ||
+          Registered->arraySize != Info.arraySize)
+        continue;
+    } else if (*preservedInstance(Info.periodName) != 0 ||
+               !registry_.getStaticVarAddr(GV->getName().str())) {
+      continue;
+    }
+    Eligible.insert({GV, Info});
+  }
+  if (Eligible.empty())
+    return nullptr;
+
+  PreservedPointerWitness Witness{preservedArgs_.values, preservedDimensions_};
+  const Value *Base = LI->getPointerOperand();
+  for (unsigned Depth = 0; Depth != 16; ++Depth) {
+    if (const auto *GEP = dyn_cast<GEPOperator>(Base))
+      Base = GEP->getPointerOperand();
+    else if (const auto *Cast = dyn_cast<BitCastOperator>(Base))
+      Base = Cast->getOperand(0);
+    else
+      break;
+  }
+  if (const auto *Pointer = dyn_cast<LoadInst>(Base)) {
+    const uint16_t One = 1;
+    const bool HostLittle = *reinterpret_cast<const uint8_t *>(&One) != 0;
+    if (DL.isLittleEndian() != HostLittle)
+      return nullptr;
+    const auto *GV = dyn_cast<GlobalVariable>(Pointer->getPointerOperand());
+    if (!Pointer->isSimple() || !Pointer->getType()->isPointerTy() ||
+        Pointer->getType()->getPointerAddressSpace() != 0 || !GV ||
+        !Eligible.count(GV))
+      return nullptr;
+    const auto &Info = Eligible.find(GV)->second;
+    void *Slot = Info.isArray
+                     ? registry_.getArrayInfo(GV->getName().str())->baseAddr
+                     : registry_.getStaticVarAddr(GV->getName().str());
+    if (!Slot)
+      return nullptr;
+    void *Pointee = nullptr;
+    std::memcpy(&Pointee, Slot, sizeof(Pointee));
+    if (!Pointee)
+      return nullptr;
+    Witness.root = Pointer;
+    Witness.address = reinterpret_cast<uintptr_t>(Pointee);
+    GVPeriodMap Own;
+    Own.insert({GV, Info});
+    // Validate our own root without reading: another registration may still
+    // veto this address. The full-map check below performs the only read.
+    if (!findPeriodAbsoluteAddress(LI, *Root, Own, periodConstFieldMap_,
+                                   registry_, DL, preservedLoadArgs_, &Witness))
+      return nullptr;
+  }
+  // Only the scalar load result is replaced. The pointer load and every live
+  // address/store/call use retain the original dimension arguments.
+  return tryReplacePeriodAbsoluteAddress(LI, *Root, Eligible,
+                                         periodConstFieldMap_, registry_, DL,
+                                         preservedLoadArgs_, &Witness);
+}
+
 Constant *EJitStructFieldPass::tryReplacePreservedLoad(LoadInst *LI,
                                                        const DataLayout &DL) {
   auto Reject = [](const char *Reason) -> Constant * {
@@ -2659,8 +2831,11 @@ Constant *EJitStructFieldPass::tryReplacePreservedLoad(LoadInst *LI,
     return Reject("unsupported-scalar-type");
   auto Address =
       getPreservedOffset(LI->getPointerOperand(), DL, preservedLoadArgs_);
-  if (!Address)
+  if (!Address) {
+    if (Constant *C = tryReplacePreservedPointerLoad(LI, DL))
+      return C;
     return Reject("unknown-or-unbounded-address");
+  }
   const uint64_t Offset = Address->second;
   const uint64_t Bytes = DL.getTypeStoreSize(Ty).getFixedValue();
 
