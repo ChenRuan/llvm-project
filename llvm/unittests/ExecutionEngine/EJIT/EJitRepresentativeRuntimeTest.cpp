@@ -2444,7 +2444,8 @@ enum class PreparedDataCase { None, PrivateCounter, BoundAotCounter };
 void checkBoundPointerMemberSharing(
     bool FoldBound, bool Unequal, bool CancelBeforeSampling = false,
     bool RejectWrongFormal = false,
-    PreparedDataCase Data = PreparedDataCase::None) {
+    PreparedDataCase Data = PreparedDataCase::None, bool GlobalPointer = false,
+    bool PointerBounds = false) {
   CrossCoreReset Reset;
   initRuntimeOnce();
   std::array<uint32_t, 6> Values{};
@@ -2457,6 +2458,37 @@ void checkBoundPointerMemberSharing(
   LLVMContext Ctx;
   auto M = buildEntryModule(Ctx, RepresentativeRuntime::entryName(), "cfg",
                             true, FoldBound);
+  void *Pointer = Values.data();
+  if (GlobalPointer) {
+    auto *F = M->getFunction(RepresentativeRuntime::entryName());
+    auto *GV = new GlobalVariable(*M, PointerType::getUnqual(Ctx), false,
+                                  GlobalValue::ExternalLinkage, nullptr,
+                                  "rep_pointer_cfg");
+    auto *Field = MDNode::get(
+        Ctx,
+        {ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(Ctx), 0)),
+         ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(Ctx), 4))});
+    auto *Layout = MDNode::get(
+        Ctx,
+        {MDString::get(Ctx, "ejit_pointer_layout"),
+         ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(Ctx), 4)),
+         Field});
+    auto *Group = MDNode::get(
+        Ctx,
+        {MDString::get(Ctx, "ejit_group_indexed"), MDString::get(Ctx, "cell"),
+         ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(Ctx), 0))});
+    GV->setMetadata("ejit.metadata", MDNode::get(Ctx, {Group, Layout}));
+    LoadInst *FieldLoad = nullptr;
+    for (auto &BB : *F)
+      for (auto &I : BB)
+        if (I.getName() == "bound.value")
+          FieldLoad = dyn_cast<LoadInst>(&I);
+    ASSERT_NE(FieldLoad, nullptr);
+    IRBuilder<> B(FieldLoad);
+    auto *Root = B.CreateLoad(PointerType::getUnqual(Ctx), GV);
+    FieldLoad->setOperand(0, B.CreateGEP(B.getInt32Ty(), Root, F->getArg(0)));
+    FieldLoad->setMetadata("ejit.period_const", MDNode::get(Ctx, {}));
+  }
   uint32_t AotCounter = 0;
   if (Data != PreparedDataCase::None) {
     auto *F = M->getFunction(RepresentativeRuntime::entryName());
@@ -2483,9 +2515,18 @@ void checkBoundPointerMemberSharing(
   ASSERT_TRUE(OwnerLoader.registerBitcode(RepresentativeRuntime::entryName(),
       reinterpret_cast<const uint8_t *>(BC.data()), BC.size()));
   OwnerState.getRegistry().registerArray("cell", "cfg", Rows, kCells);
+  if (GlobalPointer) {
+    OwnerState.getRegistry().registerArray("cell", "rep_pointer_cfg", &Pointer,
+                                           0);
+    if (PointerBounds)
+      ASSERT_TRUE(OwnerState.getRegistry().registerPointerPeriodBounds(
+          "rep_pointer_cfg", Pointer, sizeof(Values)));
+  }
   EJitCompileDriver Owner(C, OwnerState, OwnerLoader);
   EJitCompileDriver Peer(C, PeerState, PeerLoader);
   registerCrossCoreOwnerSymbols(Owner);
+  if (GlobalPointer)
+    Owner.registerSymbol("rep_pointer_cfg", &Pointer);
   if (Data == PreparedDataCase::BoundAotCounter)
     Owner.registerSymbol("rep_aot_counter", &AotCounter);
   auto *OP = Owner.sharedTaskPool();
@@ -2678,6 +2719,22 @@ TEST(EJitCrossCoreRuntime, EqualBoundFieldsShareAcrossSixAddressesAndRebind) {
 
 TEST(EJitCrossCoreRuntime, DifferentBoundFieldsDoNotShareWrongConstants) {
   checkBoundPointerMemberSharing(true, true);
+}
+
+TEST(EJitCrossCoreRuntime, PreservedGlobalPointerFieldsShareAndRebind) {
+  for (bool Bounds : {false, true}) {
+    SCOPED_TRACE(Bounds);
+    checkBoundPointerMemberSharing(true, false, false, false,
+                                   PreparedDataCase::None, true, Bounds);
+  }
+}
+
+TEST(EJitCrossCoreRuntime, DifferentPreservedGlobalPointerFieldsStaySeparate) {
+  for (bool Bounds : {false, true}) {
+    SCOPED_TRACE(Bounds);
+    checkBoundPointerMemberSharing(true, true, false, false,
+                                   PreparedDataCase::None, true, Bounds);
+  }
 }
 
 TEST(EJitCrossCoreRuntime, UnannotatedBoundLoadsStayDynamicInSharedCode) {
