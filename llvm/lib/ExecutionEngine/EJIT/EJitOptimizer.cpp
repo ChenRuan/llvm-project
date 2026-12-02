@@ -407,12 +407,12 @@ static void preparePreservedEntryReferences(Module &M, StringRef EntryName) {
 #ifdef EJIT_ASAN
 /// Emit the EJIT-ASAN entry stub (see EJIT_ASAN_CHECK.md for the shape) at
 /// the very end of runPipeline, after the last StructFieldPass run and the
-/// audit snapshot, so no later pass can re-fold the check loads. One
-/// activated call checks exactly ONE bound argument (rank K = K-th distinct
-/// bound argument, ascending): folded fields compare their baked constant,
-/// drift fields report the observed value through the hook; everything
-/// rejoins — report-only. An out-of-range sub falls through the switch
-/// default and checks nothing.
+/// audit snapshot, so no later pass can re-fold the check loads. Every
+/// function with its own bound folds gets a stub; one gate call per entry,
+/// and the gate's returned rank selects the bound argument this scan
+/// checks — all of its published fields. Folded fields compare their baked
+/// constant, drift fields report the observed value through the hook;
+/// everything rejoins — report-only.
 static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
   EJitAsanCapture *Cap = Ctx.asanCapture;
   if (!Cap || Cap->entryFolds.empty())
@@ -438,8 +438,6 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
               EJIT_ASAN_MAX_SLOTS, Ctx.fnName.c_str());
     return;
   }
-  // Rank = distinct bound arguments with at least one published site,
-  // ascending; a budget-skipped fold contributes no rank.
   SmallVector<EJitAsanEntryFold *, 8> Published;
   unsigned BudgetSkipped = 0;
   for (EJitAsanEntryFold &EF : Cap->entryFolds) {
@@ -457,6 +455,10 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
     EF.siteId = Site;
     Published.push_back(&EF);
   }
+  if (Published.empty())
+    // Everything own was budget-skipped: a gate-only stub would charge the
+    // function for nothing.
+    return;
   if (BudgetSkipped)
     // One line per compile, mirroring the version-budget discipline — this
     // capture's remaining folds stay worker-probe-only.
@@ -468,8 +470,12 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
     if (!is_contained(RankArgs, EF->argNo))
       RankArgs.push_back(EF->argNo);
   sort(RankArgs);
-  // Before emission: the version goes live only after the compile, so the
-  // next arming on any core serves every bound argument it checks.
+  // Before emission, and only once at least one site is published: this
+  // ordering is the gate's liveness invariant — a nonzero boundCount
+  // implies activeSites >= 1 implies a real stub exists, so an armed slot
+  // can never be a dead slot the claim path might rename. The version goes
+  // live only after the compile, so the next arming on any core serves
+  // every bound argument this stub scans.
   ejitAsanSetSlotBound(Slot, RankArgs.size());
 
   LLVMContext &C = M.getContext();
@@ -491,6 +497,45 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
   BasicBlock *Cont = Head->splitBasicBlock(It, "asan.cont");
   Head->getTerminator()->eraseFromParent();
   IRBuilder<> B(Head);
+#ifdef EJIT_FREESTANDING
+  // The per-core schedule is one plain global (the platform gives every
+  // core its own instance), so the stub reaches it with one constant load:
+  // a call of a NON-served function costs that load, a compare, and a
+  // branch — no call, no write, no shared traffic. Only the served
+  // function's calls go further: the countdown skip below, then the gate.
+  auto *Cell = cast<GlobalVariable>(
+      M.getOrInsertGlobal("__ejit_asan_cell", B.getInt8Ty()));
+  auto *ActAddr =
+      B.CreateGEP(B.getInt8Ty(), Cell,
+                  B.getInt64(offsetof(EJitAsanCell, active)), "asan.cact");
+  Value *Act =
+      B.CreateAlignedLoad(B.getInt32Ty(), ActAddr, Align(4), "asan.active");
+  Value *Go = B.CreateOr(
+      B.CreateICmpEQ(Act, B.getInt32(0), "asan.idle"),
+      B.CreateICmpEQ(Act, B.getInt32(Slot + 1), "asan.mine"), "asan.go");
+  BasicBlock *Served = BasicBlock::Create(C, "asan.served", F, Cont);
+  B.CreateCondBr(Go, Served, Cont);
+  B.SetInsertPoint(Served);
+  // Interval skip, inline on the private cell: a plain load and store, the
+  // owning core is the only writer.
+  auto *CdAddr =
+      B.CreateGEP(B.getInt8Ty(), Cell,
+                  B.getInt64(offsetof(EJitAsanCell, countdown)), "asan.ccd");
+  Value *Cd =
+      B.CreateAlignedLoad(B.getInt32Ty(), CdAddr, Align(4), "asan.cd");
+  BasicBlock *Dec = BasicBlock::Create(C, "asan.dec", F, Cont);
+  BasicBlock *GateBB = BasicBlock::Create(C, "asan.gate", F, Cont);
+  B.CreateCondBr(B.CreateICmpNE(Cd, B.getInt32(0), "asan.skip"), Dec, GateBB);
+  B.SetInsertPoint(Dec);
+  B.CreateAlignedStore(B.CreateSub(Cd, B.getInt32(1), "asan.next"), CdAddr,
+                       Align(4));
+  B.CreateBr(Cont);
+  B.SetInsertPoint(GateBB);
+#else
+  BasicBlock *GateBB = BasicBlock::Create(C, "asan.gate", F, Cont);
+  B.CreateBr(GateBB);
+  B.SetInsertPoint(GateBB);
+#endif
   CallInst *Sub = B.CreateCall(Gate, {B.getInt32(Slot)}, "asan.sub");
   SwitchInst *Rotate =
       B.CreateSwitch(Sub, Cont, static_cast<unsigned>(RankArgs.size()));
@@ -509,10 +554,10 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
       Value *Addr =
           B.CreateInBoundsGEP(B.getInt8Ty(), Arg, B.getInt64(EF->byteOffset));
       if (!EF->folded) {
-        // Drift observation: every activated call reports the field value
-        // through the hook — no comparison here; the hook protocol judges
-        // it against the last-seen baseline. Acquire when the original
-        // load was atomic.
+        // Drift observation: every scan of this argument reports the field
+        // value through the hook — no comparison here; the hook protocol
+        // judges it against the last-seen baseline. Acquire when the
+        // original load was atomic.
         LoadInst *V = B.CreateAlignedLoad(LoadTy, Addr, MaybeAlign(EF->align));
         if (EF->atomic)
           V->setAtomic(AtomicOrdering::Acquire);
@@ -553,6 +598,7 @@ static void captureAsanDrift(Module &M, const SpecializationContext &Ctx,
     LocalPeriods.push_back({Dim.periodName, Dim.cellIdx});
   EJitStructFieldPass Pass(Registry, Ctx.boundPointers, Ctx.fnName,
                            LocalPeriods);
+  Pass.setAsanNoFoldLoads(Ctx.asanMode);
   Pass.initFromModule(M);
   Pass.captureDriftSites(M, *Ctx.asanCapture);
 }
@@ -638,6 +684,9 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
   // Phase 1 is common to Gen/Use. In preserved mode, period values exist
   // only in the load evaluator; the real arguments remain in executable IR.
   const auto BoundViews = resolveBoundViews(M, ctx, preserveDimensions_);
+  EJIT_DIAG("bound views fn=%s resolved=%llu/%llu", ctx.fnName.c_str(),
+            static_cast<unsigned long long>(BoundViews.size()),
+            static_cast<unsigned long long>(ctx.boundPointers.size()));
   applyBoundPointerFacts(M, ctx);
   preReplacePeriodIndices(M, ctx);
   runInstCombine(M);
@@ -942,7 +991,7 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
 #endif
 #ifdef EJIT_ASAN
     captureAsanDrift(M, ctx, registry_);
-    if (ctx.asanEntryChecks)
+    if (ctx.asanMode)
       emitAsanEntryChecks(M, ctx);
 #endif
     EJIT_DIAG_VERBOSE("pipeline done (Tier-2) func=%s key=0x%016lx",
@@ -959,7 +1008,7 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
 #endif
 #ifdef EJIT_ASAN
   captureAsanDrift(M, ctx, registry_);
-  if (ctx.asanEntryChecks)
+  if (ctx.asanMode)
     emitAsanEntryChecks(M, ctx);
 #endif
   EJIT_DIAG_VERBOSE("pipeline done func=%s key=0x%016lx", ctx.fnName.c_str(),
@@ -1422,6 +1471,7 @@ void EJitOptimizer::runStructFieldPass(
     EJitStructFieldPass Pass(registry_, BoundPointers, ctx.fnName, LocalPeriods);
 #ifdef EJIT_ASAN
     Pass.setAsanCapture(ctx.asanCapture);
+    Pass.setAsanNoFoldLoads(ctx.asanMode);
 #endif
     Run(Pass);
   }

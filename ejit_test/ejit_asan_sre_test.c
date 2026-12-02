@@ -59,8 +59,8 @@ int test_ejit_asan_start(void) {
   if (ejit_sre_current_core_id() != 6)
     return -1;
   ejit_set_log_level(EJIT_LOG_INFO);
-  // ASAN test mode: the plain pipeline (PGO off) with the bound_ptr entry
-  // stubs forced on (see EJIT_ASAN_CHECK.md).
+  // ASAN test mode: the plain pipeline (PGO off). The mode itself is the
+  // opt-in; the entry scans start as soon as functions compile.
   return ejit_init_asan(0);
 }
 
@@ -79,9 +79,6 @@ int test_ejit_asan_sample(void) {
     return -2;
   if (ejit_asan_probe(1, 0, 0) != 16)
     return -3;
-  ejit_status_t publish = ejit_publish_pending_code();
-  if (publish != EJIT_OK && publish != EJIT_ERR_DISABLED)
-    return -4;
   for (uint32_t i = 1; i <= 65536; ++i) {
     if (ejit_asan_probe(1, (uint16_t)i, i) != i + 16)
       return -5;
@@ -92,7 +89,7 @@ int test_ejit_asan_sample(void) {
         now.compileFailed != before.compileFailed ||
         now.publishFailed != before.publishFailed)
       return -6;
-    if (now.asyncCompiles >= before.asyncCompiles + 2 &&
+    if (now.asyncCompiles >= before.asyncCompiles + 1 &&
         now.cacheHits > before.cacheHits)
       return 0;
     (void)SRE_TaskDelay(1);
@@ -142,33 +139,35 @@ int test_ejit_asan_bound_sample(void) {
 }
 
 // The family break: call the bound probe with the divergent member
-// FamilyB. Report-only: every call still returns the BAKED computation
-// (scale=7), which is exactly the wrong-answer symptom the entry stub is
-// there to surface. Only this function is instrumented in the demo, so its
-// slot is the only one: the rotation serves it a check on the very first
-// call after any re-arm, regardless of window state.
+// FamilyB. The ASAN-mode version is annotation-blind — no baked constant —
+// so every call returns the REAL computation (FamilyB's scale=9): the
+// wrong-answer symptom is gone by construction, and the entry stub's scans
+// record the family break as drift evidence instead. The bound probe is
+// the demo's only function with a bound_ptr argument; one scan fires per
+// skip interval (6400 calls apart at the pinned knob).
 int test_ejit_asan_bound_inject(void) {
   if (ejit_sre_current_core_id() != 16 ||
       !ejit_is_active("asan_cell", 1))
     return -1;
-  for (uint32_t i = 1; i <= 512; ++i)
-    if (ejit_asan_bound_probe(1, &gAsanFamilyB, i) != 7u * i + 1u)
+  // One full skip interval plus margin, so a scan lands inside the loop.
+  for (uint32_t i = 1; i <= 6600; ++i)
+    if (ejit_asan_bound_probe(1, &gAsanFamilyB, i) != 9u * i + 1u)
       return -2;
   return 0;
 }
 
-// The drift half of the entry stub: probeBias never folds, so the stub
-// observes it through the CURRENT bound argument on every activated call.
-// Move FamilyB's copy away from the compile-time baseline (0): every call
-// now returns the REAL value (7i+1+3) and the dump reports a kind=drift
-// row whose object=bound@<FamilyB> names the member that moved.
+// The drift half of the entry stub: probeBias is observed through the
+// CURRENT bound argument on every scan. Move FamilyB's copy away from the
+// compile-time baseline (0): every call returns the REAL value (9i+1+3)
+// and the dump reports a kind=drift row whose object=bound@<FamilyB>
+// names the member that moved.
 int test_ejit_asan_drift_inject(void) {
   if (ejit_sre_current_core_id() != 16 ||
       !ejit_is_active("asan_cell", 1))
     return -1;
   __atomic_store_n(&gAsanFamilyB.probeBias, 3u, __ATOMIC_RELEASE);
-  for (uint32_t i = 1; i <= 512; ++i)
-    if (ejit_asan_bound_probe(1, &gAsanFamilyB, i) != 7u * i + 1u + 3u)
+  for (uint32_t i = 1; i <= 6600; ++i)
+    if (ejit_asan_bound_probe(1, &gAsanFamilyB, i) != 9u * i + 1u + 3u)
       return -2;
   return 0;
 }
