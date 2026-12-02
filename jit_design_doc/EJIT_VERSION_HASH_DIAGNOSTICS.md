@@ -9,6 +9,21 @@ It retains the representative mode's authorized-load-only specialization policy.
 It is not ordinary PGO with just an extra logging flag: pointer-period folding
 can also differ from the ordinary specializing pipeline.
 
+The preserved policy now also evaluates authorized scalar loads rooted in a
+registered global pointer, or an absolute address tied to that registration.
+The compiler-provided pointee layout, field width, selected period instance and
+registration must agree. Explicit bounds remain authoritative; stale or short
+bounds are not rescued through another alias. Missing or ambiguous evidence
+keeps the load live. For an unknown-size pointer, the existing anchored-element
+witness contract applies, not arbitrary heap probing.
+
+Only the authorized scalar result is replaced. Cell/TRP arguments, pointer
+loads, address calculations, stores and call arguments are not substituted with
+the selected instance. This restores covered `pointer[cell].field[slot % N]`
+folds without turning preserved mode back into ordinary argument specialization.
+It does not add arbitrary nested-pointer or PHI folding support, nor does it
+guarantee parity with every ordinary-mode fold. No new product option is needed.
+
 Use the same initialization entry on the compiler and business cores. Mixed
 preserved/ordinary policies reject attachment instead of silently using the
 worker's policy. Repeating the same entry is allowed. The C configuration ABI,
@@ -118,3 +133,11 @@ disabled capture, truncated labels, real unresolved-symbol failure/retry,
 and compiler/peer policy mismatch. Big-endian object compilation and lipo root
 checks complement native tests; SDK final linking and real multicore board
 acceptance remain separate product validation.
+
+Preserved-pointer regressions compare ordinary and preserved policies across
+360 pipeline configurations (cell 0/1/5, slot periods 5/10, known/unknown bounds,
+O2/O3 and compilation tiers). Separate native runs execute 64 real T1 calls,
+consume their counters in T2, execute T2 and check the original cell/slot/address
+arguments. The representative stack additionally checks six-member sharing,
+unequal field values, dynamic writes and deactivate/update/reactivate. These are
+correctness checks, not a measurement of recovered product performance.
