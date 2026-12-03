@@ -226,6 +226,8 @@ add_llvm_unittest(EJitRepresentativeGroupTests
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitRepresentativeGroup.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitOptimizer.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitStructFieldPass.cpp
+  ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitFieldFoldSupport.cpp
+  ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitPreservedFieldPass.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitPreparedCode.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitVersionHashes.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitVersionCodeHash.cpp
@@ -318,6 +320,8 @@ add_llvm_unittest(EJITRepresentativeRuntimeTests
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitOrcEngine.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitOptimizer.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitStructFieldPass.cpp
+  ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitFieldFoldSupport.cpp
+  ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitPreservedFieldPass.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitPreparedCode.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitVersionHashes.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitVersionCodeHash.cpp

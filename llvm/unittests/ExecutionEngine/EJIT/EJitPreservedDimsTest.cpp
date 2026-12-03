@@ -9,7 +9,7 @@
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOptimizer.h"
 #include "llvm/ExecutionEngine/EJIT/EJitPreservedScalar.h"
-#include "llvm/ExecutionEngine/EJIT/EJitStructFieldPass.h"
+#include "llvm/ExecutionEngine/EJIT/EJitPreservedFieldPass.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
@@ -138,7 +138,7 @@ static unsigned loads(const Function &F) {
 
 static void replace(Module &M, PeriodArrayRegistry &R,
                     const SpecializationContext &C) {
-  EJitStructFieldPass P(R, C.boundPointers, C.fnName);
+  EJitPreservedFieldPass P(R, C.boundPointers, C.fnName);
   P.setPreservedDimensions(C);
   P.initFromModule(M);
   FunctionAnalysisManager AM;
@@ -240,7 +240,7 @@ TEST(PreservedStatic, RejectsMissingLifecycleRegistrationAndBounds) {
     }
     if (Test.Pointer)
       ASSERT_TRUE(R.registerPointerPeriodBounds("static_cfg", Pointer, Test.Bounds));
-    EJitStructFieldPass Pass(R);
+    EJitPreservedFieldPass Pass(R);
     Pass.setPreservedDimensions(context());
     Pass.initFromModule(*M);
     FunctionAnalysisManager AM;
@@ -305,7 +305,7 @@ TEST(PreservedStatic, RootSlotBoundsVetoDirectAndAbsoluteReads) {
     R.registerStaticVar("static_cfg", &Pointer);
     ASSERT_TRUE(R.registerPointerPeriodBounds("static_cfg", Data, sizeof(Data)));
     ASSERT_TRUE(R.registerPointerPeriodBounds("slot_alias", &Pointer, 1));
-    EJitStructFieldPass Pass(R);
+    EJitPreservedFieldPass Pass(R);
     Pass.setPreservedDimensions(context());
     Pass.initFromModule(*M);
     FunctionAnalysisManager AM;
@@ -358,7 +358,7 @@ TEST(PreservedStatic, UnrelatedRootsDoNotOverwriteRelevantBoundsFailure) {
     R.registerStaticVar("noise", &Other);
     ASSERT_TRUE(R.registerPointerPeriodBounds("static_cfg", Data, 4));
     ASSERT_TRUE(R.registerPointerPeriodBounds("noise_slot", &Other, 1));
-    EJitStructFieldPass Pass(R);
+    EJitPreservedFieldPass Pass(R);
     Pass.setPreservedDimensions(context());
     Pass.initFromModule(*M);
     FunctionAnalysisManager AM;
@@ -391,7 +391,7 @@ TEST(PreservedStatic, RejectionTallyExcludesUnmarkedLoadsAndResetsPerFunction) {
   )");
   ASSERT_TRUE(M);
   PeriodArrayRegistry R;
-  EJitStructFieldPass Pass(R);
+  EJitPreservedFieldPass Pass(R);
   Pass.setPreservedDimensions(context());
   Pass.initFromModule(*M);
   FunctionAnalysisManager AM;
@@ -418,7 +418,7 @@ TEST(PreservedStatic, InitializationBudgetFailuresAreVisible) {
         Spec.dimensions.push_back({"extra", 0});
     }
     PeriodArrayRegistry R;
-    EJitStructFieldPass Pass(R);
+    EJitPreservedFieldPass Pass(R);
     Pass.setPreservedDimensions(Spec);
     Pass.initFromModule(*M);
     FunctionAnalysisManager AM;
@@ -595,7 +595,7 @@ TEST_F(PreservedDimsTest, HelperInferenceUsesAllDirectCallEdges) {
 TEST_F(PreservedDimsTest, ReinitializationDiscardsDeletedIRMaps) {
   auto M = parse(C, DynamicBody);
   ASSERT_TRUE(M);
-  EJitStructFieldPass P(R);
+  EJitPreservedFieldPass P(R);
   P.setPreservedDimensions(context());
   P.initFromModule(*M);
   M.reset();

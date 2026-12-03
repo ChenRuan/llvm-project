@@ -6,7 +6,7 @@
 
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOptimizer.h"
-#include "llvm/ExecutionEngine/EJIT/EJitStructFieldPass.h"
+#include "llvm/ExecutionEngine/EJIT/EJitPreservedFieldPass.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
@@ -397,7 +397,7 @@ TEST(EJitPreservedAddress, PointerHopPreservesSpecificSlotRejection) {
   SpecializationContext Spec;
   Spec.fnName = "probe";
   Spec.dimensions.push_back({"cell", 1});
-  EJitStructFieldPass Pass(R);
+  EJitPreservedFieldPass Pass(R);
   Pass.setPreservedDimensions(Spec);
   Pass.initFromModule(*M);
   FunctionAnalysisManager AM;
@@ -418,7 +418,7 @@ TEST(EJitPreservedAddress, SuccessfulPhiRetryDoesNotCountAsRejected) {
   SpecializationContext Spec;
   Spec.fnName = "probe";
   Spec.dimensions.push_back({"cell", 1});
-  EJitStructFieldPass Pass(R);
+  EJitPreservedFieldPass Pass(R);
   Pass.setPreservedDimensions(Spec);
   Pass.initFromModule(*M);
   FunctionAnalysisManager AM;
@@ -460,7 +460,7 @@ TEST(EJitPreservedAddress, ChildVectorLaneUsesPackedStoreStride) {
   SpecializationContext Spec;
   Spec.fnName = "probe";
   Spec.dimensions.push_back({"cell", 0});
-  EJitStructFieldPass Pass(R);
+  EJitPreservedFieldPass Pass(R);
   Pass.setPreservedDimensions(Spec);
   Pass.initFromModule(*M);
   FunctionAnalysisManager AM;
@@ -718,7 +718,7 @@ TEST(EJitPreservedAddress, CorrelatesPhisFromTheSameMerge) {
   SpecializationContext Spec;
   Spec.fnName = "probe";
   Spec.dimensions.push_back({"cell", 0});
-  EJitStructFieldPass Pass(R);
+  EJitPreservedFieldPass Pass(R);
   Pass.setPreservedDimensions(Spec);
   Pass.initFromModule(*M);
   FunctionAnalysisManager AM;
@@ -755,7 +755,7 @@ TEST(EJitPreservedAddress, RejectsWrongKnownIncomingEdge) {
   SpecializationContext Spec;
   Spec.fnName = "probe";
   Spec.dimensions.push_back({"cell", 0});
-  EJitStructFieldPass Pass(R);
+  EJitPreservedFieldPass Pass(R);
   Pass.setPreservedDimensions(Spec);
   Pass.initFromModule(*M);
   FunctionAnalysisManager AM;
@@ -803,7 +803,7 @@ TEST(EJitPreservedAddress, RejectsPhisFromDifferentLoopIterations) {
   SpecializationContext Spec;
   Spec.fnName = "probe";
   Spec.dimensions.push_back({"cell", 0});
-  EJitStructFieldPass Pass(R);
+  EJitPreservedFieldPass Pass(R);
   Pass.setPreservedDimensions(Spec);
   Pass.initFromModule(*M);
   FunctionAnalysisManager AM;
