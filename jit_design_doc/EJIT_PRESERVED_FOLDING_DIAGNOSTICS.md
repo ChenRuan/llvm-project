@@ -4,6 +4,25 @@
 The representative mode uses the same folding policy, then compares complete
 prepared-code identities before sharing physical Tier-2 code.
 
+## Pass Boundary
+
+The optimizer selects exactly one field pass at each existing specialization
+point: `EJitStructFieldPass` for ordinary specialization, or
+`EJitPreservedFieldPass` for preserved dimensions. The latter owns its member
+facts, closed-call-region inference, PHI reachability and rejection statistics.
+It cannot fall through to ordinary pointer-root replacement.
+
+Both use `EJitFieldFoldSupport` and the private field-fold utilities for metadata,
+borrowed views, address evaluation, authorization and memory checks. Audit
+instrumentation and representative frozen-value recording remain shared.
+Pass placement, repetition, analysis invalidation and folding budgets are
+unchanged. There is no new runtime option, SDK binding or Clang flag.
+
+Direct C++ pass users that previously called `setPreservedDimensions` on
+`EJitStructFieldPass` must use `EJitPreservedFieldPass` instead, then set the
+context and rebuild module facts with `initFromModule` as before. The runtime C
+initialization API is unchanged.
+
 ## What Is Specialized
 
 Only authorized loads are evaluated using the current member's dimension
