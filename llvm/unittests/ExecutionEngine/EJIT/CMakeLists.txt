@@ -35,6 +35,12 @@ add_llvm_unittest(EJITTests
   PARTIAL_SOURCES_INTENDED
   )
 
+# These test objects call bitcode, JITLink, transform and native target APIs
+# directly; a dependency of libLLVMEJIT.so is not a direct executable input.
+if(BUILD_SHARED_LIBS)
+  llvm_config(EJITTests BitReader BitWriter ipo JITLink ScalarOpts
+    TransformUtils Vectorize native nativecodegen)
+endif()
 if(EJIT_DUMP_SUPPORT)
   target_compile_definitions(EJITTests PRIVATE EJIT_DUMP_SUPPORT)
 endif()

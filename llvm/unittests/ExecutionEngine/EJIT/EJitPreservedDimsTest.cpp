@@ -54,7 +54,7 @@ static std::string staticConfigIR(bool Pointer, StringRef Period = "static",
       !0 = !{!1, !2)" + (Pointer && Layout ? std::string(", !8") : "") +
       "}\n!1 = !{!\"" + (Indexed ? "ejit_group_indexed" : "ejit_group") +
       "\", !\"" + Period.str() + "\"" +
-      (Indexed ? std::string(Pointer ? ", i64 0" : ", i64 2") : "") +
+      (Indexed ? std::string(Pointer ? ", i32 0" : ", i32 2") : "") +
       R"(}
       !2 = !{!"ejit_period_const_field", i64 4}
       !3 = !{!4, !5}
@@ -163,15 +163,26 @@ TEST(PreservedStatic, ScalarFoldsWithoutDimension) {
   EXPECT_EQ(Value->getZExtValue(), 37u);
 }
 
-TEST(PreservedStatic, PointerFieldFoldsWithoutFreezingRoot) {
+static void checkStaticPointerField(bool Indexed, bool Bounds, bool Absolute) {
   LLVMContext C;
-  auto M = parseIR(C, staticConfigIR(true));
+  auto M = parseIR(C, staticConfigIR(true, "static", Indexed));
   ASSERT_TRUE(M);
   uint8_t Data[8] = {0, 0, 0, 0, 43, 0, 0, 0};
   void *Pointer = Data;
+  if (Absolute)
+    for (Instruction &I : instructions(M->getFunction("f")))
+      if (I.getName() == "v")
+        I.setOperand(0, ConstantExpr::getIntToPtr(
+            ConstantInt::get(Type::getInt64Ty(C),
+                             reinterpret_cast<uintptr_t>(Data + 4)),
+            PointerType::getUnqual(C)));
   PeriodArrayRegistry R;
-  R.registerStaticVar("static_cfg", &Pointer);
-  ASSERT_TRUE(R.registerPointerPeriodBounds("static_cfg", Pointer, sizeof(Data)));
+  if (Indexed)
+    R.registerArray("static", "static_cfg", &Pointer, 0);
+  else
+    R.registerStaticVar("static_cfg", &Pointer);
+  if (Bounds)
+    ASSERT_TRUE(R.registerPointerPeriodBounds("static_cfg", Pointer, sizeof(Data)));
   auto *F = M->getFunction("f");
   LoadInst *Root = nullptr;
   GetElementPtrInst *Address = nullptr;
@@ -201,6 +212,17 @@ TEST(PreservedStatic, PointerFieldFoldsWithoutFreezingRoot) {
   }
 }
 
+TEST(PreservedStatic, PointerFieldFoldsWithoutFreezingRoot) {
+  for (bool Indexed : {false, true})
+    for (bool Bounds : {false, true})
+      for (bool Absolute : {false, true}) {
+        SCOPED_TRACE(Indexed);
+        SCOPED_TRACE(Bounds);
+        SCOPED_TRACE(Absolute);
+        checkStaticPointerField(Indexed, Bounds, Absolute);
+      }
+}
+
 TEST(PreservedStatic, RejectsMissingLifecycleRegistrationAndBounds) {
   struct Case {
     bool Pointer;
@@ -219,7 +241,11 @@ TEST(PreservedStatic, RejectsMissingLifecycleRegistrationAndBounds) {
       {true, "static", false, false, 0, true, 16, "missing-or-invalid-pointer-layout"},
       {true, "static", false, true, 1, true, 16, "untracked-pointer-element"},
       {true, "other", false, true, 0, true, 16, "no-eligible-pointer-root"},
-      {true, "static", true, true, 0, true, 16, "no-eligible-pointer-root"},
+      {true, "static", true, false, 0, true, 16, "missing-or-invalid-pointer-layout"},
+      {true, "static", true, true, 1, true, 16, "untracked-pointer-element"},
+      {true, "other", true, true, 0, true, 16, "no-eligible-pointer-root"},
+      {true, "static", true, true, 0, false, 16, "witness-root-not-registered"},
+      {true, "static", true, true, 0, true, 4, "explicit-alias-bounds"},
       {true, "static", false, true, 0, false, 16, "witness-root-not-registered"},
       {true, "static", false, true, 0, true, 4, "explicit-alias-bounds"}};
   for (const auto &Test : Cases) {
@@ -287,10 +313,10 @@ TEST(PreservedStatic, ScalarFoldEliminatesGuardedTraceCalls) {
   }
 }
 
-TEST(PreservedStatic, RootSlotBoundsVetoDirectAndAbsoluteReads) {
+static void checkStaticRootSlotBounds(bool Indexed) {
   for (bool Absolute : {false, true}) {
     LLVMContext C;
-    auto M = parseIR(C, staticConfigIR(true));
+    auto M = parseIR(C, staticConfigIR(true, "static", Indexed));
     ASSERT_TRUE(M);
     alignas(64) uint8_t Data[16] = {0, 0, 0, 0, 43};
     alignas(64) void *Pointer = Data;
@@ -302,7 +328,10 @@ TEST(PreservedStatic, RootSlotBoundsVetoDirectAndAbsoluteReads) {
                                reinterpret_cast<uintptr_t>(Data + 4)),
               PointerType::getUnqual(C)));
     PeriodArrayRegistry R;
-    R.registerStaticVar("static_cfg", &Pointer);
+    if (Indexed)
+      R.registerArray("static", "static_cfg", &Pointer, 0);
+    else
+      R.registerStaticVar("static_cfg", &Pointer);
     ASSERT_TRUE(R.registerPointerPeriodBounds("static_cfg", Data, sizeof(Data)));
     ASSERT_TRUE(R.registerPointerPeriodBounds("slot_alias", &Pointer, 1));
     EJitPreservedFieldPass Pass(R);
@@ -313,6 +342,11 @@ TEST(PreservedStatic, RootSlotBoundsVetoDirectAndAbsoluteReads) {
     EXPECT_EQ(markedLoads(*M), 1u);
     EXPECT_EQ(Pass.preservedRejections().lookup("explicit-pointer-slot-bounds"), 1u);
   }
+}
+
+TEST(PreservedStatic, RootSlotBoundsVetoDirectAndAbsoluteReads) {
+  checkStaticRootSlotBounds(false);
+  checkStaticRootSlotBounds(true);
 }
 
 TEST(PreservedStatic, RegisteredRootSlotMayFollowSeparatePointeeObject) {

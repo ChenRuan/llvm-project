@@ -45,6 +45,14 @@ using namespace llvm::ejit::fieldfold;
 
 namespace llvm::ejit::fieldfold {
 
+bool isStaticPeriodRoot(const GlobalVariable &GV, const GVPeriodInfo &Info) {
+  // The frontend encodes pointer roots as indexed with unknown extent (zero),
+  // including static roots. This authorizes element zero, not a static array.
+  return Info.periodName == kEJitStaticPeriod &&
+         (!Info.isArray ||
+          (GV.getValueType()->isPointerTy() && Info.arraySize == 0));
+}
+
 //===----------------------------------------------------------------------===//
 // IR analysis helpers
 //===----------------------------------------------------------------------===//
@@ -1458,7 +1466,7 @@ const uint8_t *findPeriodAbsoluteAddress(
         auto Instance = llvm::find_if(Instances, [&](const auto &I) {
           return I.first == Info.periodName;
         });
-        const bool Static = !Info.isArray && Info.periodName == kEJitStaticPeriod;
+        const bool Static = isStaticPeriodRoot(*GV, Info);
         if (Layout && (Static || Instance != Instances.end()) && PointeeBase &&
             Target >= PointeeBase &&
             (Target - PointeeBase) / Layout->Stride ==
@@ -1502,7 +1510,7 @@ const uint8_t *findPeriodAbsoluteAddress(
         auto Instance = llvm::find_if(Witness->instances, [&](const auto &I) {
           return I.first == Info.periodName;
         });
-        const bool Static = !Info.isArray && Info.periodName == kEJitStaticPeriod;
+        const bool Static = isStaticPeriodRoot(*GV, Info);
         if (!Layout) {
           Note("missing-or-invalid-pointer-layout");
           continue;
