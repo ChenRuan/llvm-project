@@ -24,6 +24,8 @@ add_llvm_unittest(EJITTests
   EJitPgoTest.cpp
   EJitPreservedDimsTest.cpp
   EJitPreservedPointerTest.cpp
+  EJitPreservedAddressTest.cpp
+  EJitTaskPoolTypesTest.cpp
   EJitVersionHashesTest.cpp
   EJitVersionCodeHashTest.cpp
   EJitVpMergeTest.cpp

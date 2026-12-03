@@ -57,8 +57,15 @@ public:
   getPointerPeriodBounds(const std::string &varName) const;
   /// A physical extent can veto a read even when its alias is not eligible to
   /// authorize that read. This check alone never authorizes an access.
+  /// Only separately registered global slots may exclude an adjacent object's
+  /// one-past endpoint; indirect pointers retain the conservative default.
   bool isWithinExplicitPointerBounds(const void *Base, uintptr_t Address,
-                                     uint64_t Bytes) const;
+                                     uint64_t Bytes,
+                                     bool IncludeOnePast = true) const;
+  /// Positive extent proof for an indirect pointee. All explicit containing
+  /// extents constrain the result, including interior and one-past pointers.
+  std::optional<PointerPeriodBounds>
+  resolvePointerPointeeBounds(const void *Pointee) const;
   /// Initialization only; the provider is immutable while workers run.
   void setAllocationSizeLookup(AllocationSizeLookup Lookup) {
     allocationSizeLookup_ = Lookup;

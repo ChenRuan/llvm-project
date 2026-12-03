@@ -5969,7 +5969,11 @@ TEST_F(SharedTaskPoolTest, SharedPgoHonorsConcurrentProfileLimit) {
 
 TEST_F(SharedTaskPoolTest,
        DesignatedOwnerWorkerServesConcurrentPgoProducerCores) {
+#ifdef EJIT_SRE_SHARED_TASKPOOL_WORKER_CORE
+  constexpr uint32_t kOwnerCore = EJIT_SRE_SHARED_TASKPOOL_WORKER_CORE;
+#else
   constexpr uint32_t kOwnerCore = 8;
+#endif
   constexpr uint32_t kProducerCount = 3;
   constexpr uint32_t kProducerCores[kProducerCount] = {18, 19, 20};
   constexpr uint32_t kFuncIndices[kProducerCount] = {5, 6, 7};
@@ -6035,7 +6039,7 @@ TEST_F(SharedTaskPoolTest,
   EXPECT_EQ(state_->pgoActiveFunctionCount.loadAcquire(), 2u);
   EXPECT_EQ(owner.pendingCount(), 2u);
 
-  // Deterministically step the already-started core-8 worker. Producer-side
+  // Deterministically step the already-started owner worker. Producer-side
   // admission above used real concurrent host threads; manual polling keeps
   // compile completion ordering stable for the assertions below.
   EJitCoreId::setCurrentForTest(kOwnerCore);

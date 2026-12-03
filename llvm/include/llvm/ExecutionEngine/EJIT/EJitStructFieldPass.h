@@ -11,6 +11,7 @@
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
@@ -127,6 +128,14 @@ public:
 
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
 
+  // Final rejection counts for the most recent function run, not probe attempts.
+  const StringMap<uint64_t> &preservedRejections() const {
+    return preservedRejects_;
+  }
+  StringRef preservedInitializationRejection() const {
+    return preservedInitReject_ ? preservedInitReject_ : "";
+  }
+
 private:
 #ifdef EJIT_SRE_PGO_BRANCH_AUDIT
   template <typename ModuleT, typename OnLoad>
@@ -143,11 +152,27 @@ private:
   SmallVector<std::pair<std::string, uint8_t>, 4> preservedDimensions_;
   EJitFreeDimAssumptions preservedArgs_;
   EJitFreeDimAssumptions preservedLoadArgs_;
+  DenseMap<const Value *, const Value *> preservedPointerInputs_;
+  struct PreservedReachability {
+    bool complete = false;
+    DenseSet<std::pair<const BasicBlock *, const BasicBlock *>> edges;
+  };
+  DenseMap<const Function *, PreservedReachability> preservedReachability_;
   SmallPtrSet<const Function *, 16> preservedFunctions_;
+  StringMap<uint64_t> preservedRejects_;
+  const char *preservedInitReject_ = nullptr;
+  const char *preservedLoadReject_ = nullptr;
+  void recordPreservedRejection();
   std::optional<uint8_t> preservedInstance(StringRef Period) const;
+  std::optional<uint8_t> preservedGlobalInstance(const GVPeriodInfo &Info) const;
   void initPreservedDimensions(Module &M);
   Constant *tryReplacePreservedLoad(LoadInst *LI, const DataLayout &DL);
-  Constant *tryReplacePreservedPointerLoad(LoadInst *LI, const DataLayout &DL);
+  Constant *tryReplacePreservedLoadImpl(
+      LoadInst *LI, const DataLayout &DL,
+      const EJitFreeDimAssumptions &Assumed, unsigned Depth = 0);
+  Constant *tryReplacePreservedPointerLoad(
+      LoadInst *LI, const DataLayout &DL,
+      const EJitFreeDimAssumptions &Assumed, unsigned Depth);
 
   struct BoundPointerState {
     EJitBoundPointerView view;
