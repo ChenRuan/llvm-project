@@ -25,6 +25,8 @@ add_llvm_unittest(EJITTests
   EJitPhiWitnessTest.cpp
   EJitPreservedDimsTest.cpp
   EJitPreservedPointerTest.cpp
+  EJitPreservedAddressTest.cpp
+  EJitTaskPoolTypesTest.cpp
   EJitPreparedCodeTest.cpp
   EJitLinkOptimizationPluginTest.cpp
   EJitPgoTest.cpp
@@ -225,6 +227,8 @@ add_llvm_unittest(EJitRepresentativeGroupTests
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitOptimizer.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitStructFieldPass.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitPreparedCode.cpp
+  ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitVersionHashes.cpp
+  ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitVersionCodeHash.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitProfileMerge.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitRuntimeState.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitModuleLoader.cpp
@@ -302,6 +306,7 @@ set(LLVM_LINK_COMPONENTS
   )
 add_llvm_unittest(EJITRepresentativeRuntimeTests
   EJitRepresentativeRuntimeTest.cpp
+  EJitPreservedHashInitTest.cpp
   EJitSreHostPlatformTest.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJit.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitRuntime.cpp
@@ -314,6 +319,8 @@ add_llvm_unittest(EJITRepresentativeRuntimeTests
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitOptimizer.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitStructFieldPass.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitPreparedCode.cpp
+  ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitVersionHashes.cpp
+  ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitVersionCodeHash.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitProfileMerge.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitBranchProfile.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitValueProfile.cpp

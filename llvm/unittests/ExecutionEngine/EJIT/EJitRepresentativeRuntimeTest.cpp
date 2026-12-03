@@ -817,7 +817,8 @@ ejit_status_t entryCallFor(uint32_t funcIndex, uint32_t cell, uint32_t trp,
 // AOT reference and observable store check; callers still own the read token.
 void executeAndCheckRows(CellRow *Rows, void *Fn, uint32_t Cell,
                          uint32_t Trp, uint32_t X,
-                         const uint32_t *Bound = nullptr) {
+                         const uint32_t *Bound = nullptr,
+                         uint32_t ExtraResult = 0) {
   auto &Row = Rows[Cell];
   const uint32_t Before = Row.live[Trp];
   uint32_t Expected = Before + (X > Row.gain ? X * Row.gain : X + Row.gain)
@@ -828,7 +829,7 @@ void executeAndCheckRows(CellRow *Rows, void *Fn, uint32_t Cell,
   if (Bound) {
     using Entry = uint32_t (*)(uint64_t, uint64_t, uint32_t, const uint32_t *);
     EXPECT_EQ(reinterpret_cast<Entry>(Fn)(Cell, Trp, X, Bound),
-              Expected + Cell + *Bound);
+              Expected + Cell + *Bound + ExtraResult);
   } else {
     using Entry = uint32_t (*)(uint64_t, uint64_t, uint32_t);
     EXPECT_EQ(reinterpret_cast<Entry>(Fn)(Cell, Trp, X), Expected + Cell);
@@ -2440,25 +2441,83 @@ TEST(EJitCrossCoreRuntime, FrozenProfileWaitersDoNotExpireUnderQueueDelay) {
 }
 
 enum class PreparedDataCase { None, PrivateCounter, BoundAotCounter };
+enum class PreservedAddressCase {
+  Direct, Integer, PointerHelper, PointerChain, StaticScalar, StaticPointer
+};
+
+// Both shapes read the same { guard, live } object. Only guard is authorized
+// to fold. Neither cell nor the dynamic business input may be specialized.
+void addStaticConfigGuard(Module &M, bool ViaPointer) {
+  auto &Ctx = M.getContext();
+  auto *F = M.getFunction(RepresentativeRuntime::entryName());
+  auto *Ret = cast<ReturnInst>(F->back().getTerminator());
+  IRBuilder<> B(Ret);
+  auto *Ty = StructType::get(Ctx, {B.getInt32Ty(), B.getInt32Ty()});
+  Type *StorageTy = Ty;
+  if (ViaPointer)
+    StorageTy = B.getPtrTy();
+  auto *GV = new GlobalVariable(M, StorageTy, false,
+                                GlobalValue::ExternalLinkage, nullptr,
+                                "rep_static_cfg");
+  auto *Group = MDNode::get(
+      Ctx, {MDString::get(Ctx, "ejit_group"), MDString::get(Ctx, "static")});
+  auto *Offset = ConstantAsMetadata::get(B.getInt64(0));
+  auto *Field = MDNode::get(
+      Ctx, {MDString::get(Ctx, "ejit_period_const_field"), Offset});
+  if (ViaPointer) {
+    auto *Span =
+        MDNode::get(Ctx, {Offset, ConstantAsMetadata::get(B.getInt64(4))});
+    Field = MDNode::get(Ctx, {MDString::get(Ctx, "ejit_pointer_layout"),
+                             ConstantAsMetadata::get(B.getInt64(8)), Span});
+  }
+  GV->setMetadata("ejit.metadata", MDNode::get(Ctx, {Group, Field}));
+  Value *Root = GV;
+  if (ViaPointer)
+    Root = B.CreateLoad(B.getPtrTy(), GV, "static.root");
+  auto *Guard = B.CreateLoad(B.getInt32Ty(), B.CreateStructGEP(Ty, Root, 0));
+  Guard->setMetadata("ejit.period_const", MDNode::get(Ctx, {}));
+  auto *Live = B.CreateLoad(B.getInt32Ty(), B.CreateStructGEP(Ty, Root, 1));
+  auto *Selected = B.CreateSelect(B.CreateICmpNE(Guard, B.getInt32(0)),
+                                  F->getArg(2),
+                                  B.CreateTrunc(F->getArg(0), B.getInt32Ty()));
+  Ret->setOperand(
+      0, B.CreateAdd(Ret->getReturnValue(), B.CreateAdd(Selected, Live)));
+}
 
 void checkBoundPointerMemberSharing(
     bool FoldBound, bool Unequal, bool CancelBeforeSampling = false,
     bool RejectWrongFormal = false,
     PreparedDataCase Data = PreparedDataCase::None, bool GlobalPointer = false,
-    bool PointerBounds = false) {
+    bool PointerBounds = false,
+    PreservedAddressCase AddressCase = PreservedAddressCase::Direct) {
   CrossCoreReset Reset;
   initRuntimeOnce();
-  std::array<uint32_t, 6> Values{};
+  // Keep independent registrations away from one-past alias boundaries;
+  // the address tests exercise those conservative rejection cases separately.
+  alignas(64) std::array<uint32_t, 6> Values{};
+  alignas(64) std::array<uint32_t *, 6> Pointers{};
   auto *Rows = RepresentativeRuntime::rows();
   for (unsigned Cell = 0; Cell < Values.size(); ++Cell) {
     Values[Cell] = FoldBound ? (Unequal && Cell == 5 ? 41 : 19) : 19 + Cell;
+    Pointers[Cell] = &Values[Cell];
     Rows[Cell].gain = 7;
     Rows[Cell].live[0] = Rows[Cell].live[1] = 0;
   }
   LLVMContext Ctx;
   auto M = buildEntryModule(Ctx, RepresentativeRuntime::entryName(), "cfg",
                             true, FoldBound);
-  void *Pointer = Values.data();
+  const bool StaticPointer = AddressCase == PreservedAddressCase::StaticPointer;
+  const bool StaticGuard =
+      StaticPointer || AddressCase == PreservedAddressCase::StaticScalar;
+  alignas(64) std::array<uint32_t, 2> StaticConfig{{1, 11}};
+  uint32_t *StaticRoot = StaticConfig.data();
+  void *StaticBinding = StaticPointer ? static_cast<void *>(&StaticRoot)
+                                      : static_cast<void *>(StaticRoot);
+  if (StaticGuard)
+    addStaticConfigGuard(*M, StaticPointer);
+  const bool PointerChain = AddressCase == PreservedAddressCase::PointerChain;
+  void *Pointer = PointerChain ? static_cast<void *>(Pointers.data())
+                              : static_cast<void *>(Values.data());
   if (GlobalPointer) {
     auto *F = M->getFunction(RepresentativeRuntime::entryName());
     auto *GV = new GlobalVariable(*M, PointerType::getUnqual(Ctx), false,
@@ -2467,11 +2526,13 @@ void checkBoundPointerMemberSharing(
     auto *Field = MDNode::get(
         Ctx,
         {ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(Ctx), 0)),
-         ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(Ctx), 4))});
+         ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(Ctx),
+                                                 PointerChain ? 8 : 4))});
     auto *Layout = MDNode::get(
         Ctx,
         {MDString::get(Ctx, "ejit_pointer_layout"),
-         ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(Ctx), 4)),
+         ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(Ctx),
+                                                 PointerChain ? 8 : 4)),
          Field});
     auto *Group = MDNode::get(
         Ctx,
@@ -2486,8 +2547,34 @@ void checkBoundPointerMemberSharing(
     ASSERT_NE(FieldLoad, nullptr);
     IRBuilder<> B(FieldLoad);
     auto *Root = B.CreateLoad(PointerType::getUnqual(Ctx), GV);
-    FieldLoad->setOperand(0, B.CreateGEP(B.getInt32Ty(), Root, F->getArg(0)));
+    Value *Address = nullptr;
+    if (AddressCase == PreservedAddressCase::Integer) {
+      auto *Index = B.CreateZExt(F->getArg(0), B.getInt64Ty());
+      Address = B.CreateIntToPtr(
+          B.CreateAdd(B.CreatePtrToInt(Root, B.getInt64Ty()),
+                      B.CreateMul(Index, B.getInt64(4))), B.getPtrTy());
+    } else if (PointerChain) {
+      auto *Slot = B.CreateGEP(B.getPtrTy(), Root, F->getArg(0));
+      auto *Child = B.CreateAlignedLoad(B.getPtrTy(), Slot, Align(8));
+      Child->setMetadata("ejit.period_const", MDNode::get(Ctx, {}));
+      Address = Child;
+    } else {
+      Address = B.CreateGEP(B.getInt32Ty(), Root, F->getArg(0));
+    }
+    FieldLoad->setOperand(0, Address);
     FieldLoad->setMetadata("ejit.period_const", MDNode::get(Ctx, {}));
+    if (AddressCase == PreservedAddressCase::PointerHelper) {
+      auto *Helper = Function::Create(
+          FunctionType::get(B.getInt32Ty(), {B.getPtrTy()}, false),
+          GlobalValue::InternalLinkage, "read_preserved_field", M.get());
+      Helper->addFnAttr(Attribute::NoInline);
+      IRBuilder<> HB(BasicBlock::Create(Ctx, "entry", Helper));
+      auto *Read = HB.CreateAlignedLoad(B.getInt32Ty(), Helper->getArg(0), Align(4));
+      Read->setMetadata("ejit.period_const", MDNode::get(Ctx, {}));
+      HB.CreateRet(Read);
+      FieldLoad->replaceAllUsesWith(B.CreateCall(Helper, {Address}));
+      FieldLoad->eraseFromParent();
+    }
   }
   uint32_t AotCounter = 0;
   if (Data != PreparedDataCase::None) {
@@ -2510,21 +2597,34 @@ void checkBoundPointerMemberSharing(
   C.compileMode = CompileMode::Async;
   C.optLevel = OptimizationLevel::L2;
   C.enablePgo = C.enableRepresentativeSharing = true;
+  C.preserveDimensions = StaticGuard;
   EJitRuntimeState OwnerState, PeerState;
   EJitModuleLoader OwnerLoader, PeerLoader;
   ASSERT_TRUE(OwnerLoader.registerBitcode(RepresentativeRuntime::entryName(),
       reinterpret_cast<const uint8_t *>(BC.data()), BC.size()));
   OwnerState.getRegistry().registerArray("cell", "cfg", Rows, kCells);
+  if (StaticGuard) {
+    OwnerState.getRegistry().registerStaticVar("rep_static_cfg", StaticBinding);
+    if (StaticPointer)
+      ASSERT_TRUE(OwnerState.getRegistry().registerPointerPeriodBounds(
+          "rep_static_cfg", StaticRoot, sizeof(StaticConfig)));
+  }
   if (GlobalPointer) {
     OwnerState.getRegistry().registerArray("cell", "rep_pointer_cfg", &Pointer,
                                            0);
     if (PointerBounds)
       ASSERT_TRUE(OwnerState.getRegistry().registerPointerPeriodBounds(
-          "rep_pointer_cfg", Pointer, sizeof(Values)));
+          "rep_pointer_cfg", Pointer,
+          PointerChain ? sizeof(Pointers) : sizeof(Values)));
+    if (PointerChain)
+      ASSERT_TRUE(OwnerState.getRegistry().registerPointerPeriodBounds(
+          "rep_pointer_leaf", Values.data(), sizeof(Values)));
   }
   EJitCompileDriver Owner(C, OwnerState, OwnerLoader);
   EJitCompileDriver Peer(C, PeerState, PeerLoader);
   registerCrossCoreOwnerSymbols(Owner);
+  if (StaticGuard)
+    Owner.registerSymbol("rep_static_cfg", StaticBinding);
   if (GlobalPointer)
     Owner.registerSymbol("rep_pointer_cfg", &Pointer);
   if (Data == PreparedDataCase::BoundAotCounter)
@@ -2631,7 +2731,10 @@ void checkBoundPointerMemberSharing(
         Complete &= R.fnPtr != nullptr;
         if (R.fnPtr) {
           ++Executions;
-          executeAndCheckRows(Rows, R.fnPtr, Cell, 1, Round % 63 + 1, &Values[Cell]);
+          const uint32_t X = Round % 63 + 1;
+          const uint32_t Extra =
+              StaticGuard ? StaticConfig[1] + (StaticConfig[0] ? X : Cell) : 0;
+          executeAndCheckRows(Rows, R.fnPtr, Cell, 1, X, &Values[Cell], Extra);
         }
         if (R.hasReadToken) PP->releaseRead(R.bucketIndex);
       }
@@ -2694,6 +2797,34 @@ void checkBoundPointerMemberSharing(
     }
   }
 
+  if (StaticGuard) {
+    const auto Original = Final;
+    StaticConfig[1] = 37; // Unmarked: visible immediately in the settled T2.
+    ASSERT_TRUE(Drive());
+    EXPECT_EQ(Final, Original);
+
+    // All six members use trp=1. Deactivate their common dimension before
+    // updating the shared guard. The root, bindings and arguments stay put.
+    EJitCoreId::setCurrentForTest(6);
+    ASSERT_TRUE(OP->setInstanceEnabled(RepresentativeRuntime::trpSlot(), 1, false));
+    StaticConfig[0] = 0;
+    ASSERT_TRUE(OP->setInstanceEnabled(RepresentativeRuntime::trpSlot(), 1, true));
+    EJitCoreId::setCurrentForTest(16);
+    ASSERT_TRUE(Drive());
+    for (void *Fn : Final)
+      EXPECT_EQ(Fn, Final[0]);
+    // A merely dynamic guard could return the right values, but would not
+    // produce a different candidate identity and a second sampling group.
+    ASSERT_TRUE(Owner.representativeSnapshot(D, S, Groups, B));
+    EXPECT_EQ(Groups, 2u);
+    EXPECT_EQ(D.representativeSessions, 2u);
+    EXPECT_EQ(D.representativeDispatches, 2u * kQuota);
+    EXPECT_EQ(D.physicalCodeObjects, 2u);
+    OP->getDiagnostics(Pool);
+    EXPECT_EQ(Pool.tier2Compiles, 12u);
+    EXPECT_EQ(Pool.compileFailed, 0u);
+  }
+
   if (FoldBound && !Unequal) {
     // Only an inactive version may replace the bound object's contents.
     void *OldShared = Final[0];
@@ -2735,6 +2866,38 @@ TEST(EJitCrossCoreRuntime, DifferentPreservedGlobalPointerFieldsStaySeparate) {
     checkBoundPointerMemberSharing(true, true, false, false,
                                    PreparedDataCase::None, true, Bounds);
   }
+}
+
+TEST(EJitCrossCoreRuntime, PreservedAddressShapesShareAndRebind) {
+  for (auto Shape : {PreservedAddressCase::Integer,
+                     PreservedAddressCase::PointerHelper,
+                     PreservedAddressCase::PointerChain}) {
+    SCOPED_TRACE(static_cast<unsigned>(Shape));
+    checkBoundPointerMemberSharing(true, false, false, false,
+                                   PreparedDataCase::None, true, true, Shape);
+  }
+}
+
+TEST(EJitCrossCoreRuntime, UnequalPreservedAddressShapesStaySeparate) {
+  for (auto Shape : {PreservedAddressCase::Integer,
+                     PreservedAddressCase::PointerHelper,
+                     PreservedAddressCase::PointerChain}) {
+    SCOPED_TRACE(static_cast<unsigned>(Shape));
+    checkBoundPointerMemberSharing(true, true, false, false,
+                                   PreparedDataCase::None, true, true, Shape);
+  }
+}
+
+TEST(EJitCrossCoreRuntime, StaticScalarGuardSharesSixMembersAndRebinds) {
+  checkBoundPointerMemberSharing(false, false, false, false,
+                                 PreparedDataCase::None, false, false,
+                                 PreservedAddressCase::StaticScalar);
+}
+
+TEST(EJitCrossCoreRuntime, StaticPointerGuardSharesSixMembersAndRebinds) {
+  checkBoundPointerMemberSharing(false, false, false, false,
+                                 PreparedDataCase::None, false, false,
+                                 PreservedAddressCase::StaticPointer);
 }
 
 TEST(EJitCrossCoreRuntime, UnannotatedBoundLoadsStayDynamicInSharedCode) {
@@ -2914,6 +3077,7 @@ static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers,
   std::mt19937 Shuffle(13066);
   std::shuffle(Order.begin(), Order.end(), Shuffle);
   std::atomic<unsigned> Done{0};
+  std::atomic<unsigned> RetryFallbacks{0};
   const auto Start = std::chrono::steady_clock::now();
   const auto Deadline = Start + std::chrono::seconds(180);
   auto Call = [&](unsigned Caller) {
@@ -2947,8 +3111,26 @@ static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers,
         const uint64_t Resolve = CallerPool->icacheBeginResolve();
         auto R = CallerPool->compileOrGet(Indices[E], Dims, 2, nullptr,
                                           &Values[N], sizeof(Values[N]), 3);
+#if defined(EJIT_SRE_TASKPOOL_NO_RECLAIM) && defined(EJIT_SRE_SHARED_CODE_POINTERS)
+        // A cold peer can finish preparation while the writer releases the slot.
+        if (PrivateEntries != 0 && R.status == EJitCompileOrGetStatus::OffMode &&
+            R.readyButNotShareable && R.fastPathTerminal && !R.fnPtr &&
+            !R.hasReadToken) {
+          RetryFallbacks.fetch_add(1, std::memory_order_relaxed);
+          continue;
+        }
+#endif
         ASSERT_TRUE(crossCoreRoutingStatus(R.status) ||
-                    R.status == EJitCompileOrGetStatus::QueueFullFallback);
+                    R.status == EJitCompileOrGetStatus::QueueFullFallback)
+            << "status=" << static_cast<unsigned>(R.status)
+            << " readyButNotShareable=" << R.readyButNotShareable
+            << " caller=" << Caller << " cell=" << Cell << " trp=" << Trp
+            << " entry=" << Names[E] << " entryIndex=" << E
+            << " funcIndex=" << Indices[E] << " identityIndex=" << N
+            << " round=" << Round << " hasReadToken=" << R.hasReadToken
+            << " bucketIndex=" << unsigned(R.bucketIndex)
+            << " fastPathTerminal=" << R.fastPathTerminal
+            << " resolveToken=" << Resolve;
         if (R.fnPtr) {
           executeAndCheckRows(&Rows[E * kCells], R.fnPtr, Cell, Trp, X,
                               &Values[N]);
@@ -2977,6 +3159,8 @@ static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers,
                           std::chrono::steady_clock::now() - Start)
                           .count();
   ::testing::Test::RecordProperty("ready_identities", Done.load());
+  if (PrivateEntries != 0)
+    ::testing::Test::RecordProperty("retry_fallbacks", RetryFallbacks.load());
   ::testing::Test::RecordProperty("elapsed_ms", Millis);
   ::testing::Test::RecordProperty("t1_compiles", Diag.tier1Compiles);
   ::testing::Test::RecordProperty("t2_publications", Diag.tier2Compiles);
@@ -3018,6 +3202,7 @@ static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers,
   EXPECT_GE(Diag.ownerPgoServiced, Entries + 1u);
   EXPECT_GE(Diag.compileFailed, 1u);
   if (MixedPrivate) {
+    EXPECT_EQ(Diag.executePrepareFailed, 0u);
     const auto Pipelines = Owner.pipelineStats();
     EXPECT_EQ(Pipelines.final, Identities);
     EXPECT_EQ(Pipelines.ordinary, Entries + 1u);

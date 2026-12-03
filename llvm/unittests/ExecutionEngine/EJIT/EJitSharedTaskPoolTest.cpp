@@ -6524,7 +6524,11 @@ TEST_F(SharedTaskPoolTest, SharedPgoHonorsConcurrentProfileLimit) {
 
 TEST_F(SharedTaskPoolTest,
        DesignatedOwnerWorkerServesConcurrentPgoProducerCores) {
+#ifdef EJIT_SRE_SHARED_TASKPOOL_WORKER_CORE
+  constexpr uint32_t kOwnerCore = EJIT_SRE_SHARED_TASKPOOL_WORKER_CORE;
+#else
   constexpr uint32_t kOwnerCore = 8;
+#endif
   constexpr uint32_t kProducerCount = 3;
   constexpr uint32_t kProducerCores[kProducerCount] = {18, 19, 20};
   constexpr uint32_t kFuncIndices[kProducerCount] = {5, 6, 7};
@@ -6590,7 +6594,7 @@ TEST_F(SharedTaskPoolTest,
   EXPECT_EQ(state_->pgoActiveFunctionCount.loadAcquire(), 2u);
   EXPECT_EQ(owner.pendingCount(), 2u);
 
-  // Deterministically step the already-started core-8 worker. Producer-side
+  // Deterministically step the already-started owner worker. Producer-side
   // admission above used real concurrent host threads; manual polling keeps
   // compile completion ordering stable for the assertions below.
   EJitCoreId::setCurrentForTest(kOwnerCore);
@@ -7124,6 +7128,94 @@ TEST_F(SharedTaskPoolTest, PeerCrossesThresholdOwnerConsumes) {
   EXPECT_EQ(owner.pendingCount(), 0u);
   EXPECT_FALSE(owner.pollOne()); // queue empty
 }
+
+#if defined(EJIT_SRE_TASKPOOL_NO_RECLAIM) && defined(EJIT_SRE_SHARED_CODE_POINTERS)
+TEST_F(SharedTaskPoolTest, ColdPeerRetriesT2DuringWriterReleaseWindow) {
+#ifdef EJIT_SRE_SHARED_TASKPOOL_WORKER_CORE
+  constexpr uint32_t OwnerCore = EJIT_SRE_SHARED_TASKPOOL_WORKER_CORE;
+#else
+  constexpr uint32_t OwnerCore = 0;
+#endif
+  constexpr uint32_t PeerCore = OwnerCore == 21 ? 22 : 21;
+  constexpr uint32_t Func = 5;
+  const EJitDimPair Dims[] = {dim(1, 4), dim(2, 1)};
+  PgoRecorder Compiled;
+  PrepareLog Prepare;
+  EJitSharedTaskPool Owner, Peer;
+  EJitCoreId::setCurrentForTest(OwnerCore);
+  Owner.bind(state_.get());
+  Owner.setCompiler(&mockCompileRecordPgo, &Compiled);
+  Owner.setCodeSharingEnabled(true);
+  Owner.setMode(EJitCompileMode::Async);
+  Owner.setPgoEnabled(true, 1);
+  ASSERT_EQ(Owner.init(), EJitSharedTaskPool::InitResult::BecameOwner);
+  for (auto D : Dims)
+    ASSERT_TRUE(Owner.setInstanceEnabled(D.dimType, D.instanceId, true));
+  ASSERT_EQ(Owner.compileOrGet(Func, Dims, 2, nullptr).status,
+            EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  auto T1 = Owner.compileOrGet(Func, Dims, 2, nullptr);
+  if (T1.hasReadToken)
+    Owner.releaseRead(T1.bucketIndex);
+  ASSERT_EQ(T1.status, EJitCompileOrGetStatus::CacheHit);
+  ASSERT_TRUE(Owner.pollOne());
+  auto *Slot = findReadySlot(Func);
+  ASSERT_NE(Slot, nullptr);
+  ASSERT_EQ(Slot->tier.loadAcquire(), kEJitTierPgoUse);
+  auto *T2 = reinterpret_cast<void *>(Slot->fnPtr.loadAcquire());
+  ASSERT_NE(T2, nullptr);
+  ASSERT_EQ(Owner.pendingCount(), 0u);
+
+  attachPeer(Peer, state_.get(), PeerCore);
+  Peer.setPrepareCodeCallback(&mockPrepareCode, &Prepare);
+  auto &B = state_->buckets[bucketOfIdentity(Func, Dims, 2)];
+  const auto Seq = B.publishSeq.loadAcquire();
+  const auto Enqueues = state_->counters.asyncEnqueues.loadAcquire();
+  const auto Failures = state_->counters.executePrepareFailed.loadAcquire();
+  const uint64_t PeerBit = uint64_t{1} << PeerCore;
+  ASSERT_EQ(Seq & 1u, 0u);
+  ASSERT_EQ(B.writeFlag.loadAcquire(), 0u);
+  ASSERT_EQ(Slot->executableCoreMask.loadAcquire() & PeerBit, 0u);
+
+  // Model bucketWriteRelease after it made publishSeq even but before it
+  // clears writeFlag. Preparation succeeds; only the revalidation is busy.
+  Peer.setSeqlockRetryHookForTest(
+      [](void *Ctx, uint32_t) {
+        static_cast<EJitSharedCacheBucket *>(Ctx)->writeFlag.storeRelease(0);
+      },
+      &B);
+  B.writeFlag.storeRelease(1);
+  auto Busy = Peer.compileOrGet(Func, Dims, 2, nullptr);
+  Peer.setSeqlockRetryHookForTest(nullptr, nullptr);
+  EXPECT_EQ(B.writeFlag.loadAcquire(), 0u);
+  B.writeFlag.storeRelease(0); // Restore even if the hook was not reached.
+  EXPECT_EQ(B.publishSeq.loadAcquire(), Seq);
+  EXPECT_EQ(Busy.status, EJitCompileOrGetStatus::OffMode);
+  EXPECT_TRUE(Busy.readyButNotShareable);
+  EXPECT_TRUE(Busy.fastPathTerminal);
+  EXPECT_EQ(Busy.fnPtr, nullptr);
+  EXPECT_FALSE(Busy.hasReadToken);
+  EXPECT_EQ(B.readers.loadAcquire(), 0u);
+  EXPECT_EQ(Slot->executableCoreMask.loadAcquire() & PeerBit, 0u);
+  EXPECT_EQ(Prepare.cores, (std::vector<uint32_t>{PeerCore}));
+
+  auto Hit = Peer.compileOrGet(Func, Dims, 2, nullptr);
+  EXPECT_EQ(Hit.status, EJitCompileOrGetStatus::CacheHit);
+  EXPECT_EQ(Hit.fnPtr, T2);
+  EXPECT_FALSE(Hit.readyButNotShareable);
+  EXPECT_FALSE(Hit.hasReadToken);
+  EXPECT_EQ(B.readers.loadAcquire(), 0u);
+  EXPECT_NE(Slot->executableCoreMask.loadAcquire() & PeerBit, 0u);
+  EXPECT_EQ(Prepare.cores, (std::vector<uint32_t>{PeerCore, PeerCore}));
+  EXPECT_EQ(state_->counters.executePrepareFailed.loadAcquire(), Failures);
+  EXPECT_EQ(state_->counters.asyncEnqueues.loadAcquire(), Enqueues);
+  EJitCoreId::setCurrentForTest(OwnerCore);
+  EXPECT_EQ(Owner.pendingCount(), 0u);
+  EXPECT_FALSE(Owner.pollOne());
+  EXPECT_EQ(Compiled.tier1, 1);
+  EXPECT_EQ(Compiled.tier2, 1);
+}
+#endif
 
 // (2) Two peers cross the threshold on the SAME identity; shared dedup admits
 // exactly one Tier-2 request and the owner compiles it once. No permanent

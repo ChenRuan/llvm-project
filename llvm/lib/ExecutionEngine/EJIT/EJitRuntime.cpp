@@ -178,7 +178,7 @@ static ejit_status_t ejitInitImpl(const ejit_config_t *config, bool forcePgo,
     cfg.enableRepresentativeSharing = true;
   }
   cfg.preserveDimensions = preserveDimensions || forceRepresentative;
-  cfg.enableVersionHashes = preserveDimensions;
+  cfg.enableVersionHashes = cfg.preserveDimensions;
 
   gEJIT = new (std::nothrow) EJit(cfg);
   if (!gEJIT) {

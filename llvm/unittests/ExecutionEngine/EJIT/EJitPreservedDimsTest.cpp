@@ -29,6 +29,43 @@
 using namespace llvm;
 using namespace llvm::ejit;
 
+static std::string staticConfigIR(bool Pointer, StringRef Period = "static",
+                                  bool Indexed = false, bool Layout = true,
+                                  unsigned Element = 0) {
+  return std::string(R"(
+    target datalayout = "e-p:64:64-i64:64-n32:64-S128"
+    %StaticCfg = type { i32, i32 }
+    @static_cfg = external global )") +
+      (Pointer ? "ptr" : Indexed ? "[2 x %StaticCfg]" : "%StaticCfg") +
+      ", !ejit.metadata !0\n"
+      "declare void @observe_static(i64, ptr)\n"
+      "define i32 @f(i64 %cell, i64 %trp, i32 %x) !ejit.metadata !3 {\n" +
+      (Pointer ? "  %root = load ptr, ptr @static_cfg\n" : "") +
+      "  %p = getelementptr " +
+      (Indexed && !Pointer ? "[2 x %StaticCfg], ptr @static_cfg, i64 0, i64 "
+                           : std::string("%StaticCfg, ptr ") +
+                                 (Pointer ? "%root" : "@static_cfg") + ", i64 ") +
+      std::to_string(Element) +
+      R"(, i32 1
+        %v = load i32, ptr %p, align 4, !ejit.period_const !7
+        call void @observe_static(i64 %cell, ptr %p)
+        ret i32 %v
+      }
+      !0 = !{!1, !2)" + (Pointer && Layout ? std::string(", !8") : "") +
+      "}\n!1 = !{!\"" + (Indexed ? "ejit_group_indexed" : "ejit_group") +
+      "\", !\"" + Period.str() + "\"" +
+      (Indexed ? std::string(Pointer ? ", i64 0" : ", i64 2") : "") +
+      R"(}
+      !2 = !{!"ejit_period_const_field", i64 4}
+      !3 = !{!4, !5}
+      !4 = !{!"ejit_entry"}
+      !5 = !{!"ejit_dim", !"cell", i32 0}
+      !7 = !{}
+      !8 = !{!"ejit_pointer_layout", i64 8, !9}
+      !9 = !{i64 4, i64 4}
+      )";
+}
+
 namespace {
 
 static const char *Metadata = R"(
@@ -109,6 +146,288 @@ static void replace(Module &M, PeriodArrayRegistry &R,
     if (!F.isDeclaration())
       P.run(F, AM);
   EXPECT_FALSE(verifyModule(M, &errs()));
+}
+
+TEST(PreservedStatic, ScalarFoldsWithoutDimension) {
+  LLVMContext C;
+  auto M = parseIR(C, staticConfigIR(false));
+  ASSERT_TRUE(M);
+  uint8_t Data[8] = {0, 0, 0, 0, 37, 0, 0, 0};
+  PeriodArrayRegistry R;
+  R.registerStaticVar("static_cfg", Data);
+  replace(*M, R, context());
+  EXPECT_EQ(markedLoads(*M), 0u);
+  auto *Return = cast<ReturnInst>(M->getFunction("f")->back().getTerminator());
+  auto *Value = dyn_cast<ConstantInt>(Return->getReturnValue());
+  ASSERT_NE(Value, nullptr);
+  EXPECT_EQ(Value->getZExtValue(), 37u);
+}
+
+TEST(PreservedStatic, PointerFieldFoldsWithoutFreezingRoot) {
+  LLVMContext C;
+  auto M = parseIR(C, staticConfigIR(true));
+  ASSERT_TRUE(M);
+  uint8_t Data[8] = {0, 0, 0, 0, 43, 0, 0, 0};
+  void *Pointer = Data;
+  PeriodArrayRegistry R;
+  R.registerStaticVar("static_cfg", &Pointer);
+  ASSERT_TRUE(R.registerPointerPeriodBounds("static_cfg", Pointer, sizeof(Data)));
+  auto *F = M->getFunction("f");
+  LoadInst *Root = nullptr;
+  GetElementPtrInst *Address = nullptr;
+  for (Instruction &I : instructions(F)) {
+    if (I.getName() == "root")
+      Root = cast<LoadInst>(&I);
+    if (I.getName() == "p")
+      Address = cast<GetElementPtrInst>(&I);
+  }
+  ASSERT_NE(Root, nullptr);
+  ASSERT_NE(Address, nullptr);
+  replace(*M, R, context());
+  EXPECT_EQ(markedLoads(*M), 0u);
+  EXPECT_EQ(loads(*M->getFunction("f")), 1u);
+  for (Instruction &I : instructions(M->getFunction("f"))) {
+    if (auto *Call = dyn_cast<CallBase>(&I)) {
+      EXPECT_EQ(Call->getArgOperand(0), M->getFunction("f")->getArg(0));
+      EXPECT_EQ(Call->getArgOperand(1), Address);
+      EXPECT_EQ(Address->getPointerOperand(), Root);
+      EXPECT_EQ(Root->getPointerOperand(), M->getGlobalVariable("static_cfg"));
+    }
+    if (auto *Return = dyn_cast<ReturnInst>(&I)) {
+      auto *Value = dyn_cast<ConstantInt>(Return->getReturnValue());
+      ASSERT_NE(Value, nullptr);
+      EXPECT_EQ(Value->getZExtValue(), 43u);
+    }
+  }
+}
+
+TEST(PreservedStatic, RejectsMissingLifecycleRegistrationAndBounds) {
+  struct Case {
+    bool Pointer;
+    const char *Period;
+    bool Indexed;
+    bool Layout;
+    unsigned Element;
+    bool Registered;
+    unsigned Bounds;
+    const char *Reason;
+  };
+  const Case Cases[] = {
+      {false, "other", false, true, 0, true, 16, "missing-lifecycle-dependency"},
+      {false, "static", true, true, 0, true, 16, "missing-lifecycle-dependency"},
+      {false, "static", false, true, 0, false, 16, "witness-root-not-registered"},
+      {true, "static", false, false, 0, true, 16, "missing-or-invalid-pointer-layout"},
+      {true, "static", false, true, 1, true, 16, "untracked-pointer-element"},
+      {true, "other", false, true, 0, true, 16, "no-eligible-pointer-root"},
+      {true, "static", true, true, 0, true, 16, "no-eligible-pointer-root"},
+      {true, "static", false, true, 0, false, 16, "witness-root-not-registered"},
+      {true, "static", false, true, 0, true, 4, "explicit-alias-bounds"}};
+  for (const auto &Test : Cases) {
+    SCOPED_TRACE(Test.Reason);
+    LLVMContext C;
+    auto M = parseIR(C, staticConfigIR(Test.Pointer, Test.Period, Test.Indexed,
+                                      Test.Layout, Test.Element));
+    ASSERT_TRUE(M);
+    alignas(64) uint8_t Data[16] = {0, 0, 0, 0, 37};
+    void *Pointer = Data;
+    PeriodArrayRegistry R;
+    if (Test.Registered) {
+      void *Storage = Test.Pointer ? static_cast<void *>(&Pointer) : Data;
+      if (Test.Indexed)
+        R.registerArray(Test.Period, "static_cfg", Storage, Test.Pointer ? 0 : 2);
+      else
+        R.registerStaticVar("static_cfg", Storage);
+    }
+    if (Test.Pointer)
+      ASSERT_TRUE(R.registerPointerPeriodBounds("static_cfg", Pointer, Test.Bounds));
+    EJitStructFieldPass Pass(R);
+    Pass.setPreservedDimensions(context());
+    Pass.initFromModule(*M);
+    FunctionAnalysisManager AM;
+    Pass.run(*M->getFunction("f"), AM);
+    EXPECT_EQ(markedLoads(*M), 1u);
+    EXPECT_EQ(Pass.preservedRejections().lookup(Test.Reason), 1u);
+    EXPECT_EQ(Pass.preservedRejections().size(), 1u);
+  }
+}
+
+TEST(PreservedStatic, ScalarFoldEliminatesGuardedTraceCalls) {
+  for (auto Level : {ejit::OptimizationLevel::L2, ejit::OptimizationLevel::L3}) {
+    LLVMContext C;
+    std::string IR = staticConfigIR(false);
+    const std::string Return = "ret i32 %v";
+    IR.replace(IR.find(Return), Return.size(), R"(
+      %enabled = icmp ne i32 %v, 0
+      br i1 %enabled, label %trace, label %done
+    trace:
+      call void @trace_callback()
+      br label %done
+    done:
+      ret i32 %v
+    )");
+    IR += "\ndeclare void @trace_callback()\n";
+    auto M = parseIR(C, IR);
+    ASSERT_TRUE(M);
+    uint8_t Data[8] = {};
+    PeriodArrayRegistry R;
+    R.registerStaticVar("static_cfg", Data);
+    auto Spec = context();
+    Spec.optLevel = Level;
+    EJitOptimizer Optimizer(R, true);
+    Optimizer.runPipeline(*M, Spec);
+    EXPECT_FALSE(verifyModule(*M, &errs()));
+    EXPECT_EQ(markedLoads(*M), 0u);
+    for (Instruction &I : instructions(M->getFunction("f")))
+      if (auto *Call = dyn_cast<CallBase>(&I)) {
+        ASSERT_NE(Call->getCalledFunction(), nullptr);
+        EXPECT_NE(Call->getCalledFunction()->getName(), "trace_callback");
+        EXPECT_EQ(Call->getArgOperand(0), M->getFunction("f")->getArg(0));
+      }
+    Optimizer.clearAnalyses();
+  }
+}
+
+TEST(PreservedStatic, RootSlotBoundsVetoDirectAndAbsoluteReads) {
+  for (bool Absolute : {false, true}) {
+    LLVMContext C;
+    auto M = parseIR(C, staticConfigIR(true));
+    ASSERT_TRUE(M);
+    alignas(64) uint8_t Data[16] = {0, 0, 0, 0, 43};
+    alignas(64) void *Pointer = Data;
+    if (Absolute)
+      for (Instruction &I : instructions(M->getFunction("f")))
+        if (I.getName() == "v")
+          cast<LoadInst>(&I)->setOperand(0, ConstantExpr::getIntToPtr(
+              ConstantInt::get(Type::getInt64Ty(C),
+                               reinterpret_cast<uintptr_t>(Data + 4)),
+              PointerType::getUnqual(C)));
+    PeriodArrayRegistry R;
+    R.registerStaticVar("static_cfg", &Pointer);
+    ASSERT_TRUE(R.registerPointerPeriodBounds("static_cfg", Data, sizeof(Data)));
+    ASSERT_TRUE(R.registerPointerPeriodBounds("slot_alias", &Pointer, 1));
+    EJitStructFieldPass Pass(R);
+    Pass.setPreservedDimensions(context());
+    Pass.initFromModule(*M);
+    FunctionAnalysisManager AM;
+    Pass.run(*M->getFunction("f"), AM);
+    EXPECT_EQ(markedLoads(*M), 1u);
+    EXPECT_EQ(Pass.preservedRejections().lookup("explicit-pointer-slot-bounds"), 1u);
+  }
+}
+
+TEST(PreservedStatic, RegisteredRootSlotMayFollowSeparatePointeeObject) {
+  struct Storage {
+    uint8_t Bytes[8] = {0, 0, 0, 0, 43};
+    void *Pointer = Bytes;
+  } Data;
+  ASSERT_EQ(reinterpret_cast<uintptr_t>(&Data.Pointer),
+            reinterpret_cast<uintptr_t>(Data.Bytes) + sizeof(Data.Bytes));
+  LLVMContext C;
+  auto M = parseIR(C, staticConfigIR(true));
+  ASSERT_TRUE(M);
+  PeriodArrayRegistry R;
+  R.registerStaticVar("static_cfg", &Data.Pointer);
+  ASSERT_TRUE(R.registerPointerPeriodBounds("static_cfg", Data.Bytes, sizeof(Data.Bytes)));
+  replace(*M, R, context());
+  EXPECT_EQ(markedLoads(*M), 0u);
+  auto *Ret = cast<ReturnInst>(M->getFunction("f")->back().getTerminator());
+  auto *Value = dyn_cast<ConstantInt>(Ret->getReturnValue());
+  ASSERT_NE(Value, nullptr);
+  EXPECT_EQ(Value->getZExtValue(), 43u);
+}
+
+TEST(PreservedStatic, UnrelatedRootsDoNotOverwriteRelevantBoundsFailure) {
+  for (bool NoiseFirst : {false, true}) {
+    LLVMContext C;
+    const std::string Noise = "\n@noise = external global ptr, !ejit.metadata !0\n";
+    std::string IR = staticConfigIR(true);
+    IR.insert(NoiseFirst ? IR.find("@static_cfg =") : IR.size(), Noise);
+    auto M = parseIR(C, IR);
+    ASSERT_TRUE(M);
+    alignas(64) uint8_t Data[128] = {};
+    alignas(64) void *Pointer = Data;
+    alignas(64) void *Other = Data + 64;
+    for (Instruction &I : instructions(M->getFunction("f")))
+      if (I.getName() == "v")
+        cast<LoadInst>(&I)->setOperand(0, ConstantExpr::getIntToPtr(
+            ConstantInt::get(Type::getInt64Ty(C),
+                             reinterpret_cast<uintptr_t>(Data + 4)),
+            PointerType::getUnqual(C)));
+    PeriodArrayRegistry R;
+    R.registerStaticVar("static_cfg", &Pointer);
+    R.registerStaticVar("noise", &Other);
+    ASSERT_TRUE(R.registerPointerPeriodBounds("static_cfg", Data, 4));
+    ASSERT_TRUE(R.registerPointerPeriodBounds("noise_slot", &Other, 1));
+    EJitStructFieldPass Pass(R);
+    Pass.setPreservedDimensions(context());
+    Pass.initFromModule(*M);
+    FunctionAnalysisManager AM;
+    Pass.run(*M->getFunction("f"), AM);
+    EXPECT_EQ(markedLoads(*M), 1u);
+    EXPECT_EQ(Pass.preservedRejections().lookup("explicit-alias-bounds"), 1u);
+    EXPECT_EQ(Pass.preservedRejections().size(), 1u);
+  }
+}
+
+TEST(PreservedStatic, RejectionTallyExcludesUnmarkedLoadsAndResetsPerFunction) {
+  LLVMContext C;
+  auto M = parseIR(C, R"(
+    target datalayout = "e-p:64:64"
+    @unregistered = external global i8
+    define i8 @f(i64 %cell) !ejit.metadata !0 {
+      %v = load i8, ptr @unregistered, !ejit.period_const !3
+      %u = load i8, ptr @unregistered
+      %sum = add i8 %v, %u
+      ret i8 %sum
+    }
+    define i8 @outside() {
+      %v = load i8, ptr @unregistered, !ejit.period_const !3
+      ret i8 %v
+    }
+    !0 = !{!1, !2}
+    !1 = !{!"ejit_entry"}
+    !2 = !{!"ejit_dim", !"cell", i32 0}
+    !3 = !{}
+  )");
+  ASSERT_TRUE(M);
+  PeriodArrayRegistry R;
+  EJitStructFieldPass Pass(R);
+  Pass.setPreservedDimensions(context());
+  Pass.initFromModule(*M);
+  FunctionAnalysisManager AM;
+  Pass.run(*M->getFunction("f"), AM);
+  EXPECT_EQ(Pass.preservedRejections().size(), 1u);
+  EXPECT_EQ(Pass.preservedRejections().lookup("gv-not-period-registered"), 1u);
+  Pass.run(*M->getFunction("outside"), AM);
+  EXPECT_EQ(Pass.preservedRejections().size(), 1u);
+  EXPECT_EQ(Pass.preservedRejections().lookup("outside-preserved-closure"), 1u);
+}
+
+TEST(PreservedStatic, InitializationBudgetFailuresAreVisible) {
+  for (bool Functions : {false, true}) {
+    LLVMContext C;
+    auto M = parseIR(C, staticConfigIR(false));
+    ASSERT_TRUE(M);
+    auto Spec = context();
+    if (Functions) {
+      for (unsigned I = 0; I != 256; ++I)
+        Function::Create(FunctionType::get(Type::getVoidTy(C), false),
+                         GlobalValue::ExternalLinkage, "extra", *M);
+    } else {
+      while (Spec.dimensions.size() <= EJIT_ICACHE_MAX_DIMS)
+        Spec.dimensions.push_back({"extra", 0});
+    }
+    PeriodArrayRegistry R;
+    EJitStructFieldPass Pass(R);
+    Pass.setPreservedDimensions(Spec);
+    Pass.initFromModule(*M);
+    FunctionAnalysisManager AM;
+    Pass.run(*M->getFunction("f"), AM);
+    StringRef Reason = Functions ? "module-exceeds-function-budget" : "context-invalid";
+    EXPECT_EQ(Pass.preservedInitializationRejection(), Reason);
+    EXPECT_EQ(Pass.preservedRejections().lookup(Reason), 1u);
+    EXPECT_EQ(markedLoads(*M), 1u);
+  }
 }
 
 class PreservedDimsTest : public testing::Test {
