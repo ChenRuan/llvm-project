@@ -31,7 +31,7 @@ using namespace llvm;
 using namespace llvm::ejit;
 
 namespace {
-enum class RootKind { Array, Pointer, Absolute, Bound };
+enum class RootKind { Array, Pointer, Absolute, Bound, StaticPointer };
 
 struct Probe {
   unsigned Slots;
@@ -65,21 +65,23 @@ struct Probe {
          "  %cell64 = zext i8 %cell to i64\n";
     S << "  %phase = urem i16 %slot"
       << ", " << Slots << "\n  %s64 = zext i16 %phase to i64\n";
-    if (Root == RootKind::Pointer)
+    if (Root == RootKind::Pointer || Root == RootKind::StaticPointer)
       S << "  %root = load ptr, ptr @cfg\n";
     S << "  %p = getelementptr inbounds ";
     if (Root == RootKind::Array)
       S << "[6 x %Row], ptr @cfg, i64 0, i64 %cell64, i32 0, i64 %s64";
     else {
       S << "%Row, ptr ";
-      if (Root == RootKind::Pointer)
+      if (Root == RootKind::Pointer || Root == RootKind::StaticPointer)
         S << "%root";
       else if (Root == RootKind::Bound)
         S << "%object";
       else
         S << "inttoptr (i64 " << reinterpret_cast<uintptr_t>(Data.data())
           << " to ptr)";
-      S << ", i64 " << (Root == RootKind::Bound ? "0" : "%cell64")
+      S << ", i64 "
+        << (Root == RootKind::Bound || Root == RootKind::StaticPointer ? "0"
+                                                                     : "%cell64")
         << ", i32 0, i64 %s64";
     }
     S << "\n  %v = load i32, ptr %p, align 4";
@@ -94,7 +96,8 @@ struct Probe {
       else
         S << ", !8";
     }
-    S << "}\n!1 = !{!\"ejit_group_indexed\", !\"cell\", i32 "
+    S << "}\n!1 = !{!\"ejit_group_indexed\", !\""
+      << (Root == RootKind::StaticPointer ? "static" : "cell") << "\", i32 "
       << (Root == RootKind::Array ? 6 : 0)
       << "}\n"
          "!3 = !{!4, !5, !6";
@@ -132,7 +135,7 @@ struct Probe {
     }
     PeriodArrayRegistry R;
     if (Root != RootKind::Bound) {
-      R.registerArray("cell", "cfg",
+      R.registerArray(Root == RootKind::StaticPointer ? "static" : "cell", "cfg",
                       Root == RootKind::Array ? static_cast<void *>(Data.data())
                                               : static_cast<void *>(&Pointer),
                       Root == RootKind::Array ? 6 : 0);
@@ -160,7 +163,8 @@ struct Probe {
         ++Returns;
         if (const auto *Value = dyn_cast<ConstantInt>(Ret->getReturnValue())) {
           ++ConstantReturns;
-          EXPECT_EQ(Value->getZExtValue(), 7 + Cell);
+          EXPECT_EQ(Value->getZExtValue(),
+                    Root == RootKind::StaticPointer ? 7 : 7 + Cell);
         }
       }
       if (const auto *Call = dyn_cast<CallBase>(&I))
@@ -182,7 +186,7 @@ struct Probe {
 
 TEST(EJitPreservedPointer, MatchedPipelineMatrix) {
   for (RootKind Root : {RootKind::Array, RootKind::Pointer, RootKind::Absolute,
-                        RootKind::Bound})
+                        RootKind::Bound, RootKind::StaticPointer})
     for (bool Bounds : {false, true}) {
       if (Bounds && (Root == RootKind::Array || Root == RootKind::Bound))
         continue;
@@ -195,7 +199,8 @@ TEST(EJitPreservedPointer, MatchedPipelineMatrix) {
               for (auto Level :
                    {ejit::OptimizationLevel::L2, ejit::OptimizationLevel::L3}) {
                 // A host pointer slot is not a target-endian pointer slot.
-                if (BE && Root == RootKind::Pointer)
+                if (BE && (Root == RootKind::Pointer ||
+                           Root == RootKind::StaticPointer))
                   continue;
                 Probe P(Slots, Root, Bounds, BE);
                 SCOPED_TRACE(P.ir());
@@ -206,12 +211,79 @@ TEST(EJitPreservedPointer, MatchedPipelineMatrix) {
 }
 
 TEST(EJitPreservedPointer, UnmarkedLoadsRemainLive) {
-  for (RootKind Root : {RootKind::Array, RootKind::Pointer, RootKind::Bound}) {
+  for (RootKind Root : {RootKind::Array, RootKind::Pointer, RootKind::Bound,
+                        RootKind::StaticPointer}) {
     Probe P(5, Root, true, false, false);
     EXPECT_FALSE(
         P.run(false, 1, CompileTier::Baseline, ejit::OptimizationLevel::L2));
     EXPECT_FALSE(
         P.run(true, 1, CompileTier::Baseline, ejit::OptimizationLevel::L2));
+  }
+}
+
+TEST(EJitPreservedPointer, StaticPointerBoundariesStayRejected) {
+  for (unsigned Case = 0; Case != 12; ++Case) {
+    SCOPED_TRACE(Case);
+    Probe P(5, RootKind::StaticPointer, false, false);
+    EXPECT_FALSE(P.run(
+        true, 5, CompileTier::PGOUse, ejit::OptimizationLevel::L3,
+        [&](Module &M, PeriodArrayRegistry &R, SpecializationContext &Spec) {
+          auto *GV = M.getGlobalVariable("cfg");
+          auto *MD = GV->getMetadata(MD_EJIT_METADATA);
+          if (Case == 0) {
+            P.Pointer = nullptr;
+          } else if (Case == 1) {
+            ASSERT_TRUE(R.registerPointerPeriodBounds("cfg", P.Pointer, 4));
+          } else if (Case == 2) {
+            GV->setMetadata(MD_EJIT_METADATA,
+                            MDNode::get(M.getContext(), MD->getOperand(0).get()));
+          } else if (Case == 3) {
+            for (Instruction &I : instructions(M.getFunction("probe")))
+              if (I.getName() == "p")
+                I.setOperand(1, ConstantInt::get(Type::getInt64Ty(M.getContext()), 1));
+          } else if (Case == 4) {
+            GV->setName("cfg_nonzero");
+            auto *Tag = MDNode::get(
+                M.getContext(),
+                {MDString::get(M.getContext(), "ejit_group_indexed"),
+                 MDString::get(M.getContext(), "static"),
+                 ConstantAsMetadata::get(ConstantInt::get(
+                     Type::getInt32Ty(M.getContext()), 6))});
+            GV->setMetadata(MD_EJIT_METADATA,
+                            MDNode::get(M.getContext(), {Tag, MD->getOperand(1).get()}));
+            R.registerArray("static", "cfg_nonzero", &P.Pointer, 6);
+          } else if (Case == 5) {
+            GV->setName("cfg_wrong_period");
+            R.registerArray("other", "cfg_wrong_period", &P.Pointer, 0);
+          } else if (Case == 6) {
+            ASSERT_TRUE(R.registerPointerPeriodBounds("root_slot", &P.Pointer, 1));
+          } else if (Case == 7) {
+            GV->setName("cfg_wrong_count");
+            R.registerArray("static", "cfg_wrong_count", &P.Pointer, 6);
+          } else if (Case == 8) {
+            GV->setName("cfg_wrong_shape");
+            R.registerStaticVar("cfg_wrong_shape", &P.Pointer);
+          } else if (Case == 9) {
+            auto *Tag = MDNode::get(
+                M.getContext(), {MDString::get(M.getContext(), "ejit_group_indexed"),
+                                 MDString::get(M.getContext(), "static")});
+            GV->setMetadata(MD_EJIT_METADATA,
+                            MDNode::get(M.getContext(), {Tag, MD->getOperand(1).get()}));
+          } else if (Case == 10) {
+            Spec.dimensions.push_back({"static", 1});
+            for (Instruction &I : instructions(M.getFunction("probe")))
+              if (I.getName() == "p")
+                I.setOperand(1, ConstantInt::get(Type::getInt64Ty(M.getContext()), 1));
+          } else {
+            auto *Tag = MDNode::get(
+                M.getContext(), {MDString::get(M.getContext(), "ejit_group_indexed"),
+                                 MDString::get(M.getContext(), "other"),
+                                 ConstantAsMetadata::get(ConstantInt::get(
+                                     Type::getInt32Ty(M.getContext()), 0))});
+            GV->setMetadata(MD_EJIT_METADATA,
+                            MDNode::get(M.getContext(), {Tag, MD->getOperand(1).get()}));
+          }
+        }));
   }
 }
 
@@ -518,12 +590,14 @@ static void observeProbe(uint8_t Cell, uint16_t Slot, void *Address) {
 TEST(EJitPreservedPointer, Real64SampleT2Comparison) {
   ASSERT_FALSE(InitializeNativeTarget());
   ASSERT_FALSE(InitializeNativeTargetAsmPrinter());
-  for (RootKind Root : {RootKind::Array, RootKind::Pointer, RootKind::Absolute})
+  for (RootKind Root : {RootKind::Array, RootKind::Pointer, RootKind::Absolute,
+                        RootKind::StaticPointer})
     for (unsigned Cell : {0u, 5u})
       for (bool Preserve : {false, true}) {
         Probe P(5, Root, true, false);
+        const unsigned ObjectCell = Root == RootKind::StaticPointer ? 0 : Cell;
         PeriodArrayRegistry R;
-        R.registerArray("cell", "cfg",
+        R.registerArray(Root == RootKind::StaticPointer ? "static" : "cell", "cfg",
                         Root == RootKind::Array
                             ? static_cast<void *>(P.Data.data())
                             : static_cast<void *>(&P.Pointer),
@@ -610,10 +684,10 @@ TEST(EJitPreservedPointer, Real64SampleT2Comparison) {
         using Fn = uint32_t (*)(uint8_t, uint16_t, void *, bool);
         Fn T1 = cantFail(J->lookup("probe")).toPtr<Fn>();
         for (unsigned I = 0; I != 64; ++I) {
-          EXPECT_EQ(T1(Cell, I, P.Data.data(), I & 1), 7 + Cell);
+          EXPECT_EQ(T1(Cell, I, P.Data.data(), I & 1), 7 + ObjectCell);
           EXPECT_EQ(ObservedCell, Cell);
           EXPECT_EQ(ObservedSlot, I);
-          EXPECT_EQ(ObservedAddress, P.Data.data() + (Cell * 5 + I % 5) * 4);
+          EXPECT_EQ(ObservedAddress, P.Data.data() + (ObjectCell * 5 + I % 5) * 4);
         }
         SmallVector<PgoCounterRef, 4> Counters;
         for (const std::string &Name : Names)
@@ -632,10 +706,10 @@ TEST(EJitPreservedPointer, Real64SampleT2Comparison) {
         EXPECT_EQ(*Entries, 64u);
         EXPECT_EQ(FinalMarked, 0u);
         for (unsigned I = 0; I != 64; ++I) {
-          EXPECT_EQ(T2(Cell, I, P.Data.data(), I & 1), 7 + Cell);
+          EXPECT_EQ(T2(Cell, I, P.Data.data(), I & 1), 7 + ObjectCell);
           EXPECT_EQ(ObservedCell, Cell);
           EXPECT_EQ(ObservedSlot, I);
-          EXPECT_EQ(ObservedAddress, P.Data.data() + (Cell * 5 + I % 5) * 4);
+          EXPECT_EQ(ObservedAddress, P.Data.data() + (ObjectCell * 5 + I % 5) * 4);
         }
       }
 }

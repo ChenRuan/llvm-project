@@ -59,9 +59,9 @@ EJitPreservedFieldPass::preservedInstance(StringRef Period) const {
 }
 
 std::optional<uint8_t> EJitPreservedFieldPass::preservedGlobalInstance(
-    const GVPeriodInfo &Info) const {
+    const GlobalVariable &GV, const GVPeriodInfo &Info) const {
   if (Info.periodName == kEJitStaticPeriod)
-    return Info.isArray ? std::nullopt : std::optional<uint8_t>(0);
+    return isStaticPeriodRoot(GV, Info) ? std::optional<uint8_t>(0) : std::nullopt;
   return preservedInstance(Info.periodName);
 }
 
@@ -389,7 +389,7 @@ EJitPreservedFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
     if (GV->getAddressSpace() != 0 ||
         (GV->getValueType()->isPointerTy() &&
          GV->getValueType()->getPointerAddressSpace() != 0) ||
-        !preservedGlobalInstance(Info) ||
+        !preservedGlobalInstance(*GV, Info) ||
         !hasAbsoluteAddressContract(*Root, Info.periodName))
       continue;
     unsigned Tags = 0;
@@ -421,7 +421,7 @@ EJitPreservedFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
         EligibilityReason = "witness-root-not-registered";
         continue;
       }
-    } else if (*preservedGlobalInstance(Info) != 0 ||
+    } else if (*preservedGlobalInstance(*GV, Info) != 0 ||
                !registry_.getStaticVarAddr(GV->getName().str())) {
       EligibilityReason = "witness-root-not-registered";
       continue;
@@ -615,7 +615,7 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoadImpl(
     if (!isPeriodConstLoad(LI, periodConstFieldMap_, DL, Assumed))
       return Reject("gv-authorization-fallback-miss");
     const GVPeriodInfo &Info = It->second;
-    auto Instance = preservedGlobalInstance(Info);
+    auto Instance = preservedGlobalInstance(*GV, Info);
     if (!Instance)
       return Reject("missing-lifecycle-dependency");
     unsigned PeriodTags = 0;

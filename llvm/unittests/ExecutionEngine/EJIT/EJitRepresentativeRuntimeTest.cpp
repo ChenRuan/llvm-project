@@ -2442,12 +2442,13 @@ TEST(EJitCrossCoreRuntime, FrozenProfileWaitersDoNotExpireUnderQueueDelay) {
 
 enum class PreparedDataCase { None, PrivateCounter, BoundAotCounter };
 enum class PreservedAddressCase {
-  Direct, Integer, PointerHelper, PointerChain, StaticScalar, StaticPointer
+  Direct, Integer, PointerHelper, PointerChain, StaticScalar, StaticPointer,
+  IndexedStaticPointer
 };
 
 // Both shapes read the same { guard, live } object. Only guard is authorized
 // to fold. Neither cell nor the dynamic business input may be specialized.
-void addStaticConfigGuard(Module &M, bool ViaPointer) {
+void addStaticConfigGuard(Module &M, bool ViaPointer, bool Indexed) {
   auto &Ctx = M.getContext();
   auto *F = M.getFunction(RepresentativeRuntime::entryName());
   auto *Ret = cast<ReturnInst>(F->back().getTerminator());
@@ -2461,6 +2462,10 @@ void addStaticConfigGuard(Module &M, bool ViaPointer) {
                                 "rep_static_cfg");
   auto *Group = MDNode::get(
       Ctx, {MDString::get(Ctx, "ejit_group"), MDString::get(Ctx, "static")});
+  if (Indexed)
+    Group = MDNode::get(
+        Ctx, {MDString::get(Ctx, "ejit_group_indexed"),
+              MDString::get(Ctx, "static"), ConstantAsMetadata::get(B.getInt32(0))});
   auto *Offset = ConstantAsMetadata::get(B.getInt64(0));
   auto *Field = MDNode::get(
       Ctx, {MDString::get(Ctx, "ejit_period_const_field"), Offset});
@@ -2506,7 +2511,10 @@ void checkBoundPointerMemberSharing(
   LLVMContext Ctx;
   auto M = buildEntryModule(Ctx, RepresentativeRuntime::entryName(), "cfg",
                             true, FoldBound);
-  const bool StaticPointer = AddressCase == PreservedAddressCase::StaticPointer;
+  const bool IndexedStaticPointer =
+      AddressCase == PreservedAddressCase::IndexedStaticPointer;
+  const bool StaticPointer =
+      IndexedStaticPointer || AddressCase == PreservedAddressCase::StaticPointer;
   const bool StaticGuard =
       StaticPointer || AddressCase == PreservedAddressCase::StaticScalar;
   alignas(64) std::array<uint32_t, 2> StaticConfig{{1, 11}};
@@ -2514,7 +2522,7 @@ void checkBoundPointerMemberSharing(
   void *StaticBinding = StaticPointer ? static_cast<void *>(&StaticRoot)
                                       : static_cast<void *>(StaticRoot);
   if (StaticGuard)
-    addStaticConfigGuard(*M, StaticPointer);
+    addStaticConfigGuard(*M, StaticPointer, IndexedStaticPointer);
   const bool PointerChain = AddressCase == PreservedAddressCase::PointerChain;
   void *Pointer = PointerChain ? static_cast<void *>(Pointers.data())
                               : static_cast<void *>(Values.data());
@@ -2604,7 +2612,11 @@ void checkBoundPointerMemberSharing(
       reinterpret_cast<const uint8_t *>(BC.data()), BC.size()));
   OwnerState.getRegistry().registerArray("cell", "cfg", Rows, kCells);
   if (StaticGuard) {
-    OwnerState.getRegistry().registerStaticVar("rep_static_cfg", StaticBinding);
+    if (IndexedStaticPointer)
+      OwnerState.getRegistry().registerArray("static", "rep_static_cfg",
+                                             StaticBinding, 0);
+    else
+      OwnerState.getRegistry().registerStaticVar("rep_static_cfg", StaticBinding);
     if (StaticPointer)
       ASSERT_TRUE(OwnerState.getRegistry().registerPointerPeriodBounds(
           "rep_static_cfg", StaticRoot, sizeof(StaticConfig)));
@@ -2898,6 +2910,12 @@ TEST(EJitCrossCoreRuntime, StaticPointerGuardSharesSixMembersAndRebinds) {
   checkBoundPointerMemberSharing(false, false, false, false,
                                  PreparedDataCase::None, false, false,
                                  PreservedAddressCase::StaticPointer);
+}
+
+TEST(EJitCrossCoreRuntime, IndexedStaticPointerGuardSharesSixMembersAndRebinds) {
+  checkBoundPointerMemberSharing(false, false, false, false,
+                                 PreparedDataCase::None, false, false,
+                                 PreservedAddressCase::IndexedStaticPointer);
 }
 
 TEST(EJitCrossCoreRuntime, UnannotatedBoundLoadsStayDynamicInSharedCode) {

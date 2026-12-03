@@ -166,6 +166,13 @@ add_llvm_component_library(LLVMEJIT
   # ExecutionEngine is not listed — it's already pulled by OrcJIT.
 )
 
+# Resolve the optimizer, diagnostics and code-pool references at the DSO link.
+# Leave the static product's trimmed component closure unchanged.
+if(BUILD_SHARED_LIBS)
+  target_link_libraries(LLVMEJIT PRIVATE LLVMPasses LLVMScalarOpts LLVMVectorize
+    LLVMipo LLVMTargetParser LLVMOrcShared)
+endif()
+
 if(EJIT_EXPERIMENTAL_PRESERVED_DIMS)
   target_compile_definitions(LLVMEJIT PRIVATE EJIT_EXPERIMENTAL_PRESERVED_DIMS)
 endif()

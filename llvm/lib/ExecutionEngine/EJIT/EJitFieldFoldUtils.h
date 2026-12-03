@@ -9,6 +9,8 @@
 #include "llvm/ADT/APInt.h"
 
 namespace llvm::ejit::fieldfold {
+bool isStaticPeriodRoot(const GlobalVariable &GV, const GVPeriodInfo &Info);
+
 struct PreservedPointerWitness {
   const AssumedArgMap &dimensions;
   const SmallVectorImpl<std::pair<std::string, uint8_t>> &instances;
