@@ -186,7 +186,8 @@ ejit_status_t ejit_init_representative(const ejit_config_t *config);
 ejit_status_t ejit_init_pgo_preserved(const ejit_config_t *config);
 /// Call on the compiler core. Enable before compilation; zero stops capture.
 int ejit_version_hash_enable(int enabled);
-/// Print a page of records (0/null filter means all; limit 0 means 128).
+/// Print version records, not functions. Null/"*" selects all names.
+/// Start is a raw record index; limit 0 prints all remaining captured records.
 void ejit_print_version_hashes(const char *name, uint32_t start,
                                uint32_t limit);
 void ejit_print_version_hash_summary(const char *name);

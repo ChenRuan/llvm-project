@@ -41,6 +41,9 @@ retain their behavior. No new product Clang option is required.
 
 ```c
 ejit_print_version_hash_summary(NULL);
+/* Print all records captured at the start of this call. */
+ejit_print_version_hashes(NULL, 0, 0);
+/* Or print pages of 128 records. */
 ejit_print_version_hashes(NULL, 0, 128);
 /* Continue with the printed next index; use the same capture generation. */
 ejit_print_version_hashes(NULL, 128, 128);
@@ -49,9 +52,23 @@ ejit_print_version_hashes("entry_name", 0, 128);
 ```
 
 In a shell accepting function plus positional arguments, `NULL` is `0`.
-Limit defaults to 128 and is capped at 256 rows per call. Name may be null or
-`"*"` for all entries. Tier 1 and Tier 2 are reported separately. Core-local
-diagnostics must be called on the compiler core, not the business core.
+For a full dump use `ejit_print_version_hashes 0,0,0`; for a 128-record page
+use `ejit_print_version_hashes 0,0,128`. Pass all three arguments explicitly.
+Limit 0 prints all remaining matching records in the call's initial snapshot;
+a nonzero limit is the maximum number of matching records, with no 256-row cap.
+This replaces the old limit-0 default of 128 records.
+Name may be null or `"*"` for all entries. Start and the printed `next` are raw
+record indices, even with a name filter. Continue with the reported `next`
+until `done=1`, using the same capture generation.
+
+The limit counts version records, not functions or log lines: 128 records can
+represent only 64 functions when each has one T1 and one T2. Multiple dimensions
+and retries can add more records per function. There is no 64-function print cap;
+the capture store remains bounded at 16,384 records. Summary counts are separate.
+Detailed output now uses the existing SRE delay after each printed data line to
+reduce serial-buffer drops. A full dump can be long and slow; run it after warmup
+on the compiler core, not the business core. Records appended during printing
+are not included in this snapshot; a later call can continue from `next`.
 
 For ordinary-init or representative-init comparisons, enable collection on the
 compiler core **before compilation** with `ejit_version_hash_enable(1)`.
