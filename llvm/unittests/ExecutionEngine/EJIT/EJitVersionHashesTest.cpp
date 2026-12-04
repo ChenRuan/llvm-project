@@ -183,7 +183,67 @@ TEST_F(EJitVersionHashes, OverviewStartsWithFunctionBodyCandidateCounts) {
             0u) << Output;
   EXPECT_NE(Output.find("basis=normalized_entry_code"), std::string::npos);
   EXPECT_NE(Output.find("candidates != actual reuse"), std::string::npos);
+  EXPECT_NE(Output.find("[VERSION_HASH_ALL_EQUAL] functions=2 "
+                        "evidence=body-match-only"),
+            std::string::npos);
+  EXPECT_NE(Output.find("[VERSION_HASH_ALL_EQUAL] entry=all t2_members=2 "
+                        "body_groups=1"),
+            std::string::npos);
+  EXPECT_NE(Output.find("[VERSION_HASH_ALL_EQUAL] entry=reused t2_members=2 "
+                        "body_groups=1"),
+            std::string::npos);
+  for (const char *Name :
+       {"partial", "different", "single", "incomplete", "no_t2"})
+    EXPECT_EQ(Output.find(std::string("[VERSION_HASH_ALL_EQUAL] entry=") +
+                          Name + " "),
+              std::string::npos);
+  EXPECT_LT(Output.find("[VERSION_HASH_ALL_EQUAL]"),
+            Output.find("[VERSION_HASH_SUMMARY]"));
   EXPECT_NE(Output.find("[VERSION_HASH_SUMMARY]"), std::string::npos);
+}
+
+TEST_F(EJitVersionHashes, OverviewListsAllEqualLatestMembersOnce) {
+  bodyRecord("zulu", 1, 0, 10);
+  bodyRecord("zulu", 2, 1, 10);
+  bodyRecord("zulu", 3, 2, 10);
+  bodyRecord("alpha", 1, 0, 10);
+  bodyRecord("alpha", 2, 1, 10);
+  bodyRecord("alpha", 2, 1, 10);
+  bodyRecord("alpha", 2, 1, 99, VersionHashStage::Linked,
+             CompileTier::Instrumented);
+  bodyRecord("unsupported", 1, 0, 10);
+  bodyRecord("unsupported", 2, 1, 10, VersionHashStage::Linked,
+             CompileTier::PGOUse, 2, false);
+  const std::string Alpha =
+      "[VERSION_HASH_ALL_EQUAL] entry=alpha t2_members=2 body_groups=1";
+  const std::string Zulu =
+      "[VERSION_HASH_ALL_EQUAL] entry=zulu t2_members=3 body_groups=1";
+  const auto Output = summary();
+  const auto AlphaPos = Output.find(Alpha), ZuluPos = Output.find(Zulu);
+  ASSERT_NE(AlphaPos, std::string::npos);
+  ASSERT_NE(ZuluPos, std::string::npos);
+  EXPECT_LT(AlphaPos, ZuluPos);
+  EXPECT_EQ(Output.find(Alpha, AlphaPos + Alpha.size()), std::string::npos);
+  EXPECT_EQ(Output.find("[VERSION_HASH_ALL_EQUAL] entry=unsupported "),
+            std::string::npos);
+  const auto Filtered = summary("zulu");
+  EXPECT_NE(Filtered.find("[VERSION_HASH_ALL_EQUAL] functions=1 "),
+            std::string::npos);
+  EXPECT_NE(Filtered.find(Zulu), std::string::npos);
+  EXPECT_EQ(Filtered.find(Alpha), std::string::npos);
+  EXPECT_NE(summary("missing").find("[VERSION_HASH_ALL_EQUAL] functions=0 "),
+            std::string::npos);
+  bodyRecord("alpha", 2, 1, 20);
+  EXPECT_EQ(summary().find(Alpha), std::string::npos);
+  bodyRecord("alpha", 2, 1, 10, VersionHashStage::Failed);
+  EXPECT_EQ(summary().find(Alpha), std::string::npos);
+  bodyRecord("alpha", 2, 1, 10);
+  EXPECT_NE(summary().find(Alpha), std::string::npos);
+  resetVersionHashes();
+  const auto Empty = summary();
+  EXPECT_NE(Empty.find("[VERSION_HASH_ALL_EQUAL] functions=0 "),
+            std::string::npos);
+  EXPECT_EQ(Empty.find("[VERSION_HASH_ALL_EQUAL] entry="), std::string::npos);
 }
 
 TEST_F(EJitVersionHashes, OverviewUsesLatestT2PerKeyAndDimensions) {
@@ -509,6 +569,13 @@ TEST_F(EJitVersionHashes, RealPGO130FunctionsSixCellsSixTrps) {
                 "body_candidates=130/130 all_equal=130 partial_equal=0 "
                 "different=0 single=0 unknown=0\n"),
             0u) << Overview.substr(0, 1024);
+  EXPECT_NE(Overview.find("[VERSION_HASH_ALL_EQUAL] functions=130 "),
+            std::string::npos);
+  for (unsigned I = 0; I != 130; ++I)
+    EXPECT_NE(Overview.find("[VERSION_HASH_ALL_EQUAL] entry=hash_entry_" +
+                           std::to_string(I) +
+                           " t2_members=36 body_groups=1"),
+              std::string::npos);
 #endif
   printVersionHashSummary("hash_entry_0");
   printVersionHashes("hash_entry_0", 0, 2);
