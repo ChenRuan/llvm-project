@@ -17,12 +17,28 @@ bounds are not rescued through another alias. Missing or ambiguous evidence
 keeps the load live. For an unknown-size pointer, the existing anchored-element
 witness contract applies, not arbitrary heap probing.
 
-Only the authorized scalar result is replaced. Cell/TRP arguments, pointer
-loads, address calculations, stores and call arguments are not substituted with
-the selected instance. This restores covered `pointer[cell].field[slot % N]`
-folds without turning preserved mode back into ordinary argument specialization.
-It does not add arbitrary nested-pointer or PHI folding support, nor does it
-guarantee parity with every ordinary-mode fold. No new product option is needed.
+Only authorized load results are replaced. Integers through 128 bits, float,
+double and native integral pointers are supported. An explicitly marked pointer
+slot may become a constant pointer (including null) when its registration and
+period dependency agree. Unmarked pointer roots remain live. Pointer values use
+real dimension facts, not a representative free-dim index: freezing an arbitrary
+object selection would change live stores and calls. Bounded PHI alternatives
+must agree on the replacement value. Vectors, aggregates, non-native pointer
+layouts, volatile and atomic reads are not admitted by this policy.
+
+Cell/TRP arguments themselves are never replaced. This restores covered
+`pointer[cell].field[slot % N]` folds without returning to ordinary argument
+specialization. Different folded pointer or scalar values remain differences in
+the final code identity; a candidate hash match alone does not authorize sharing.
+No new product option is needed.
+
+Inference follows the selected entry's closed direct-call region. Unrelated
+declarations, function bodies, arguments and calls no longer trigger a
+whole-module size veto. A helper's inference budget only leaves its unproved
+facts dynamic; it does not erase entry or sibling facts. Referenced entries,
+external callers and recursive regions still require a valid closed-context
+proof. The change does not promise that every formerly skipped site will fold:
+its own registration, authorization and address checks still apply.
 
 Use the same initialization entry on the compiler and business cores. Mixed
 preserved/ordinary policies reject attachment instead of silently using the

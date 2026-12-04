@@ -350,9 +350,28 @@ TEST(EJitPreservedAddress, RejectsPointerHopFromAnotherCell) {
 }
 
 TEST(EJitPreservedAddress, RejectsNullPointerHop) {
-  checkRejection(NestedPointer, 0, [](Module &, Fixture &F, PeriodArrayRegistry &) {
-    F.Nodes[0] = nullptr;
-  });
+  Fixture F(NestedPointer);
+  F.Nodes[0] = nullptr;
+  LLVMContext C;
+  SMDiagnostic Error;
+  auto M = parseAssemblyString(F.source(), Error, C);
+  ASSERT_NE(M, nullptr);
+  M->setDataLayout("e-p:64:64-i64:64-n32:64-S128");
+  PeriodArrayRegistry R;
+  R.registerArray("cell", "cfg", F.binding(), 0);
+  ASSERT_TRUE(R.registerPointerPeriodBounds("leaf", F.Values.data(), sizeof(F.Values)));
+  SpecializationContext Spec;
+  Spec.fnName = "probe";
+  Spec.dimensions.push_back({"cell", 0});
+  EJitPreservedFieldPass Pass(R);
+  Pass.setPreservedDimensions(Spec);
+  Pass.initFromModule(*M);
+  FunctionAnalysisManager AM;
+  Pass.run(*M->getFunction("probe"), AM);
+  // The authorized pointer value can fold to null, but never read through it.
+  // Check before LLVM eliminates the now-provably-undefined null dereference.
+  EXPECT_GE(countFieldLoads(*M), 1u);
+  EXPECT_FALSE(verifyModule(*M, &errs()));
 }
 
 TEST(EJitPreservedAddress, RejectsPointerHopWithoutReadableExtent) {
@@ -402,7 +421,8 @@ TEST(EJitPreservedAddress, PointerHopPreservesSpecificSlotRejection) {
   Pass.initFromModule(*M);
   FunctionAnalysisManager AM;
   Pass.run(*M->getFunction("probe"), AM);
-  EXPECT_EQ(Pass.preservedRejections().lookup("explicit-alias-bounds"), 1u);
+  // Both the pointer slot and its dependent scalar load are considered now.
+  EXPECT_EQ(Pass.preservedRejections().lookup("explicit-alias-bounds"), 2u);
   EXPECT_EQ(Pass.preservedRejections().lookup("unresolved-pointer-hop"), 0u);
 }
 

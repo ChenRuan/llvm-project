@@ -437,31 +437,23 @@ TEST(PreservedStatic, RejectionTallyExcludesUnmarkedLoadsAndResetsPerFunction) {
   EXPECT_EQ(Pass.preservedRejections().lookup("outside-preserved-closure"), 1u);
 }
 
-TEST(PreservedStatic, InitializationBudgetFailuresAreVisible) {
-  for (bool Functions : {false, true}) {
-    LLVMContext C;
-    auto M = parseIR(C, staticConfigIR(false));
-    ASSERT_TRUE(M);
-    auto Spec = context();
-    if (Functions) {
-      for (unsigned I = 0; I != 256; ++I)
-        Function::Create(FunctionType::get(Type::getVoidTy(C), false),
-                         GlobalValue::ExternalLinkage, "extra", *M);
-    } else {
-      while (Spec.dimensions.size() <= EJIT_ICACHE_MAX_DIMS)
-        Spec.dimensions.push_back({"extra", 0});
-    }
-    PeriodArrayRegistry R;
-    EJitPreservedFieldPass Pass(R);
-    Pass.setPreservedDimensions(Spec);
-    Pass.initFromModule(*M);
-    FunctionAnalysisManager AM;
-    Pass.run(*M->getFunction("f"), AM);
-    StringRef Reason = Functions ? "module-exceeds-function-budget" : "context-invalid";
-    EXPECT_EQ(Pass.preservedInitializationRejection(), Reason);
-    EXPECT_EQ(Pass.preservedRejections().lookup(Reason), 1u);
-    EXPECT_EQ(markedLoads(*M), 1u);
-  }
+TEST(PreservedStatic, InvalidContextFailureIsVisible) {
+  LLVMContext C;
+  auto M = parseIR(C, staticConfigIR(false));
+  ASSERT_TRUE(M);
+  auto Spec = context();
+  while (Spec.dimensions.size() <= EJIT_ICACHE_MAX_DIMS)
+    Spec.dimensions.push_back({"extra", 0});
+  PeriodArrayRegistry R;
+  EJitPreservedFieldPass Pass(R);
+  Pass.setPreservedDimensions(Spec);
+  Pass.initFromModule(*M);
+  FunctionAnalysisManager AM;
+  Pass.run(*M->getFunction("f"), AM);
+  StringRef Reason = "context-invalid";
+  EXPECT_EQ(Pass.preservedInitializationRejection(), Reason);
+  EXPECT_EQ(Pass.preservedRejections().lookup(Reason), 1u);
+  EXPECT_EQ(markedLoads(*M), 1u);
 }
 
 class PreservedDimsTest : public testing::Test {
@@ -811,15 +803,214 @@ TEST_F(PreservedDimsTest, AmbiguousShapeAddressSpaceAndOverflowStayDynamic) {
   EXPECT_EQ(markedLoads(*N), 1u);
 }
 
-TEST_F(PreservedDimsTest, InferenceBudgetExhaustionRetainsLoads) {
+static std::string unrelatedBudgetIR() {
   std::string Extra;
-  for (unsigned I = 0; I != 256; ++I)
-    Extra += "declare void @unused" + std::to_string(I) + "()\n";
-  auto M = parse(C, DynamicBody, Extra);
+  for (unsigned I = 0; I != 1100; ++I) {
+    std::string Name = std::to_string(I);
+    Extra += "declare void @unused" + Name + "()\n";
+    Extra += "define void @unrelated" + Name + "(i64 %a, i64 %b) {\n";
+    for (unsigned J = 0; J != 4; ++J)
+      Extra += "call void @unused" + Name + "()\n";
+    Extra += "ret void\n}\n";
+  }
+  return Extra;
+}
+
+TEST(PreservedStatic, UnrelatedModuleSizeDoesNotDisableGlobalFold) {
+  LLVMContext C;
+  auto M = parseIR(C, staticConfigIR(false) + unrelatedBudgetIR());
+  ASSERT_TRUE(M);
+  uint8_t Data[8] = {0, 0, 0, 0, 37, 0, 0, 0};
+  PeriodArrayRegistry R;
+  R.registerStaticVar("static_cfg", Data);
+  replace(*M, R, context());
+  EXPECT_EQ(markedLoads(*M), 0u);
+  auto *Ret = cast<ReturnInst>(M->getFunction("f")->back().getTerminator());
+  auto *V = dyn_cast<ConstantInt>(Ret->getReturnValue());
+  ASSERT_NE(V, nullptr);
+  EXPECT_EQ(V->getZExtValue(), 37u);
+}
+
+TEST_F(PreservedDimsTest, UnrelatedModuleSizeKeepsSixCellFolds) {
+  Data[5 * 12] = 9;
+  for (uint8_t Cell = 0; Cell != 6; ++Cell) {
+    auto M = parse(
+        C, std::string("%h = call i32 @helper(i64 %cell)\n") + DynamicBody,
+        unrelatedBudgetIR() + Helper);
+    ASSERT_TRUE(M);
+    replace(*M, R, context(Cell));
+    EXPECT_EQ(markedLoads(*M), 0u);
+    EXPECT_EQ(loads(*M->getFunction("f")), 1u);
+    auto *Ret =
+        cast<ReturnInst>(M->getFunction("helper")->back().getTerminator());
+    auto *V = dyn_cast<ConstantInt>(Ret->getReturnValue());
+    ASSERT_NE(V, nullptr);
+    EXPECT_EQ(V->getZExtValue(), Cell == 5 ? 9u : 7u);
+    auto *Call = cast<CallBase>(&M->getFunction("f")->front().front());
+    EXPECT_EQ(Call->getArgOperand(0), M->getFunction("f")->getArg(0));
+  }
+}
+
+TEST_F(PreservedDimsTest, MoreThan256RelevantHelpersInferInCallOrder) {
+  std::string Extra = Helper;
+  for (unsigned I = 0; I != 300; ++I) {
+    std::string Next = I == 299 ? "helper" : "chain" + std::to_string(I + 1);
+    Extra += "define internal i32 @chain" + std::to_string(I) +
+             "(i64 %cell) {\n%v = call i32 @" + Next +
+             "(i64 %cell)\nret i32 %v\n}\n";
+  }
+  auto M = parse(C, "%v = call i32 @chain0(i64 %cell)\nret i32 %v\n", Extra);
   ASSERT_TRUE(M);
   replace(*M, R, context());
-  EXPECT_EQ(markedLoads(*M), 1u);
+  EXPECT_EQ(markedLoads(*M), 0u);
   EXPECT_FALSE(M->getFunction("f")->getArg(0)->use_empty());
+}
+
+TEST_F(PreservedDimsTest, HelperEdgeBudgetExhaustionKeepsRootAndSiblingFacts) {
+  // 128 * 129 incoming argument evaluations exceed the per-helper budget.
+  // The first formal is proved; a127 is only partly checked, last not at all.
+  std::string Formals, Actuals;
+  for (unsigned I = 0; I != 128; ++I) {
+    Formals += "i64 %a" + std::to_string(I) + ", ";
+    Actuals += "i64 %cell, ";
+  }
+  std::string Extra =
+      std::string(Helper) + "define internal i32 @expensive(" + Formals +
+      "i64 %last) {\n"
+      "%p = getelementptr [6 x %Cfg], ptr @cfg, i64 0, i64 %a0, i32 0\n"
+      "%v = load i32, ptr %p, !ejit.period_const !7\n"
+      "%q = getelementptr [6 x %Cfg], ptr @cfg, i64 0, i64 %last, i32 0\n"
+      "%w = load i32, ptr %q, !ejit.period_const !7\n"
+      "%r = getelementptr [6 x %Cfg], ptr @cfg, i64 0, i64 %a127, i32 0\n"
+      "%u = load i32, ptr %r, !ejit.period_const !7\n"
+      "%sum = add i32 %v, %w\n%result = add i32 %sum, %u\n"
+      "ret i32 %result\n}\n";
+  std::string Body;
+  for (unsigned I = 0; I != 129; ++I)
+    Body += "%call" + std::to_string(I) + " = call i32 @expensive(" + Actuals +
+            "i64 %cell)\n";
+  Body += "%h = call i32 @helper(i64 %cell)\n";
+  auto M = parse(C, Body + DynamicBody, Extra);
+  ASSERT_TRUE(M);
+  replace(*M, R, context());
+  EXPECT_EQ(markedLoads(*M), 2u);
+  EXPECT_EQ(loads(*M->getFunction("expensive")), 2u);
+  EXPECT_EQ(loads(*M->getFunction("helper")), 0u);
+  EXPECT_EQ(loads(*M->getFunction("f")), 1u);
+  EXPECT_FALSE(M->getFunction("f")->getArg(0)->use_empty());
+}
+
+TEST_F(PreservedDimsTest, RecursiveRegionStaysLiveWithoutDisablingRoot) {
+  for (bool Mutual : {false, true}) {
+    std::string Extra = R"(
+      define internal i32 @recursive(i64 %cell) {
+        %p = getelementptr [6 x %Cfg], ptr @cfg, i64 0, i64 %cell, i32 0
+        %v = load i32, ptr %p, !ejit.period_const !7
+    )";
+    Extra += std::string("%r = call i32 @") + (Mutual ? "other" : "recursive") +
+             "(i64 2)\nret i32 %v\n}\n";
+    if (Mutual)
+      Extra += "define internal i32 @other(i64 %cell) {\n"
+               "%v = call i32 @recursive(i64 2)\nret i32 %v\n}\n";
+    auto M =
+        parse(C, std::string("%r = call i32 @recursive(i64 2)\n") + DynamicBody,
+              Extra);
+    ASSERT_TRUE(M);
+    replace(*M, R, context());
+    EXPECT_EQ(markedLoads(*M), 1u);
+    EXPECT_EQ(loads(*M->getFunction("recursive")), 1u);
+    EXPECT_EQ(loads(*M->getFunction("f")), 1u);
+  }
+}
+
+TEST_F(PreservedDimsTest, ExcessiveHelperCallersDoNotDisableOtherFolds) {
+  for (unsigned Calls : {5000u, 16385u}) {
+    std::string Extra = std::string(Helper) + R"(
+    define internal i32 @crowded(i64 %cell) {
+      %p = getelementptr [6 x %Cfg], ptr @cfg, i64 0, i64 %cell, i32 0
+      %v = load i32, ptr %p, !ejit.period_const !7
+      ret i32 %v
+    }
+  )";
+    std::string Body;
+    for (unsigned I = 0; I != Calls; ++I)
+      Body += "%call" + std::to_string(I) + " = call i32 @crowded(i64 %cell)\n";
+    Body += "%h = call i32 @helper(i64 %cell)\n";
+    auto M = parse(C, Body + DynamicBody, Extra);
+    ASSERT_TRUE(M);
+    replace(*M, R, context());
+    EXPECT_EQ(markedLoads(*M), Calls == 5000 ? 0u : 1u);
+    EXPECT_EQ(loads(*M->getFunction("crowded")), Calls == 5000 ? 0u : 1u);
+    EXPECT_EQ(loads(*M->getFunction("helper")), 0u);
+    EXPECT_EQ(loads(*M->getFunction("f")), 1u);
+  }
+}
+
+TEST_F(PreservedDimsTest, LateDisagreeingCallerDoesNotPublishPartialProof) {
+  std::string Body;
+  for (unsigned I = 0; I != 5000; ++I)
+    Body += "%call" + std::to_string(I) + " = call i32 @helper(i64 %cell)\n";
+  auto M = parse(C, Body + DynamicBody, Helper);
+  ASSERT_TRUE(M);
+  // Place the disagreement last in the actual use-list traversal, independent
+  // of the assembly parser's use-list order.
+  CallBase *Last = nullptr;
+  unsigned Callers = 0;
+  for (User *U : M->getFunction("helper")->users()) {
+    Last = dyn_cast<CallBase>(U);
+    ASSERT_NE(Last, nullptr);
+    ++Callers;
+  }
+  ASSERT_EQ(Callers, 5000u);
+  ASSERT_NE(Last, nullptr);
+  Last->setArgOperand(0, ConstantInt::get(Type::getInt64Ty(C), 3));
+  replace(*M, R, context(2));
+  EXPECT_EQ(markedLoads(*M), 1u);
+  EXPECT_EQ(loads(*M->getFunction("helper")), 1u);
+  EXPECT_EQ(loads(*M->getFunction("f")), 1u);
+  EXPECT_FALSE(M->getFunction("f")->getArg(0)->use_empty());
+}
+
+TEST_F(PreservedDimsTest, LargeModuleForeignCallerKeepsHelperLive) {
+  std::string Extra = unrelatedBudgetIR() + Helper + R"(
+    define internal i32 @foreign(i64 %unknown) {
+      %v = call i32 @helper(i64 %unknown)
+      ret i32 %v
+    }
+  )";
+  auto M =
+      parse(C, std::string("%h = call i32 @helper(i64 %cell)\n") + DynamicBody,
+            Extra);
+  ASSERT_TRUE(M);
+  EXPECT_TRUE(M->getFunction("foreign")->use_empty());
+  replace(*M, R, context());
+  EXPECT_EQ(markedLoads(*M), 1u);
+  EXPECT_EQ(loads(*M->getFunction("helper")), 1u);
+  EXPECT_EQ(loads(*M->getFunction("f")), 1u);
+  auto *Call = cast<CallBase>(&M->getFunction("f")->front().front());
+  EXPECT_EQ(Call->getArgOperand(0), M->getFunction("f")->getArg(0));
+}
+
+TEST_F(PreservedDimsTest, RecursiveCallerBlocksSharedDownstreamHelper) {
+  std::string Extra = std::string(Helper) + R"(
+    define internal i32 @recursive(i64 %cell) {
+      %r = call i32 @recursive(i64 2)
+      %v = call i32 @helper(i64 2)
+      ret i32 %v
+    }
+  )";
+  auto M = parse(C, std::string(R"(
+    %h = call i32 @helper(i64 %cell)
+    %r = call i32 @recursive(i64 2)
+  )") + DynamicBody,
+                 Extra);
+  ASSERT_TRUE(M);
+  replace(*M, R, context(2));
+  EXPECT_EQ(markedLoads(*M), 1u);
+  EXPECT_EQ(loads(*M->getFunction("helper")), 1u);
+  EXPECT_EQ(loads(*M->getFunction("f")), 1u);
+  auto *Call = cast<CallBase>(&M->getFunction("f")->front().front());
+  EXPECT_EQ(Call->getArgOperand(0), M->getFunction("f")->getArg(0));
 }
 
 TEST_F(PreservedDimsTest, FreeDimWitnessIsLoadOnlyNotACallProof) {
