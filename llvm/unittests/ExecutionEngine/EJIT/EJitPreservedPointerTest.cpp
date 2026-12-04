@@ -33,7 +33,14 @@ using namespace llvm;
 using namespace llvm::ejit;
 
 namespace {
-enum class RootKind { Array, Pointer, Absolute, Bound, StaticPointer };
+enum class RootKind {
+  Array,
+  Pointer,
+  Absolute,
+  Bound,
+  StaticPointer,
+  FlattenedPointer
+};
 
 struct Probe {
   unsigned Slots;
@@ -68,14 +75,20 @@ struct Probe {
          "  %cell64 = zext i8 %cell to i64\n";
     S << "  %phase = urem i16 %slot"
       << ", " << Slots << "\n  %s64 = zext i16 %phase to i64\n";
-    if (Root == RootKind::Pointer || Root == RootKind::StaticPointer) {
+    if (Root == RootKind::Pointer || Root == RootKind::StaticPointer ||
+        Root == RootKind::FlattenedPointer) {
       S << "  %root = load ptr, ptr @cfg";
       if (RootAnnotated)
         S << ", !" << MD_EJIT_PERIOD_CONST << " !7";
       S << '\n';
     }
+    if (Root == RootKind::FlattenedPointer)
+      S << "  %row = mul i64 %cell64, " << Slots
+        << "\n  %index = add i64 %row, %s64\n";
     S << "  %p = getelementptr inbounds ";
-    if (Root == RootKind::Array)
+    if (Root == RootKind::FlattenedPointer)
+      S << "i32, ptr %root, i64 %index";
+    else if (Root == RootKind::Array)
       S << "[6 x %Row], ptr @cfg, i64 0, i64 %cell64, i32 0, i64 %s64";
     else {
       S << "%Row, ptr ";
@@ -114,8 +127,9 @@ struct Probe {
          "!5 = !{!\"ejit_dim\", !\"cell\", i32 0}\n"
          "!6 = !{!\"ejit_free_dim\", !\"\", i32 1}\n!7 = !{}\n"
          "!8 = !{!\"ejit_pointer_layout\", i64 "
-      << Slots * 4;
-    for (unsigned I = 0; I != Slots; ++I)
+      << (Root == RootKind::FlattenedPointer ? 4 : Slots * 4);
+    for (unsigned I = 0; I != (Root == RootKind::FlattenedPointer ? 1 : Slots);
+         ++I)
       S << ", !" << 40 + I;
     S << "}\n!9 = !{!\"ejit_bound_ptr\", !\"cell\", i32 2, i64 " << Slots * 4;
     if (Annotated)
@@ -1050,7 +1064,7 @@ TEST(EJitPreservedPointer, Real64SampleT2Comparison) {
   ASSERT_FALSE(InitializeNativeTarget());
   ASSERT_FALSE(InitializeNativeTargetAsmPrinter());
   for (RootKind Root : {RootKind::Array, RootKind::Pointer, RootKind::Absolute,
-                        RootKind::StaticPointer})
+                        RootKind::StaticPointer, RootKind::FlattenedPointer})
     for (unsigned Cell : {0u, 5u})
       for (bool MarkRoot : {false, true})
       for (bool Preserve : {false, true}) {

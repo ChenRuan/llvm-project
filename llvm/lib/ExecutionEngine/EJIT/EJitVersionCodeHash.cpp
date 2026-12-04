@@ -7,6 +7,7 @@
 #include "llvm/ExecutionEngine/EJIT/EJitVersionCodeHash.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ExecutionEngine/EJIT/EJitAtomic.h"
 #include "llvm/ExecutionEngine/JITLink/aarch64.h"
@@ -85,93 +86,252 @@ Fixup fixup(Triple::ArchType Arch, Edge::Kind K) {
   }
 }
 
-Status targetEvidence(SHA256 &H, const Symbol &S, const Symbol &Root) {
-  if (S.isDefined() && &S.getBlock() == &Root.getBlock() &&
-      S.getOffset() >= Root.getOffset() &&
-      S.getOffset() - Root.getOffset() < Root.getSize()) {
-    field(H, "internal-entry-offset");
-    word(H, S.getOffset() - Root.getOffset());
+// This is diagnostic evidence, never a version-sharing/equivalence proof.
+// Read only finalized LinkGraph content, never memory at a symbol's address.
+class Normalizer {
+  Triple::ArchType Arch;
+  const Symbol &Root;
+  VersionCodeHash &Result;
+  unsigned EdgesLeft = MaxEdges, BlocksLeft = 256;
+  uint64_t BytesLeft = MaxEntry;
+  static constexpr unsigned MaxDepth = 32;
+  SmallPtrSet<const Block *, 32> Active;
+  DenseMap<const Block *, std::array<uint8_t, 32>> Digests;
+
+  // Whitelist the immutable pointer cells and instruction templates emitted
+  // by JITLink's createAnonymousPointer/PointerJumpStub helpers. Section names
+  // alone never authorize arbitrary code or writable initial contents.
+  Status shape(const Block &B, StringRef Content, ArrayRef<const Edge *> Edges,
+               StringRef &Kind) {
+    const auto &Sec = B.getSection();
+    const auto Prot = Sec.getMemProt();
+    if ((Prot & orc::MemProt::Write) != orc::MemProt::None ||
+        (Prot & orc::MemProt::Read) == orc::MemProt::None)
+      return Status::UnsupportedTarget;
+    if (Sec.getName() == "$__GOT") {
+      Edge::Kind Pointer = Arch == Triple::x86_64
+                               ? Edge::Kind(x86_64::Pointer64)
+                               : Edge::Kind(aarch64::Pointer64);
+      if (Content.size() != 8 || Edges.size() != 1 ||
+          Edges[0]->getOffset() != 0 || Edges[0]->getKind() != Pointer)
+        return Status::UnsupportedTarget;
+      Kind = "got-cell";
+      return Status::Ok;
+    }
+    if (!executable(Sec)) {
+      Kind = "readonly-block";
+      return Status::Ok;
+    }
+    if (Sec.getName() != "$__STUBS")
+      return Status::UnsupportedTarget;
+    if (Arch == Triple::x86_64) {
+      if (Content.size() != 6 || uint8_t(Content[0]) != 0xff ||
+          uint8_t(Content[1]) != 0x25 || Edges.size() != 1 ||
+          Edges[0]->getKind() != x86_64::BranchPCRel32 ||
+          Edges[0]->getOffset() != 2 || Edges[0]->getAddend() != 0)
+        return Status::UnsupportedTarget;
+    } else {
+      if (Content.size() != 12 || Edges.size() != 2 ||
+          Edges[0]->getKind() != aarch64::Page21 ||
+          Edges[0]->getOffset() != 0 || Edges[0]->getAddend() != 0 ||
+          Edges[1]->getKind() != aarch64::PageOffset12 ||
+          Edges[1]->getOffset() != 4 || Edges[1]->getAddend() != 0 ||
+          &Edges[0]->getTarget() != &Edges[1]->getTarget() ||
+          (support::endian::read32le(Content.data()) & ~0x60ffffe0u) !=
+              0x90000010u ||
+          (support::endian::read32le(Content.data() + 4) & ~0x003ffc00u) !=
+              0xf9400210u ||
+          support::endian::read32le(Content.data() + 8) != 0xd61f0200u)
+        return Status::UnsupportedTarget;
+    }
+    Kind = "pointer-jump-stub";
     return Status::Ok;
   }
-  // In particular, do not collapse anonymous stubs or GOT cells to a
-  // synthetic section name. Out-of-entry dependencies are not recursively
-  // hashed; pin named targets to their actual address as well as their name.
-  // Thus entry_norm describes placement-normalized entry bytes plus bindings,
-  // not pure opcode shape: rebinding the same name can change the digest.
-  if (!S.hasName())
-    return Status::UnsupportedTarget;
-  if ((*S.getName()).size() > MaxName)
-    return Status::Budget;
-  field(H, S.isDefined()    ? "defined"
-           : S.isAbsolute() ? "absolute"
-                            : "external");
-  field(H, *S.getName());
-  word(H, S.getAddress().getValue());
-  return Status::Ok;
-}
 
-Status normalize(LinkGraph &G, const Symbol &Root, ArrayRef<char> Bytes,
-                 VersionCodeHash &R) {
-  const auto Arch = G.getTargetTriple().getArch();
-  // Even an edge-free entry must not claim normalization on an unknown ISA.
-  // On supported ISAs zero entry relocations is a valid Ok result: all bytes
-  // remain literal and EntryRelocations reports zero.
-  if (Arch != Triple::aarch64 && Arch != Triple::aarch64_be &&
-      Arch != Triple::x86_64)
-    return Status::UnsupportedArch;
-  const Block &B = Root.getBlock();
-  if (B.edges_size() > MaxEdges)
-    return Status::Budget;
-  const uint64_t Start = Root.getOffset(), End = Start + Bytes.size();
-  SmallVector<const Edge *, 16> Edges;
-  for (const Edge &E : B.edges()) {
-    if (!E.isRelocation() || E.getOffset() >= End)
-      continue;
-    Fixup F = fixup(Arch, E.getKind());
-    if (E.getOffset() < Start && F.Width && F.Width <= Start - E.getOffset())
-      continue;
-    Edges.push_back(&E);
+  static bool targetInRange(uint64_t Base, uint64_t Size, uint64_t Offset,
+                            int64_t Addend) {
+    if (!Size || Offset >= Size || Size - 1 > UINT64_MAX - Base)
+      return false;
+    if (Addend >= 0)
+      return uint64_t(Addend) < Size - Offset;
+    // Do not negate INT64_MIN in signed arithmetic.
+    const uint64_t Magnitude = uint64_t(-(Addend + 1)) + 1;
+    return Magnitude <= Offset;
   }
-  llvm::sort(Edges,
-             [](auto *A, auto *B) { return A->getOffset() < B->getOffset(); });
-  SHA256 H;
-  field(H, "EJIT-entry-fixups-v1");
-  field(H, Triple::getArchTypeName(Arch));
-  word(H, Bytes.size());
-  word(H, Edges.size());
-  R.EntryRelocations = Edges.size();
-  uint64_t Cursor = 0;
-  StringRef Content(Bytes.data(), Bytes.size());
-  for (auto *E : Edges) {
-    const uint64_t O = E->getOffset();
-    R.EdgeKind = E->getKind();
-    R.EdgeOffset = int64_t(O) - int64_t(Start);
-    auto F = fixup(Arch, E->getKind());
-    if (!F.Width)
-      return Status::UnsupportedEdge;
-    if (O < Start + Cursor || F.Width > End - O)
-      return Status::InvalidFixup;
-    const uint64_t Rel = O - Start;
-    field(H, Content.slice(Cursor, Rel));
-    word(H, Rel);
-    word(H, E->getKind());
-    word(H, E->getAddend());
-    auto S = targetEvidence(H, E->getTarget(), Root);
-    if (S != Status::Ok)
-      return S;
-    if (F.ImmMask) {
-      // A64 instruction fetch is little endian on both LE and BE targets.
-      uint32_t Insn = support::endian::read32le(Content.data() + Rel);
-      word(H, Insn & ~F.ImmMask);
+
+  Status targetEvidence(SHA256 &H, const Symbol &S, int64_t Addend,
+                        unsigned Depth) {
+    if (S.isDefined() && (S.getOffset() > S.getBlock().getSize() ||
+                          S.getSize() > S.getBlock().getSize() - S.getOffset()))
+      return Status::UnsupportedTarget;
+    if (S.isDefined() && &S.getBlock() == &Root.getBlock() &&
+        S.getOffset() >= Root.getOffset() &&
+        S.getOffset() - Root.getOffset() < Root.getSize()) {
+      if (S.getSize() > Root.getSize() - (S.getOffset() - Root.getOffset()) ||
+          Root.getOffset() >
+              UINT64_MAX - Root.getBlock().getAddress().getValue() ||
+          !targetInRange(Root.getAddress().getValue(), Root.getSize(),
+                         S.getOffset() - Root.getOffset(), Addend))
+        return Status::UnsupportedTarget;
+      if (Depth)
+        return Status::UnsupportedTarget; // Dependency cycle back to entry.
+      field(H, "internal-entry-offset");
+      word(H, S.getOffset() - Root.getOffset());
+      return Status::Ok;
     }
-    Cursor = Rel + F.Width;
+    if (Depth && S.isDefined() && Active.count(&S.getBlock()))
+      return Status::UnsupportedTarget;
+    // Preserve binding identity, including rebinding the same name. Do not
+    // inspect arbitrary defined named objects as if they were immutable.
+    if (S.hasName()) {
+      if ((*S.getName()).size() > MaxName)
+        return Status::Budget;
+      field(H, S.isDefined()    ? "defined"
+               : S.isAbsolute() ? "absolute"
+                                : "external");
+      field(H, *S.getName());
+      word(H, S.getAddress().getValue());
+      return Status::Ok;
+    }
+    if (!S.isDefined())
+      return Status::UnsupportedTarget;
+    const Block &B = S.getBlock();
+    if (B.isZeroFill() || !B.getSize() || S.getOffset() >= B.getSize() ||
+        S.getSize() > B.getSize() - S.getOffset() ||
+        !targetInRange(B.getAddress().getValue(), B.getSize(), S.getOffset(),
+                       Addend))
+      return Status::UnsupportedTarget;
+    if ((executable(B.getSection()) || B.getSection().getName() == "$__GOT") &&
+        (S.getOffset() != 0 || S.getSize() != B.getSize()))
+      return Status::UnsupportedTarget;
+    if (Active.count(&B))
+      return Status::UnsupportedTarget;
+    if (Depth == MaxDepth)
+      return Status::Budget;
+    auto I = Digests.find(&B);
+    if (I == Digests.end()) {
+      if (!BlocksLeft)
+        return Status::Budget;
+      --BlocksLeft;
+      Active.insert(&B);
+      SHA256 Dependency;
+      field(Dependency, "EJIT-readonly-dependency-v1");
+      auto S = slice(Dependency, B, 0, B.getSize(), Depth + 1);
+      Active.erase(&B);
+      if (S != Status::Ok)
+        return S;
+      I = Digests.try_emplace(&B, Dependency.final()).first;
+    }
+    // Whole-block evidence also covers zero-sized literal labels, without
+    // guessing their end from a neighboring symbol. Include the exact slice.
+    field(H, "anonymous-block");
+    word(H, S.getOffset());
+    word(H, S.getSize());
+    word(H, S.isCallable());
+    H.update(I->second);
+    return Status::Ok;
   }
-  field(H, Content.drop_front(Cursor));
-  R.Normalized = H.final();
-  R.EdgeKind = 0;
-  R.EdgeOffset = 0;
-  return Status::Ok;
-}
+
+  Status slice(SHA256 &H, const Block &B, uint64_t Start, uint64_t Size,
+               unsigned Depth) {
+    if (B.edges_size() > EdgesLeft || Size > BytesLeft)
+      return Status::Budget;
+    EdgesLeft -= B.edges_size();
+    BytesLeft -= Size;
+    const uint64_t End = Start + Size;
+    SmallVector<const Edge *, 16> Edges;
+    for (const Edge &E : B.edges()) {
+      if (!E.isRelocation())
+        continue;
+      if (E.getOffset() >= End) {
+        if (Depth)
+          return Status::InvalidFixup;
+        continue;
+      }
+      Fixup F = fixup(Arch, E.getKind());
+      if (E.getOffset() < Start && F.Width && F.Width <= Start - E.getOffset())
+        continue;
+      Edges.push_back(&E);
+    }
+    llvm::sort(Edges, [](auto *A, auto *B) {
+      return A->getOffset() < B->getOffset();
+    });
+    // Validate before any dependency content access or template recognition.
+    uint64_t Cursor = 0;
+    if (!Depth)
+      Result.EntryRelocations = Edges.size();
+    for (const Edge *E : Edges) {
+      if (!Depth) {
+        Result.EdgeKind = E->getKind();
+        Result.EdgeOffset = int64_t(E->getOffset()) - int64_t(Start);
+      }
+      auto F = fixup(Arch, E->getKind());
+      if (!F.Width)
+        return Status::UnsupportedEdge;
+      if (E->getOffset() < Start + Cursor || F.Width > End - E->getOffset())
+        return Status::InvalidFixup;
+      Cursor = E->getOffset() - Start + F.Width;
+    }
+    StringRef Content(B.getContent().data() + Start, Size);
+    if (Depth) {
+      StringRef Kind;
+      auto S = shape(B, Content, Edges, Kind);
+      if (S != Status::Ok)
+        return S;
+      field(H, Kind);
+      word(H, static_cast<unsigned>(B.getSection().getMemProt()));
+    }
+    field(H, Triple::getArchTypeName(Arch));
+    word(H, Size);
+    word(H, Edges.size());
+    Cursor = 0;
+    for (const Edge *E : Edges) {
+      const uint64_t Rel = E->getOffset() - Start;
+      if (!Depth) {
+        // On a dependency failure report the owning entry relocation, keeping
+        // the public EdgeOffset contract (entry-relative) unchanged.
+        Result.EdgeKind = E->getKind();
+        Result.EdgeOffset = Rel;
+      }
+      field(H, Content.slice(Cursor, Rel));
+      word(H, Rel);
+      word(H, E->getKind());
+      word(H, E->getAddend());
+      auto S = targetEvidence(H, E->getTarget(), E->getAddend(), Depth);
+      if (S != Status::Ok)
+        return S;
+      auto F = fixup(Arch, E->getKind());
+      if (F.ImmMask) {
+        // A64 instruction fetch is little endian on both LE and BE targets.
+        uint32_t Insn = support::endian::read32le(Content.data() + Rel);
+        word(H, Insn & ~F.ImmMask);
+      }
+      Cursor = Rel + F.Width;
+    }
+    field(H, Content.drop_front(Cursor));
+    return Status::Ok;
+  }
+
+public:
+  Normalizer(Triple::ArchType Arch, const Symbol &Root, VersionCodeHash &Result)
+      : Arch(Arch), Root(Root), Result(Result) {}
+
+  Status run() {
+    if (Arch != Triple::aarch64 && Arch != Triple::aarch64_be &&
+        Arch != Triple::x86_64)
+      return Status::UnsupportedArch;
+    SHA256 H;
+    field(H, "EJIT-entry-fixups-v2");
+    Active.insert(&Root.getBlock());
+    auto S = slice(H, Root.getBlock(), Root.getOffset(), Root.getSize(), 0);
+    if (S == Status::Ok) {
+      Result.Normalized = H.final();
+      Result.EdgeKind = 0;
+      Result.EdgeOffset = 0;
+    }
+    return S;
+  }
+};
 
 VersionCodeHash unavailable(Status S) {
   VersionCodeHash R;
@@ -351,7 +511,8 @@ VersionCodeHash llvm::ejit::computeVersionCodeHash(LinkGraph &G,
         Root->getBlock().getContent().slice(Root->getOffset(), Root->getSize());
     R.Raw = SHA256::hash(
         {reinterpret_cast<const uint8_t *>(Bytes.data()), Bytes.size()});
-    R.NormalizedStatus = normalize(G, *Root, Bytes, R);
+    R.NormalizedStatus =
+        Normalizer(G.getTargetTriple().getArch(), *Root, R).run();
   }
   return R;
 }

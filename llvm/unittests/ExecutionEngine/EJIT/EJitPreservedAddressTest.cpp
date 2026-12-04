@@ -7,14 +7,15 @@
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOptimizer.h"
 #include "llvm/ExecutionEngine/EJIT/EJitPreservedFieldPass.h"
-#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/SourceMgr.h"
 #include "gtest/gtest.h"
 #include <array>
+#include <vector>
 #if defined(__unix__) && !defined(EJIT_FREESTANDING)
 #include <sys/mman.h>
 #include <unistd.h>
@@ -206,15 +207,90 @@ static unsigned countFieldLoads(const Module &M) {
 }
 
 static void checkScenario(Kind K, unsigned Cell, bool Preserve,
-                          ejit::OptimizationLevel Level, bool BigEndian = false) {
-  SCOPED_TRACE(::testing::Message() << Names[K] << " cell=" << Cell
-               << " preserved=" << Preserve << " level=" << unsigned(Level)
-               << " big_endian=" << BigEndian);
+                          ejit::OptimizationLevel Level, bool BigEndian = false,
+                          unsigned FlatWidth = 5, bool Bounded = true,
+                          StringRef Period = "cell", unsigned FlatShape = 0) {
+  SCOPED_TRACE(::testing::Message()
+               << Names[K] << " cell=" << Cell << " preserved=" << Preserve
+               << " level=" << unsigned(Level) << " big_endian=" << BigEndian
+               << " row_width=" << FlatWidth << " bounded=" << Bounded
+               << " period=" << Period.str() << " shape=" << FlatShape);
   Fixture F(K);
+  std::array<std::array<uint32_t, 10>, 6> WideRows{};
+  if (K == Flattened && FlatWidth == 10) {
+    for (unsigned C = 0; C != 6; ++C)
+      WideRows[C].fill(F.Values[C]);
+    F.Root = WideRows.data();
+  }
   LLVMContext C;
   SMDiagnostic Error;
   auto M = parseAssemblyString(F.source(), Error, C);
   ASSERT_NE(M, nullptr) << Error.getMessage().str();
+  if (K == Flattened && FlatWidth != 5)
+    for (Instruction &I : instructions(M->getFunction("probe")))
+      if (I.getName() == "scaled" || I.getName() == "mod")
+        I.setOperand(1, ConstantInt::get(I.getType(), FlatWidth));
+  if (K == Flattened && FlatShape == 4) {
+    for (auto &Row : F.Rows)
+      Row.fill(F.Values[Cell]);
+    Value *Marked = nullptr;
+    for (Instruction &I : instructions(M->getFunction("probe"))) {
+      if (I.getName() == "marked")
+        Marked = &I;
+      if (I.getName() == "field") {
+        ASSERT_NE(Marked, nullptr);
+        IRBuilder<> B(&I);
+        I.setOperand(1, B.CreateAdd(I.getOperand(1),
+                                    B.CreateZExt(Marked, B.getInt64Ty())));
+      }
+    }
+  } else if (K == Flattened && FlatShape) {
+    Value *CI = nullptr, *SI = nullptr;
+    GetElementPtrInst *Field = nullptr;
+    for (Instruction &I : instructions(M->getFunction("probe"))) {
+      if (I.getName() == "ci")
+        CI = &I;
+      if (I.getName() == "si")
+        SI = &I;
+      if (I.getName() == "field")
+        Field = cast<GetElementPtrInst>(&I);
+    }
+    ASSERT_NE(Field, nullptr);
+    ASSERT_NE(CI, nullptr);
+    ASSERT_NE(SI, nullptr);
+    IRBuilder<> B(Field);
+    Value *Offset =
+        FlatShape == 2 ? B.CreateMul(Field->getOperand(1), B.getInt64(4))
+        : FlatShape == 3
+            ? B.CreateAdd(B.CreateMul(B.getInt64(FlatWidth * 4), CI),
+                          B.CreateMul(B.getInt64(4), SI))
+            : B.CreateAdd(B.CreateMul(CI, B.getInt64(FlatWidth * 4)),
+                          B.CreateMul(SI, B.getInt64(4)));
+    Field->setSourceElementType(B.getInt8Ty());
+    Field->setOperand(1, Offset);
+  }
+  if (BigEndian && F.pointer()) {
+    // This host-side test simulates target scalar bytes, not a foreign-ABI
+    // registry pointer slot. Materialize the live root before BE field folding.
+    for (Instruction &I :
+         make_early_inc_range(instructions(M->getFunction("probe"))))
+      if (I.getName() == "root") {
+        I.replaceAllUsesWith(ConstantExpr::getIntToPtr(
+            ConstantInt::get(Type::getInt64Ty(C),
+                             reinterpret_cast<uintptr_t>(F.Root)),
+            I.getType()));
+        I.eraseFromParent();
+      }
+  }
+  if (Period != "cell") {
+    auto *Group = cast<MDNode>(M->getGlobalVariable("cfg")
+                                   ->getMetadata("ejit.metadata")
+                                   ->getOperand(0));
+    Group->replaceOperandWith(1, MDString::get(C, Period));
+    auto *Dim = cast<MDNode>(
+        M->getFunction("probe")->getMetadata("ejit.metadata")->getOperand(1));
+    Dim->replaceOperandWith(1, MDString::get(C, Period));
+  }
   M->setDataLayout(BigEndian ? "E-p:64:64-i64:64-n8:16:32:64-S128"
                             : "e-p:64:64-i64:64-n8:16:32:64-S128");
   M->setTargetTriple(Triple(BigEndian ? "aarch64_be-unknown-linux-gnu"
@@ -223,15 +299,18 @@ static void checkScenario(Kind K, unsigned Cell, bool Preserve,
   if (K == AbsoluteStatic || K == StaticSymbol)
     R.registerStaticVar("cfg", F.Values.data());
   else
-    R.registerArray("cell", "cfg", F.binding(), F.pointer() ? 0 : 6);
-  if (F.pointer() && !F.nested())
+    R.registerArray(Period.str(), "cfg", F.binding(), F.pointer() ? 0 : 6);
+  if (F.pointer() && !F.nested() && Bounded)
     ASSERT_TRUE(R.registerPointerPeriodBounds("cfg", F.Root,
-        F.slots() ? sizeof(F.Rows) : sizeof(F.Values)));
+                                              K == Flattened && FlatWidth == 10
+                                                  ? sizeof(WideRows)
+                                              : F.slots() ? sizeof(F.Rows)
+                                                          : sizeof(F.Values)));
   if (F.nested() || K == PointerArray)
     ASSERT_TRUE(R.registerPointerPeriodBounds("leaf", F.Values.data(), sizeof(F.Values)));
   SpecializationContext Spec;
   Spec.fnName = "probe";
-  Spec.dimensions.push_back({"cell", static_cast<uint8_t>(Cell)});
+  Spec.dimensions.push_back({Period.str(), static_cast<uint8_t>(Cell)});
   if (K == AbsoluteStatic || K == StaticSymbol)
     Spec.dimensions.push_back({"static", 0});
   Spec.optLevel = Level;
@@ -240,7 +319,6 @@ static void checkScenario(Kind K, unsigned Cell, bool Preserve,
   ASSERT_FALSE(verifyModule(*M, &errs()));
   bool Keep = K == SlotPhiDifferent || K == Unmarked || K == Volatile ||
               K == Atomic || K == NestedUnmarked ||
-              (Preserve && K == Flattened && Cell != 0) ||
               (K == AbsoluteStatic && Cell != 0);
   EXPECT_EQ(countFieldLoads(*M), Keep ? 1u : 0u);
   if (!Keep) {
@@ -288,7 +366,7 @@ ADDRESS_CASE(DimensionSelect, DimSelect)
 ADDRESS_CASE(LocalFreeDim, SlotLocal)
 ADDRESS_CASE(EqualPhiFields, SlotPhi)
 ADDRESS_CASE(UnequalPhiFields, SlotPhiDifferent)
-ADDRESS_CASE(FlattenedRowsRequireIndependentLayout, Flattened)
+ADDRESS_CASE(FlattenedRowsMatchOrdinarySpecialization, Flattened)
 ADDRESS_CASE(UnmarkedLoad, Unmarked)
 ADDRESS_CASE(VolatileLoad, Volatile)
 ADDRESS_CASE(UnmarkedPointerHop, NestedUnmarked)
@@ -300,11 +378,43 @@ ADDRESS_CASE(SymbolicStatic, StaticSymbol)
 #undef ADDRESS_CASE
 
 TEST(EJitPreservedAddress, BigEndianScalarWitnesses) {
-  for (Kind K : {AbsoluteArray, HelperPointer, DimPhi, SlotPhi})
+  for (Kind K : {AbsoluteArray, HelperPointer, DimPhi, SlotPhi, Flattened})
     for (auto Level : {ejit::OptimizationLevel::L2, ejit::OptimizationLevel::L3})
       for (unsigned Cell : {0u, 1u, 5u})
         for (bool Preserve : {false, true})
           checkScenario(K, Cell, Preserve, Level, true);
+}
+
+TEST(EJitPreservedAddress,
+     FlattenedCellTrpRowsMatchOrdinaryWithAndWithoutBounds) {
+  for (auto Level : {ejit::OptimizationLevel::L2, ejit::OptimizationLevel::L3})
+    for (unsigned Cell : {0u, 1u, 2u, 3u, 4u, 5u})
+      for (bool Preserve : {false, true})
+        for (unsigned Width : {5u, 10u})
+          for (bool Bounded : {false, true})
+            for (StringRef Period : {StringRef("cell"), StringRef("trp")})
+              checkScenario(Flattened, Cell, Preserve, Level, false, Width,
+                            Bounded, Period);
+}
+
+TEST(EJitPreservedAddress, FlattenedByteArithmeticMatchesElementAddressing) {
+  for (auto Level : {ejit::OptimizationLevel::L2, ejit::OptimizationLevel::L3})
+    for (unsigned Cell : {1u, 5u})
+      for (bool Preserve : {false, true})
+        for (unsigned Width : {5u, 10u})
+          for (unsigned Shape : {1u, 2u, 3u})
+            checkScenario(Flattened, Cell, Preserve, Level, false, Width, true,
+                          "cell", Shape);
+}
+
+TEST(EJitPreservedAddress, LegacyElementZeroScalarWitnessContractIsUnchanged) {
+  // The new row proof extends acceptance; it does not tighten the preexisting
+  // scalar value-invariance contract when element zero already matched.
+  for (auto Level : {ejit::OptimizationLevel::L2, ejit::OptimizationLevel::L3})
+    for (bool Preserve : {false, true})
+      for (bool Bounded : {false, true})
+        checkScenario(Flattened, 0, Preserve, Level, false, 5, Bounded, "cell",
+                      4);
 }
 
 static Instruction *named(Module &M, StringRef Name) {
@@ -652,6 +762,97 @@ TEST(EJitPreservedAddress, RejectsFlattenedWrongRow) {
     IRBuilder<> B(GEP);
     GEP->setOperand(1, B.CreateAdd(GEP->getOperand(1), B.getInt64(5)));
   });
+}
+
+TEST(EJitPreservedAddress, RejectsFlattenedInnerRangeCrossingRow) {
+  checkRejection(
+      Flattened, 1, [](Module &M, Fixture &F, PeriodArrayRegistry &R) {
+        ASSERT_TRUE(
+            R.registerPointerPeriodBounds("cfg", F.Root, sizeof(F.Rows)));
+        auto *GEP = cast<GetElementPtrInst>(named(M, "field"));
+        IRBuilder<> B(GEP);
+        GEP->setOperand(1, B.CreateAdd(GEP->getOperand(1), B.getInt64(1)));
+      });
+}
+
+TEST(EJitPreservedAddress,
+     RejectsDimensionScaledInnerRemainderBothOperandOrders) {
+  for (bool Commute : {false, true})
+    checkRejection(
+        Flattened, 1, [Commute](Module &M, Fixture &F, PeriodArrayRegistry &R) {
+          ASSERT_TRUE(
+              R.registerPointerPeriodBounds("cfg", F.Root, sizeof(F.Rows)));
+          auto *Index = cast<BinaryOperator>(named(M, "index"));
+          IRBuilder<> B(Index);
+          Value *Factor = B.CreateAdd(named(M, "ci"), B.getInt64(1));
+          Value *Remainder = named(M, "si");
+          Index->setOperand(1, Commute ? B.CreateMul(Remainder, Factor)
+                                       : B.CreateMul(Factor, Remainder));
+        });
+}
+
+TEST(EJitPreservedAddress, RejectsFlattenedMismatchedRemainderWidth) {
+  checkRejection(Flattened, 1,
+                 [](Module &M, Fixture &F, PeriodArrayRegistry &R) {
+                   ASSERT_TRUE(R.registerPointerPeriodBounds("cfg", F.Root,
+                                                             sizeof(F.Rows)));
+                   auto *Mod = cast<BinaryOperator>(named(M, "mod"));
+                   Mod->setOperand(1, ConstantInt::get(Mod->getType(), 10));
+                 });
+}
+
+TEST(EJitPreservedAddress, RejectsUnboundedFreeDimAlongsideBoundedRemainder) {
+  for (bool Multiply : {false, true})
+    checkRejection(
+        Flattened, 1,
+        [Multiply](Module &M, Fixture &F, PeriodArrayRegistry &R) {
+          ASSERT_TRUE(
+              R.registerPointerPeriodBounds("cfg", F.Root, sizeof(F.Rows)));
+          auto *Index = cast<BinaryOperator>(named(M, "index"));
+          IRBuilder<> B(Index);
+          Value *Raw = B.CreateZExt(named(M, "marked"), B.getInt64Ty());
+          Value *Bounded = named(M, "si");
+          Index->setOperand(
+              1, Multiply
+                     ? B.CreateMul(Bounded, B.CreateAdd(Raw, B.getInt64(1)))
+                     : B.CreateAdd(Bounded, Raw));
+        });
+}
+
+TEST(EJitPreservedAddress, FlattenedRowsRespectImplicitGEPIndexSignExtension) {
+  for (bool ExplicitZExt : {false, true}) {
+    Fixture F(Flattened);
+    std::vector<uint32_t> Rows(80000, 7);
+    F.Root = Rows.data();
+    LLVMContext C;
+    SMDiagnostic Error;
+    auto M = parseAssemblyString(F.source(), Error, C);
+    ASSERT_NE(M, nullptr);
+    M->setDataLayout("e-p:64:64-i64:64-n8:16:32:64-S128");
+    auto *Mod = cast<BinaryOperator>(named(*M, "mod"));
+    Mod->setOperand(1, ConstantInt::get(Mod->getType(), 40000));
+    auto *Scaled = cast<BinaryOperator>(named(*M, "scaled"));
+    Scaled->setOperand(1, ConstantInt::get(Scaled->getType(), 40000));
+    auto *Field = cast<GetElementPtrInst>(named(*M, "field"));
+    IRBuilder<> B(Field);
+    Field->setOperand(0,
+                      B.CreateGEP(B.getInt32Ty(), named(*M, "root"), Scaled));
+    Field->setOperand(1, ExplicitZExt ? named(*M, "si") : Mod);
+    ASSERT_FALSE(verifyModule(*M, &errs()));
+    PeriodArrayRegistry R;
+    R.registerArray("cell", "cfg", F.binding(), 0);
+    ASSERT_TRUE(R.registerPointerPeriodBounds("cfg", F.Root, Rows.size() * 4));
+    SpecializationContext Spec;
+    Spec.fnName = "probe";
+    Spec.dimensions.push_back({"cell", 1});
+    EJitPreservedFieldPass Pass(R);
+    Pass.setPreservedDimensions(Spec);
+    Pass.initFromModule(*M);
+    FunctionAnalysisManager AM;
+    Pass.run(*M->getFunction("probe"), AM);
+    EXPECT_EQ(countFieldLoads(*M), ExplicitZExt ? 0u : 1u);
+    EXPECT_FALSE(verifyModule(*M, &errs()));
+  }
 }
 
 TEST(EJitPreservedAddress, RejectsFlattenedNegativeRowOffset) {

@@ -425,6 +425,7 @@ EJitPreservedFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
     return Reject(EligibilityReason);
 
   PreservedPointerWitness Witness{preservedArgs_.values, preservedDimensions_};
+  Witness.entry = Root;
   Witness.pointerInputs = &preservedPointerInputs_;
   Witness.rejection = &preservedLoadReject_;
   const Value *Base = LI->getPointerOperand();
