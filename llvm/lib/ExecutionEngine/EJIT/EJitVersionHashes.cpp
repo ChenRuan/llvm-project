@@ -498,6 +498,7 @@ void llvm::ejit::printVersionHashSummary(const char *Name) {
     return;
   }
   unsigned AllEqual = 0, PartialEqual = 0, Different = 0, Single = 0, Unknown = 0;
+  std::vector<std::pair<std::string, unsigned>> AllEqualEntries;
   for (const auto &Entry : Bodies) {
     const auto &Body = Entry.second;
     bool Incomplete = Unnamed || Body.ambiguousIdentity || Body.latest.empty();
@@ -512,9 +513,10 @@ void llvm::ejit::printVersionHashSummary(const char *Name) {
       ++Unknown;
     else if (Body.latest.size() == 1)
       ++Single;
-    else if (Code.size() == 1)
+    else if (Code.size() == 1) {
       ++AllEqual;
-    else if (Code.size() < Body.latest.size())
+      AllEqualEntries.emplace_back(Entry.first, unsigned(Body.latest.size()));
+    } else if (Code.size() < Body.latest.size())
       ++PartialEqual;
     else
       ++Different;
@@ -524,16 +526,27 @@ void llvm::ejit::printVersionHashSummary(const char *Name) {
       "all_equal=%u partial_equal=%u different=%u single=%u unknown=%u",
       unsigned(Bodies.size()), AllEqual + PartialEqual, unsigned(Bodies.size()),
       AllEqual, PartialEqual, Different, Single, Unknown);
+  ejitDiagPrintThrottle();
   EJIT_DIAG_RAW(
       "[VERSION_HASH_OVERVIEW] basis=normalized_entry_code "
       "scope=latest_captured_T2_per_member unnamed_records=%u truncated_records=%u "
       "observed-only; candidates != actual reuse",
       Unnamed, Truncated);
+  ejitDiagPrintThrottle();
+  EJIT_DIAG_RAW("[VERSION_HASH_ALL_EQUAL] functions=%u evidence=body-match-only",
+                AllEqual);
+  ejitDiagPrintThrottle();
+  for (const auto &Entry : AllEqualEntries) {
+    EJIT_DIAG_RAW("[VERSION_HASH_ALL_EQUAL] entry=%s t2_members=%u body_groups=1",
+                  Entry.first.c_str(), Entry.second);
+    ejitDiagPrintThrottle();
+  }
   EJIT_DIAG_RAW(
       "[VERSION_HASH_SUMMARY] capture=%llu records=%u/%u full=%llu groups=%u "
       "comparison=diagnostic-only not semantic equivalence",
       (unsigned long long)S.generation, S.count, S.capacity,
       (unsigned long long)S.full, unsigned(Groups.size()));
+  ejitDiagPrintThrottle();
   for (const auto &Item : Groups) {
     const auto &G = Item.second;
     unsigned DifferentCode = 0, DifferentEntryCode = 0;

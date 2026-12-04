@@ -123,6 +123,23 @@ not semantic equivalence or confirmed physical reuse: helpers, bindings, private
 state and runtime eligibility can still prevent sharing. Captured is not active
 or published. The later detailed rows retain their historical-record counts.
 
+The overview is immediately followed by the complete `all_equal` function list,
+sorted by entry name, with one row per function (no 64-function limit):
+
+```text
+[VERSION_HASH_ALL_EQUAL] functions=2 evidence=body-match-only
+[VERSION_HASH_ALL_EQUAL] entry=Foo t2_members=36 body_groups=1
+[VERSION_HASH_ALL_EQUAL] entry=UpdateConfig t2_members=6 body_groups=1
+```
+
+These are illustrative names/counts. `t2_members` counts distinct latest
+captured members, not retries or T1 records. The list follows the name filter
+and excludes partial matches, different bodies, single members and unknowns
+(including unsupported normalized targets). An empty list prints
+`functions=0`. The list identifies fully matching observed T2 bodies, not
+already merged physical functions; it uses the same candidate-only evidence as
+the overview. Each output line uses the existing SRE print delay.
+
 ### Hash fields
 
 | Field | Evidence |
