@@ -877,6 +877,7 @@ EJitPreservedFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
   for (auto &R : replacements) {
     recordFrozenReplacement(R.LI, R.ConstVal, true, DL);
     R.LI->replaceAllUsesWith(R.ConstVal);
+    recordValueReplacement(R.LI, R.ConstVal, true, DL, &preservedLoadArgs_);
     R.LI->eraseFromParent();
     changed = true;
   }

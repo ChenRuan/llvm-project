@@ -1,6 +1,7 @@
 //===-- EJitOptimizer.cpp - JIT Optimization Pipeline ---------------------===//
 
 #include "llvm/ExecutionEngine/EJIT/EJitOptimizer.h"
+#include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
 #include "llvm/ExecutionEngine/EJIT/EJitBranchProfile.h"
 #include "llvm/ADT/DenseSet.h"
@@ -195,6 +196,15 @@ resolveBoundViews(const Module &M, const SpecializationContext &ctx,
 }
 
 void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
+  ctx.foldSnapshot = beginFoldSnapshot(M, ctx);
+  auto FinishSnapshot = make_scope_exit([&] {
+    if (ctx.foldSnapshot) {
+      finishFoldSnapshot(M);
+      ctx.foldSnapshot->firstSite.clear();
+      ctx.foldSnapshot->firstSite.rehash(0);
+      ctx.foldSnapshot->finishCapture();
+    }
+  });
   // All tier exits, including temporary PGO Gen and audit-only Baseline, must
   // return executable IR with real runtime inputs and no private marker.
   auto LowerFreeDims = make_scope_exit([&] {
@@ -1005,6 +1015,7 @@ void EJitOptimizer::runStructFieldPass(
   for (const auto &Dim : ctx.dimensions)
     LocalPeriods.push_back({Dim.periodName, Dim.cellIdx});
   auto Run = [&](auto &Pass) {
+    Pass.valueCapture = ctx.foldSnapshot.get();
     if (ctx.candidateCapture)
       Pass.frozenCapture = &ctx.candidateCapture->frozen;
     Pass.initFromModule(M);

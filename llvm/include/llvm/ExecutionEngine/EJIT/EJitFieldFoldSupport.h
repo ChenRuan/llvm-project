@@ -30,6 +30,7 @@ class LoadInst;
 namespace ejit {
 
 struct SpecializationContext;
+struct EJitFoldSnapshot;
 
 struct GVPeriodInfo {
   std::string periodName;
@@ -93,6 +94,7 @@ public:
 
   /// Rebuild the metadata and assumption maps from the current module.
   void initFromModule(Module &M);
+  EJitFoldSnapshot *valueCapture = nullptr;
   static void tagFrozenSites(Module &M);
   EJitFrozenSnapshot *frozenCapture = nullptr;
 
@@ -117,6 +119,9 @@ public:
 #endif
 
 protected:
+  void recordValueReplacement(LoadInst *LI, Constant *Value, bool ProvenValue,
+                              const DataLayout &DL,
+                              const EJitFreeDimAssumptions *Facts = nullptr) const;
   void recordFrozenReplacement(LoadInst *LI, Constant *Value,
                                bool ProvenValue, const DataLayout &DL) const;
 #ifdef EJIT_SRE_PGO_BRANCH_AUDIT

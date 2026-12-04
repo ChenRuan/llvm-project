@@ -86,6 +86,8 @@ set(EJIT_SOURCES
   EJitPreparedCode.cpp
   EJitRepresentativeGroup.cpp
   EJitVersionHashes.cpp
+  EJitFoldSnapshot.cpp
+  EJitFoldSnapshotDiagnostics.cpp
   EJitVersionCodeHash.cpp
   EJitLinkDiagPlugin.cpp
   EJitLinkOptimizationPlugin.cpp

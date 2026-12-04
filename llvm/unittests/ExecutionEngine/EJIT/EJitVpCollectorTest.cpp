@@ -16,6 +16,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ExecutionEngine/EJIT/EJitVpCollector.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "gtest/gtest.h"
 #include <cstring>
 #include <optional>
@@ -595,25 +596,36 @@ TEST_F(VpCollectorTest, ConcurrentProducersSnapshotStability) {
   std::atomic<bool> done{false};
   std::vector<std::thread> threads;
   threads.reserve(kThreads);
+  auto StopProducers = [&]() {
+    done.store(true, std::memory_order_relaxed);
+    for (std::thread &Thread : threads)
+      if (Thread.joinable())
+        Thread.join();
+  };
+  auto Cleanup = make_scope_exit([&]() {
+    StopProducers();
+    EJitCoreId::resetForTest();
+  });
   for (uint32_t t = 0; t < kThreads; ++t) {
     threads.emplace_back([t, &done]() {
       EJitCoreId::setCurrentForTest(t);
-      while (!done.load(std::memory_order_relaxed)) {
+      do {
         ejit_vp_record_scalar(0x42u, 0, 100 + (t % 3));
         ejit_vp_record_scalar(0x42u, 1, 7 + (t % 3));
-      }
+      } while (!done.load(std::memory_order_relaxed));
     });
   }
   EJitCoreId::setCurrentForTest(kThreads); // collector "core"
   const uint64_t key0 = ejitVpSiteKey(0x42u, kEJitVpScalar, 0);
   const uint64_t key1 = ejitVpSiteKey(0x42u, kEJitVpScalar, 1);
-  // Producer threads start cold (the scheduler may not have run them when the
-  // first snapshots retire empty halves), so keep snapshotting until at least
-  // one round observes data, then verify every observed value is intact.
+  // Initial drains can be empty before producers are scheduled. Validate each
+  // returned sample and require data across the live and final drains.
   bool sawData = false;
-  for (int round = 0; round < 50 && !sawData; ++round) {
+  for (int round = 0; round < 50; ++round) {
     std::vector<EJitVpSiteSample> snap;
-    ASSERT_TRUE(ejitVpTakeSnapshot(snap));
+    // A late producer can make this a partial drain. Returned samples remain
+    // valid; require a complete drain only after all producers have stopped.
+    (void)ejitVpTakeSnapshot(snap);
     uint64_t total = 0;
     for (const EJitVpSiteSample &s : snap) {
       if (s.siteKey != key0 && s.siteKey != key1)
@@ -632,14 +644,16 @@ TEST_F(VpCollectorTest, ConcurrentProducersSnapshotStability) {
     }
     if (total > 0)
       sawData = true;
+    std::this_thread::yield();
   }
-  EXPECT_TRUE(sawData);
-  // One final round after data was observed: values must still be intact.
+  StopProducers();
+  // The quiescent drain must complete, including any previously skipped half.
   {
     std::vector<EJitVpSiteSample> snap;
     ASSERT_TRUE(ejitVpTakeSnapshot(snap));
     for (const EJitVpSiteSample &s : snap)
-      if (s.siteKey == key0 || s.siteKey == key1)
+      if (s.siteKey == key0 || s.siteKey == key1) {
+        sawData |= s.total > 0;
         for (uint32_t i = 0; i < kEJitVpK; ++i)
           if (s.counts[i] != 0) {
             if (s.siteKey == key0) {
@@ -650,10 +664,8 @@ TEST_F(VpCollectorTest, ConcurrentProducersSnapshotStability) {
               EXPECT_LE(s.values[i], 9u);
             }
           }
+      }
   }
-  done.store(true);
-  for (std::thread &th : threads)
-    th.join();
-  EJitCoreId::resetForTest();
+  EXPECT_TRUE(sawData);
 }
 #endif // !EJIT_FREESTANDING

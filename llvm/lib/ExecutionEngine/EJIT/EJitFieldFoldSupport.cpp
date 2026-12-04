@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include "llvm/ExecutionEngine/EJIT/EJitFieldFoldSupport.h"
+#include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -2169,6 +2170,93 @@ void EJitFieldFoldSupport::tagFrozenSites(Module &M) {
                   Type::getInt64Ty(M.getContext()), Site)),
               MDString::get(M.getContext(), Origin)}));
         }
+}
+
+
+void EJitFieldFoldSupport::recordValueReplacement(
+    LoadInst *LI, Constant *Value, bool ProvenValue, const DataLayout &DL,
+    const EJitFreeDimAssumptions *Facts) const {
+  if (!valueCapture)
+    return;
+  const auto &Assumed = Facts ? *Facts : freeDimAssumptions_;
+  bool IsValue = ProvenValue ||
+      isPeriodConstLoad(LI, periodConstFieldMap_, DL, Assumed);
+  for (const BoundPointerState &State : boundStates_)
+    IsValue |= isBoundPeriodConstLoad(LI, State.boundArguments,
+                                     State.periodConstFields, DL, Assumed);
+  if (!IsValue)
+    return;
+  EJitFoldValue V;
+  V.function = LI->getFunction()->getName().str();
+  V.object = foldSnapshotObject(LI->getPointerOperand());
+  if (MDNode *MD = LI->getMetadata(FoldSnapshotSiteMD))
+    if (MD->getNumOperands() == 3)
+      if (auto *ID = mdconst::dyn_extract<ConstantInt>(MD->getOperand(0)))
+        if (auto *Fn = dyn_cast<MDString>(MD->getOperand(1)))
+          if (auto *Object = dyn_cast<MDString>(MD->getOperand(2))) {
+            V.site = ID->getZExtValue();
+            V.function = Fn->getString().str();
+            V.object = Object->getString().str();
+          }
+  raw_string_ostream TypeOS(V.type);
+  Value->getType()->print(TypeOS);
+  raw_string_ostream ValueOS(V.value);
+  if ((isa<ConstantInt>(Value) &&
+       Value->getType()->getIntegerBitWidth() <= 128) ||
+      isa<ConstantFP>(Value) || isa<ConstantPointerNull>(Value))
+    Value->printAsOperand(ValueOS, false);
+  else if (auto *CE = dyn_cast<ConstantExpr>(Value);
+           CE && CE->getOpcode() == Instruction::IntToPtr &&
+           isa<ConstantInt>(CE->getOperand(0)))
+    CE->getOperand(0)->printAsOperand(ValueOS, true);
+  else {
+    ++valueCapture->omitted;
+    valueCapture->complete = false;
+    return;
+  }
+
+  // Diagnostic-only address arithmetic: never dereference business memory.
+  const llvm::Value *Root = LI->getPointerOperand();
+  uint64_t Offset = 0;
+  bool Known = true;
+  unsigned Depth = 0;
+  while (Root && ++Depth <= 64) {
+    Root = Root->stripPointerCasts();
+    auto *GEP = dyn_cast<GEPOperator>(Root);
+    if (!GEP)
+      break;
+    auto Part = computeGEPOffset(GEP, DL, Assumed);
+    if (!Part || *Part > UINT64_MAX - Offset) {
+      Known = false;
+      break;
+    }
+    Offset += *Part;
+    Root = GEP->getPointerOperand();
+  }
+  Known &= Depth <= 64;
+  if (const auto *Arg = dyn_cast_or_null<Argument>(Root)) {
+    bool Bound = false;
+    for (const BoundPointerState &State : boundStates_)
+      if (auto It = State.boundArguments.find(Arg);
+          It != State.boundArguments.end()) {
+        V.object = "bound_ptr:arg" + std::to_string(State.view.argIndex);
+        Known &= It->second <= UINT64_MAX - Offset;
+        if (Known)
+          Offset += It->second;
+        Bound = true;
+        break;
+      }
+    Known &= Bound;
+  } else if (isa_and_nonnull<GlobalVariable>(Root) ||
+             isa_and_nonnull<LoadInst>(Root)) {
+    V.object = foldSnapshotObject(Root);
+  } else {
+    // An absolute address has no recoverable object-relative zero point.
+    Known = false;
+  }
+  V.offset = Offset;
+  V.offsetKnown = Known;
+  valueCapture->record(std::move(V));
 }
 
 void EJitFieldFoldSupport::initFromModule(Module &M) {

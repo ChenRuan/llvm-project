@@ -43,6 +43,7 @@
 #include "llvm/ExecutionEngine/EJIT/EJitSharedTaskPool.h"
 #include "llvm/ExecutionEngine/EJIT/EJitTaskPoolTypes.h"
 #include "llvm/ExecutionEngine/EJIT/EJitVersionHashes.h"
+#include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -2998,6 +2999,13 @@ static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers,
                                                    bool MixedPrivate = false) {
   CrossCoreReset Reset;
   initRuntimeOnce();
+  ASSERT_EQ(ejit_fold_snapshot_config(1, 0), 0);
+  resetVersionHashes();
+  auto ResetSnapshots = make_scope_exit([] {
+    configureFoldSnapshots(false);
+    configureVersionHashes(false);
+    resetVersionHashes();
+  });
   constexpr unsigned Entries = 130, Cells = 6, Trps = 6;
   constexpr unsigned Identities = Entries * Cells * Trps;
   const unsigned PrivateEntries = MixedPrivate ? 36 : 0;
@@ -3228,6 +3236,24 @@ static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers,
   ::testing::Test::RecordProperty("physical_t2_objects", D.physicalCodeObjects);
   EXPECT_EQ(D.representativeSessions, Entries + 1u);
   EXPECT_EQ(D.representativeDispatches, (Entries + 1u) * kQuota);
+  unsigned CapturedFinals = 0;
+  const auto Hashes = versionHashStats();
+  for (unsigned I = 0; I < Hashes.count; ++I) {
+    VersionHashRecord R;
+    ASSERT_TRUE(getVersionHash(I, R));
+    if (R.tier != unsigned(CompileTier::PGOUse) ||
+        (R.stage != VersionHashStage::Linked &&
+         R.stage != VersionHashStage::Reused))
+      continue;
+    auto Snapshot = getFoldSnapshot(R.sequence);
+    ASSERT_TRUE(Snapshot);
+    EXPECT_FALSE(Snapshot->fields.empty());
+    EXPECT_EQ(Snapshot->ownerGeneration, R.ownerGeneration);
+    EXPECT_EQ(Snapshot->source, R.source);
+    ++CapturedFinals;
+  }
+  EXPECT_EQ(CapturedFinals, Identities);
+  EXPECT_EQ(foldSnapshotStats().dropped, 0u);
   EXPECT_EQ(D.physicalCodeObjects, Entries + 1u - PrivateEntries);
   EXPECT_EQ(D.bundlePublications, Entries + 1u);
   EXPECT_EQ(OP->liveRequestAttemptCount(), 0u);

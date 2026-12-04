@@ -5,6 +5,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ExecutionEngine/EJIT/EJitVersionHashes.h"
+#include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOrcEngine.h"
@@ -483,6 +485,8 @@ TEST_F(EJitVersionHashes, UncapturedNamesNeverFallBackToRetainedHistory) {
 }
 
 TEST_F(EJitVersionHashes, RealPGO130FunctionsSixCellsSixTrps) {
+  ASSERT_TRUE(configureFoldSnapshots(true));
+  auto DisableSnapshots = make_scope_exit([] { configureFoldSnapshots(false); });
 #ifdef EJIT_SRE_CODE_POOL
   GTEST_SKIP()
       << "Native untrimmed ORC execution test; board path checked separately";
@@ -510,6 +514,9 @@ TEST_F(EJitVersionHashes, RealPGO130FunctionsSixCellsSixTrps) {
         const uint64_t Key = (uint64_t(F + 1) << 32) | (Cell << 8) | Trp;
         SpecializationContext Ctx;
         Ctx.fnName = Name;
+        Ctx.diagnosticSource = foldSnapshotSource(BC);
+        Ctx.diagnosticGeneration = 1;
+        Ctx.diagnosticVersions = {1, 1};
         Ctx.cacheKey = Key;
         Ctx.dimensions = {{"cell", uint8_t(Cell)}, {"trp", uint8_t(Trp)}};
         Ctx.tier = CompileTier::Instrumented;
@@ -546,6 +553,8 @@ TEST_F(EJitVersionHashes, RealPGO130FunctionsSixCellsSixTrps) {
         ASSERT_TRUE(getVersionHash(versionHashStats().count - 1, R));
         ASSERT_EQ(R.key, Key);
         ASSERT_EQ(R.tier, 2u);
+        ASSERT_TRUE(getFoldSnapshot(R.sequence));
+        EXPECT_EQ(R.foldSnapshotEpoch, foldSnapshotStats().epoch);
         ASSERT_TRUE(R.irValid);
         ASSERT_TRUE(R.machine.valid);
         ASSERT_TRUE(R.machine.normalizedValid);
