@@ -86,6 +86,15 @@ protected:
     return Seq;
   }
 #if defined(EJIT_DIAG_ENABLE) && GTEST_HAS_STREAM_REDIRECTION
+  static std::string records(const char *Name, uint32_t Start, uint32_t Limit) {
+    const auto OldLevel = gEJitDiagLevel;
+    gEJitDiagLevel = EJIT_LOG_LVL_INFO;
+    testing::internal::CaptureStdout();
+    printVersionHashes(Name, Start, Limit);
+    auto Output = testing::internal::GetCapturedStdout();
+    gEJitDiagLevel = OldLevel;
+    return Output;
+  }
   static std::string summary(const char *Name = nullptr) {
     const auto OldLevel = gEJitDiagLevel;
     gEJitDiagLevel = EJIT_LOG_LVL_INFO;
@@ -100,6 +109,58 @@ protected:
 } // namespace
 
 #if defined(EJIT_DIAG_ENABLE) && GTEST_HAS_STREAM_REDIRECTION
+TEST_F(EJitVersionHashes, PrintLimitCountsVersionsNotFunctions) {
+  for (unsigned I = 0; I != 65; ++I) {
+    const auto Name = "print_entry_" + std::to_string(I);
+    bodyRecord(Name, I, 0, 10, VersionHashStage::Linked,
+               CompileTier::Instrumented);
+    bodyRecord(Name, I, 0, 10);
+  }
+  const auto First = records(nullptr, 0, 128);
+  EXPECT_NE(First.find("start=0 limit=128"), std::string::npos);
+  EXPECT_NE(First.find("printed=128 next=128 done=0"), std::string::npos);
+  EXPECT_NE(First.find("row=127 "), std::string::npos);
+  EXPECT_EQ(First.find("row=128 "), std::string::npos);
+  const auto Last = records(nullptr, 128, 128);
+  EXPECT_NE(Last.find("row=128 "), std::string::npos);
+  EXPECT_NE(Last.find("printed=2 next=130 done=1"), std::string::npos);
+}
+
+TEST_F(EJitVersionHashes, PrintAllAndExplicitLimitsExceedOldPageCap) {
+  for (unsigned I = 0; I != 300; ++I)
+    bodyRecord(I % 2 ? "odd" : "even", I, 0, 10);
+  for (uint32_t Limit : {0u, 300u, UINT32_MAX}) {
+    const auto Output = records(nullptr, 0, Limit);
+    EXPECT_NE(Output.find("row=299 "), std::string::npos);
+    EXPECT_NE(Output.find("printed=300 next=300 done=1"), std::string::npos);
+  }
+  EXPECT_NE(records("*", 0, 0).find("printed=300 next=300 done=1"),
+            std::string::npos);
+  const auto Filtered = records("odd", 0, 0);
+  EXPECT_EQ(Filtered.find("entry=even "), std::string::npos);
+  EXPECT_NE(Filtered.find("printed=150 next=300 done=1"), std::string::npos);
+  const auto Page = records("odd", 0, 128);
+  EXPECT_NE(Page.find("printed=128 next=256 done=0"), std::string::npos);
+  EXPECT_NE(records("odd", 256, 0).find("printed=22 next=300 done=1"),
+            std::string::npos);
+  EXPECT_NE(records(nullptr, 256, 0).find("printed=44 next=300 done=1"),
+            std::string::npos);
+}
+
+TEST_F(EJitVersionHashes, PrintAllHandlesEmptyMissingAndPastEnd) {
+  EXPECT_NE(records(nullptr, 0, 0).find("printed=0 next=0 done=1"),
+            std::string::npos);
+  bodyRecord("entry", 1, 0, 10);
+  EXPECT_NE(records("missing", 0, 0).find("printed=0 next=1 done=1"),
+            std::string::npos);
+  for (uint32_t Start : {1u, UINT32_MAX}) {
+    const auto Output = records(nullptr, Start, UINT32_MAX);
+    EXPECT_EQ(Output.find("[VERSION_HASH] row="), std::string::npos);
+    EXPECT_NE(Output.find("printed=0 next=" + std::to_string(Start) + " done=1"),
+              std::string::npos);
+  }
+}
+
 TEST_F(EJitVersionHashes, OverviewStartsWithFunctionBodyCandidateCounts) {
   bodyRecord("all", 1, 0, 10);
   bodyRecord("all", 2, 1, 10);

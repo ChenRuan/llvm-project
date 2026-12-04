@@ -326,12 +326,14 @@ void llvm::ejit::printVersionHashes(const char *Name, uint32_t Start,
   EJIT_DIAG_RAW(
       "[VERSION_HASH] capture=%llu enabled=%u records=%u/%u full=%llu "
       "stale=%llu "
-      "failed=%llu storage_bytes=%llu worker-local; linked != published",
+      "failed=%llu storage_bytes=%llu start=%u limit=%u (0=all) "
+      "worker-local; linked != published",
       (unsigned long long)S.generation, unsigned(S.enabled), S.count,
       S.capacity, (unsigned long long)S.full, (unsigned long long)S.stale,
       (unsigned long long)S.failed,
-      (unsigned long long)(sizeof(VersionHashRecord) * S.capacity));
-  Limit = std::min(Limit ? Limit : 128u, 256u);
+      (unsigned long long)(sizeof(VersionHashRecord) * S.capacity), Start, Limit);
+  ejitDiagPrintThrottle();
+  Limit = Limit ? Limit : S.count;
   uint32_t Printed = 0, Next = Start;
   for (; Next < S.count && Printed < Limit; ++Next) {
     VersionHashRecord R;
@@ -349,26 +351,33 @@ void llvm::ejit::printVersionHashes(const char *Name, uint32_t Start,
         R.tier, R.optLevel, unsigned(R.stage), unsigned(R.truncated),
         unsigned(R.irValid), unsigned(R.machine.valid),
         unsigned(R.machine.normalizedValid));
-    for (unsigned I = 0; I != R.dimCount; ++I)
+    ejitDiagPrintThrottle();
+    for (unsigned I = 0; I != R.dimCount; ++I) {
       EJIT_DIAG_RAW("[VERSION_HASH] seq=%llu dim=%s value=%u",
                     (unsigned long long)R.sequence, R.periods[I], R.dims[I]);
+      ejitDiagPrintThrottle();
+    }
     EJIT_DIAG_RAW("[VERSION_HASH] seq=%llu ir_raw=%s ir_norm=%s ir_bytes=%llu",
                   (unsigned long long)R.sequence, hexDigest(R.irRaw).c_str(),
                   hexDigest(R.irNormalized).c_str(),
                   (unsigned long long)R.irBytes);
+    ejitDiagPrintThrottle();
     EJIT_DIAG_RAW("[VERSION_HASH] seq=%llu ir_entry_norm=%s",
                   (unsigned long long)R.sequence,
                   hexDigest(R.irEntryNormalized).c_str());
+    ejitDiagPrintThrottle();
     EJIT_DIAG_RAW(
         "[VERSION_HASH] seq=%llu entry_raw=%s addr=0x%llx entry_bytes=%llu",
         (unsigned long long)R.sequence, hexDigest(R.machine.entryRaw).c_str(),
         (unsigned long long)R.machine.entryAddress,
         (unsigned long long)R.machine.entryBytes);
+    ejitDiagPrintThrottle();
     EJIT_DIAG_RAW(
         "[VERSION_HASH] seq=%llu exec_raw=%s entry_norm=%s exec_bytes=%llu",
         (unsigned long long)R.sequence, hexDigest(R.machine.codeRaw).c_str(),
         hexDigest(R.machine.normalized).c_str(),
         (unsigned long long)R.machine.codeBytes);
+    ejitDiagPrintThrottle();
     EJIT_DIAG_RAW(
         "[VERSION_HASH] seq=%llu stubs=%u got=%u relocs=%u "
         "raw_status=%s exec_status=%s norm_status=%s edge=%u offset=%lld",
@@ -378,6 +387,11 @@ void llvm::ejit::printVersionHashes(const char *Name, uint32_t Start,
         versionHashStatusName(VersionHashStatus(R.machine.execStatus)),
         versionHashStatusName(VersionHashStatus(R.machine.normStatus)),
         R.machine.edgeKind, (long long)R.machine.edgeOffset);
+    ejitDiagPrintThrottle();
+  }
+  if (versionHashStats().generation != S.generation) {
+    EJIT_DIAG_RAW("[VERSION_HASH] reset during page; restart at row 0");
+    return;
   }
   EJIT_DIAG_RAW("[VERSION_HASH] capture=%llu printed=%u next=%u done=%u "
                 "(continue only within same capture; call on compiler core)",
