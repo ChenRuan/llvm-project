@@ -687,6 +687,62 @@ TEST(EJitFinalCodeIdentity, RetainsConstantsHelperBodiesAndSemanticMetadata) {
   }
 }
 
+static void checkConstantCodeIdentities(StringRef First, StringRef Different) {
+  std::string Same =
+      "source_filename = \"another-cell.c\"\n" + First.str();
+  auto A = prepare(First);
+  auto B = prepare(Same);
+  auto C = prepare(Different);
+  ASSERT_TRUE(A && B && C);
+  EXPECT_TRUE(A->identity().equals(B->identity()));
+  EXPECT_FALSE(A->identity().equals(C->identity()));
+
+  EJitCandidateDirectory Directory({}, collideCandidateHash);
+  auto FirstCandidate = captureCandidate(Directory, First, {});
+  auto SameCandidate = captureCandidate(Directory, Same, {});
+  auto DifferentCandidate = captureCandidate(Directory, Different, {});
+  EXPECT_FALSE(FirstCandidate.existing);
+  EXPECT_TRUE(SameCandidate.existing);
+  EXPECT_EQ(FirstCandidate.groupId, SameCandidate.groupId);
+  EXPECT_FALSE(DifferentCandidate.existing);
+  EXPECT_NE(FirstCandidate.groupId, DifferentCandidate.groupId);
+  EXPECT_EQ(Directory.groupCount(), 2u);
+}
+
+TEST(EJitFinalCodeIdentity, PointerConstantsRemainExactInFinalAndCandidateCode) {
+  const char *Pairs[][2] = {
+      {"define ptr @f() { ret ptr null }",
+       "define ptr @f() { ret ptr inttoptr (i64 4096 to ptr) }"},
+      {"define ptr @f() { ret ptr inttoptr (i64 4096 to ptr) }",
+       "define ptr @f() { ret ptr inttoptr (i64 8192 to ptr) }"},
+      {"define ptr @f() { ret ptr inttoptr (i64 4096 to ptr) }",
+       "define ptr @f() { ret ptr inttoptr (i64 4294971392 to ptr) }"}};
+  for (const auto &Pair : Pairs) {
+    SCOPED_TRACE(Pair[1]);
+    checkConstantCodeIdentities(Pair[0], Pair[1]);
+  }
+}
+
+TEST(EJitFinalCodeIdentity, WideIntegerHighBitsRemainInFinalAndCandidateCode) {
+  const unsigned Cases[][2] = {
+      {65, 64}, {127, 64}, {127, 126}, {128, 64}, {128, 127}};
+  for (const auto &Case : Cases) {
+    const unsigned Width = Case[0], Bit = Case[1];
+    SCOPED_TRACE(Width);
+    SCOPED_TRACE(Bit);
+    APInt Low(Width, 7);
+    APInt High = Low;
+    High.setBit(Bit);
+    ASSERT_EQ(Low.trunc(64), High.trunc(64));
+    ASSERT_NE(Low, High);
+    std::string Ty = "i" + std::to_string(Width);
+    std::string Prefix = "define " + Ty + " @f() { ret " + Ty + " ";
+    checkConstantCodeIdentities(
+        Prefix + llvm::toString(Low, 10, false) + " }",
+        Prefix + llvm::toString(High, 10, false) + " }");
+  }
+}
+
 TEST(EJitFinalCodeIdentity, BindingOrderIsNormalizedButAddressesAreNot) {
   const char *IR = R"(@v = external global i32
     declare i32 @callee(i32)

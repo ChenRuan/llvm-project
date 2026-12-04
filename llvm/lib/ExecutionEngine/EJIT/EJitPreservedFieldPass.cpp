@@ -90,14 +90,7 @@ void EJitPreservedFieldPass::initPreservedDimensions(Module &M) {
     return;
   }
 
-  // Cold-path inference has a finite budget. Exhaustion retains the loads;
-  // it must never re-enable legacy whole-parameter/pointer-base replacement.
-  constexpr unsigned MaxFunctions = 256, MaxCalls = 4096, MaxArgs = 1024;
   Function *Root = M.getFunction(boundRootFunction_);
-  if (M.size() > MaxFunctions) {
-    preservedInitReject_ = "module-exceeds-function-budget";
-    return;
-  }
   if (!Root || Root->isDeclaration() || !Root->use_empty()) {
     preservedInitReject_ = "entry-missing-or-not-closed";
     return;
@@ -112,30 +105,6 @@ void EJitPreservedFieldPass::initPreservedDimensions(Module &M) {
       preservedInitReject_ = "context-invalid";
       return;
     }
-
-  DenseMap<const Function *, SmallVector<CallBase *, 4>> Callers;
-  SmallVector<CallBase *, 32> Calls;
-  unsigned NumArgs = 0;
-  for (Function &F : M) {
-    if (F.isDeclaration())
-      continue;
-    if (F.arg_size() > MaxArgs - NumArgs) {
-      preservedInitReject_ = "module-exceeds-argument-budget";
-      return;
-    }
-    NumArgs += F.arg_size();
-    for (BasicBlock &BB : F)
-      for (Instruction &I : BB)
-        if (auto *CB = dyn_cast<CallBase>(&I)) {
-          if (Calls.size() == MaxCalls) {
-            preservedInitReject_ = "module-exceeds-call-budget";
-            return;
-          }
-          Calls.push_back(CB);
-          if (Function *Callee = getDirectCallee(*CB))
-            Callers[Callee].push_back(CB);
-        }
-  }
 
   // Seed only the selected entry. A same-named period in another function is
   // not proof of the actual argument arriving along an edge into that function.
@@ -172,45 +141,69 @@ void EJitPreservedFieldPass::initPreservedDimensions(Module &M) {
     preservedArgs_.values[Arg] = *Instance;
   }
 
-  // Establish a closed direct-call region. Address-taken or external helpers,
-  // other entry boundaries, and callers outside the region are not evidence.
-  // A referenced/recursive root is conservatively rejected above as well.
-  preservedFunctions_.insert(Root);
-  bool Changed;
-  do {
-    Changed = false;
-    for (CallBase *CB : Calls) {
-      Function *Callee = getDirectCallee(*CB);
-      if (!Callee || Callee->isDeclaration() || !Callee->hasLocalLinkage() ||
-          Callee->hasAddressTaken() || Callee->isVarArg() ||
-          hasMDStringEntry(Callee->getMetadata(MD_EJIT_METADATA),
-                           TAG_EJIT_ENTRY) ||
-          !preservedFunctions_.count(CB->getFunction()))
-        continue;
-      Changed |= preservedFunctions_.insert(Callee).second;
-    }
-  } while (Changed);
-  do {
-    Changed = false;
-    SmallVector<const Function *, 8> Invalid;
-    for (const Function *F : preservedFunctions_) {
-      if (F == Root)
-        continue;
-      for (CallBase *CB : Callers[F])
-        if (!preservedFunctions_.count(CB->getFunction())) {
-          Invalid.push_back(F);
-          break;
+  // Discover only direct helpers reachable from the selected entry. Inspect
+  // their uses, not unrelated function bodies, to retain the all-caller proof.
+  DenseMap<const Function *, SmallVector<CallBase *, 4>> Callers;
+  DenseMap<const Function *, SmallVector<Function *, 4>> Callees;
+  DenseMap<const Function *, unsigned> Pending;
+  SmallVector<Function *, 32> Reachable(1, Root);
+  Pending[Root] = 0;
+  constexpr unsigned MaxHelperEdges = 16384;
+  for (size_t I = 0; I != Reachable.size(); ++I) {
+    Function *F = Reachable[I];
+    for (BasicBlock &BB : *F)
+      for (Instruction &Inst : BB) {
+        auto *CB = dyn_cast<CallBase>(&Inst);
+        Function *Callee = CB ? getDirectCallee(*CB) : nullptr;
+        if (!Callee)
+          continue;
+        if (!Pending.count(Callee)) {
+          Pending[Callee] = ~0u;
+          if (Callee->isDeclaration() || !Callee->hasLocalLinkage() ||
+              Callee->hasAddressTaken() || Callee->isVarArg() ||
+              hasMDStringEntry(Callee->getMetadata(MD_EJIT_METADATA),
+                               TAG_EJIT_ENTRY))
+            continue;
+          auto &Incoming = Callers[Callee];
+          bool Valid = true;
+          for (User *U : Callee->users()) {
+            auto *Caller = dyn_cast<CallBase>(U);
+            if (!Caller || getDirectCallee(*Caller) != Callee ||
+                Incoming.size() == MaxHelperEdges) {
+              Valid = false;
+              break;
+            }
+            Incoming.push_back(Caller);
+          }
+          // An excluded helper never reaches zero, even if all its calls are
+          // encountered. Its descendants cannot become closed through it.
+          Pending[Callee] = Valid ? Incoming.size() : ~0u;
+          if (Valid)
+            Reachable.push_back(Callee);
         }
-    }
-    for (const Function *F : Invalid)
-      Changed |= preservedFunctions_.erase(F);
-  } while (Changed);
+        if (Pending[Callee] != ~0u)
+          Callees[F].push_back(Callee);
+      }
+  }
+
+  // Admit in caller-before-callee order only after every incoming call has
+  // been visited. Foreign callers and recursive cycles never become ready.
+  SmallVector<const Function *, 32> Ordered(1, Root);
+  for (size_t I = 0; I != Ordered.size(); ++I) {
+    const Function *F = Ordered[I];
+    preservedFunctions_.insert(F);
+    for (Function *Callee : Callees[F])
+      if (--Pending[Callee] == 0)
+        Ordered.push_back(Callee);
+  }
 
   // A closed helper may borrow the same pointer expression from every caller.
   // These are evaluator aliases only; the actual call arguments stay live.
-  for (const Function *F : preservedFunctions_) {
+  for (const Function *F : Ordered) {
     if (F == Root)
       continue;
+    // Exhaustion affects only subsequent aliases in this helper.
+    unsigned EdgeEvaluationsLeft = MaxHelperEdges;
     for (const Argument &Arg : F->args()) {
       if (!Arg.getType()->isPointerTy() || Callers[F].empty() ||
           Arg.hasByValAttr() || Arg.hasInAllocaAttr() ||
@@ -219,6 +212,11 @@ void EJitPreservedFieldPass::initPreservedDimensions(Module &M) {
       const Value *Common = nullptr;
       bool Valid = true;
       for (CallBase *CB : Callers[F]) {
+        if (!EdgeEvaluationsLeft) {
+          Valid = false;
+          break;
+        }
+        --EdgeEvaluationsLeft;
         if (Arg.getArgNo() >= CB->arg_size() ||
             CB->paramHasAttr(Arg.getArgNo(), Attribute::ByVal) ||
             CB->paramHasAttr(Arg.getArgNo(), Attribute::InAlloca) ||
@@ -240,48 +238,43 @@ void EJitPreservedFieldPass::initPreservedDimensions(Module &M) {
   }
 
   // Admit a formal only if every incoming edge proves the same integer value.
-  // This monotone process never invents a value for an unknown/recursive cycle.
+  // Caller-before-callee order needs no whole-region fixed-point rescans.
   // PR223 free_dim witnesses may authorize a LOAD evaluation, never this proof.
-  unsigned EdgeEvaluationsLeft = 16384;
-  do {
-    Changed = false;
-    for (const Function *F : preservedFunctions_) {
-      if (F == Root)
+  for (const Function *F : Ordered) {
+    if (F == Root)
+      continue;
+    // Keep complete proofs already established, including the root facts.
+    // A partially checked formal is never published.
+    unsigned EdgeEvaluationsLeft = MaxHelperEdges;
+    for (const Argument &Arg : F->args()) {
+      if (!Arg.getType()->isIntegerTy() || preservedArgs_.values.count(&Arg))
         continue;
-      for (const Argument &Arg : F->args()) {
-        if (!Arg.getType()->isIntegerTy() || preservedArgs_.values.count(&Arg))
-          continue;
-        std::optional<APInt> Expected;
-        bool Valid = !Callers[F].empty();
-        for (CallBase *CB : Callers[F]) {
-          if (!EdgeEvaluationsLeft) {
-            preservedArgs_.values.clear();
-            preservedFunctions_.clear();
-            preservedInitReject_ = "call-edge-budget-exhausted";
-            return;
-          }
-          --EdgeEvaluationsLeft;
-          if (Arg.getArgNo() >= CB->arg_size() ||
-              CB->getArgOperand(Arg.getArgNo())->getType() != Arg.getType()) {
-            Valid = false;
-            break;
-          }
-          auto Actual = evalWithAssumed(CB->getArgOperand(Arg.getArgNo()),
-                                        preservedArgs_, 0);
-          if (!Actual || Actual->getActiveBits() > 64 ||
-              (Expected && *Expected != *Actual)) {
-            Valid = false;
-            break;
-          }
-          Expected = std::move(Actual);
+      std::optional<APInt> Expected;
+      bool Valid = !Callers[F].empty();
+      for (CallBase *CB : Callers[F]) {
+        if (!EdgeEvaluationsLeft) {
+          Valid = false;
+          break;
         }
-        if (Valid && Expected) {
-          preservedArgs_.values[&Arg] = Expected->getZExtValue();
-          Changed = true;
+        --EdgeEvaluationsLeft;
+        if (Arg.getArgNo() >= CB->arg_size() ||
+            CB->getArgOperand(Arg.getArgNo())->getType() != Arg.getType()) {
+          Valid = false;
+          break;
         }
+        auto Actual = evalWithAssumed(CB->getArgOperand(Arg.getArgNo()),
+                                      preservedArgs_, 0);
+        if (!Actual || Actual->getActiveBits() > 64 ||
+            (Expected && *Expected != *Actual)) {
+          Valid = false;
+          break;
+        }
+        Expected = std::move(Actual);
       }
+      if (Valid && Expected)
+        preservedArgs_.values[&Arg] = Expected->getZExtValue();
     }
-  } while (Changed);
+  }
 
   preservedLoadArgs_ = preservedArgs_;
   // Authorized local markers can contribute to a load address, never to the
@@ -557,14 +550,29 @@ EJitPreservedFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
                                    registry_, DL, Assumed, &Witness))
       return nullptr;
   }
-  // Only the scalar load result is replaced. The pointer load and every live
-  // address/store/call use retain the original dimension arguments.
+  // Replace only the authorized load result. Pointer-valued results are
+  // evaluated with real dimension facts, not representative free-dim values.
   Constant *Result = tryReplacePeriodAbsoluteAddress(LI, *Root, Eligible,
                                          periodConstFieldMap_, registry_, DL,
                                          Assumed, &Witness);
   if (!Result && !preservedLoadReject_)
     return Reject("witness-candidate-rejected");
   return Result;
+}
+
+static const char *preservedTypeRejection(Type *Ty, const DataLayout &DL) {
+  if (Ty->isIntegerTy())
+    return Ty->getIntegerBitWidth() <= 128 ? nullptr : "unsupported-integer-width";
+  if (Ty->isFloatTy() || Ty->isDoubleTy())
+    return nullptr;
+  if (Ty->isPointerTy())
+    return Ty->getPointerAddressSpace() == 0 &&
+                   DL.getPointerSize(0) == sizeof(uintptr_t) &&
+                   !DL.isNonIntegralAddressSpace(0)
+               ? nullptr
+               : "unsupported-pointer-layout";
+  return Ty->isVectorTy() ? "unsupported-vector-type"
+                         : "unsupported-scalar-type";
 }
 
 Constant *EJitPreservedFieldPass::tryReplacePreservedLoadImpl(
@@ -586,21 +594,25 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoadImpl(
   if (!Authorized)
     return nullptr;
   Type *Ty = LI->getType();
-  if (!(Ty->isIntegerTy() && Ty->getIntegerBitWidth() <= 64) &&
-      !Ty->isFloatTy() && !Ty->isDoubleTy() &&
-      !(Depth && Ty->isPointerTy() && Ty->getPointerAddressSpace() == 0 &&
-        DL.getPointerSize(0) == sizeof(uintptr_t)))
-    return Reject("unsupported-scalar-type");
+  if (const char *Reason = preservedTypeRejection(Ty, DL))
+    return Reject(Reason);
+  EJitFreeDimAssumptions PointerFacts;
+  const EJitFreeDimAssumptions *AddressFacts = &Assumed;
   if (Ty->isPointerTy()) {
     const uint16_t One = 1;
     if (DL.isLittleEndian() != (*reinterpret_cast<const uint8_t *>(&One) != 0))
-      return nullptr;
+      return Reject("witness-endian-mismatch");
+    // Pointer values may escape to arbitrary live uses. A free-dim witness
+    // for a scalar field is not permission to freeze which object is selected.
+    PointerFacts = preservedArgs_;
+    PointerFacts.phiInputs = Assumed.phiInputs;
+    AddressFacts = &PointerFacts;
   }
   auto Address =
-      getPreservedOffset(LI->getPointerOperand(), DL, Assumed,
+      getPreservedOffset(LI->getPointerOperand(), DL, *AddressFacts,
                          preservedPointerInputs_);
   if (!Address) {
-    if (Constant *C = tryReplacePreservedPointerLoad(LI, DL, Assumed, Depth))
+    if (Constant *C = tryReplacePreservedPointerLoad(LI, DL, *AddressFacts, Depth))
       return C;
     return preservedLoadReject_ ? nullptr
                                 : Reject("unknown-or-unbounded-address");
@@ -619,15 +631,52 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoadImpl(
     if (!Instance)
       return Reject("missing-lifecycle-dependency");
     unsigned PeriodTags = 0;
+    bool ValidShape = true;
     for (const MDOperand &Op : GV->getMetadata(MD_EJIT_METADATA)->operands())
       if (auto *Sub = dyn_cast<MDNode>(Op.get()))
-        if (Sub->getNumOperands() >= 2)
+        if (Sub->getNumOperands() >= 1)
           if (auto *Tag = dyn_cast<MDString>(Sub->getOperand(0)))
-            PeriodTags += Tag->getString() == TAG_EJIT_GROUP_INDEXED ||
-                          Tag->getString() == TAG_EJIT_GROUP;
-    if (PeriodTags != 1 || !GV->getValueType()->isSized() ||
-        GV->getValueType()->isPointerTy())
+            if (Tag->getString() == TAG_EJIT_GROUP_INDEXED) {
+              ++PeriodTags;
+              auto *Size = Sub->getNumOperands() == 3
+                               ? mdconst::dyn_extract<ConstantInt>(Sub->getOperand(2))
+                               : nullptr;
+              ValidShape &= Size && Size->getValue().getActiveBits() <= 64 &&
+                            Size->getZExtValue() == Info.arraySize;
+            } else if (Tag->getString() == TAG_EJIT_GROUP) {
+              ++PeriodTags;
+              ValidShape &= Sub->getNumOperands() == 2;
+            }
+    if (PeriodTags != 1 || !ValidShape || !GV->getValueType()->isSized())
       return Reject("ambiguous-or-unbounded-registration");
+    if (GV->getValueType()->isPointerTy()) {
+      // Registration describes this pointer SLOT, not the pointee extent.
+      // Pointee field-offset metadata alone does not authorize its root value.
+      if (!LI->hasMetadata(MD_EJIT_PERIOD_CONST))
+        return Reject("pointer-root-value-not-authorized");
+      if (!Ty->isPointerTy() || Offset ||
+          GV->getValueType()->getPointerAddressSpace() != 0)
+        return Reject("unsupported-pointer-slot-access");
+      const void *Slot = nullptr;
+      if (Info.isArray) {
+        const auto *Registered = registry_.getArrayInfo(GV->getName().str());
+        if (!Registered || Registered->periodName != Info.periodName ||
+            Registered->arraySize != Info.arraySize)
+          return Reject("registration-shape-mismatch");
+        Slot = Registered->baseAddr;
+      } else {
+        if (*Instance != 0)
+          return Reject("untracked-static-instance");
+        Slot = registry_.getStaticVarAddr(GV->getName().str());
+      }
+      if (!Slot)
+        return Reject("witness-root-not-registered");
+      if (!registry_.isWithinExplicitPointerBounds(
+              Slot, reinterpret_cast<uintptr_t>(Slot), Bytes, false))
+        return Reject("explicit-pointer-slot-bounds");
+      return readPreservedConstant(static_cast<const uint8_t *>(Slot), Bytes,
+                                   0, Ty, DL);
+    }
     TypeSize Extent = DL.getTypeAllocSize(GV->getValueType());
     if (Extent.isScalable() || Extent.getFixedValue() > INT64_MAX)
       return Reject("unsupported-object-extent");
@@ -730,9 +779,8 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoad(LoadInst *LI,
                                        : "outside-preserved-closure");
   if (!LI->isSimple())
     return Reject("non-simple-load");
-  if (!(Ty->isIntegerTy() && Ty->getIntegerBitWidth() <= 64) &&
-      !Ty->isFloatTy() && !Ty->isDoubleTy())
-    return Reject("unsupported-scalar-type");
+  if (const char *Reason = preservedTypeRejection(Ty, DL))
+    return Reject(Reason);
   if (Constant *C = tryReplacePreservedLoadImpl(LI, DL, preservedLoadArgs_))
     return C;
   SmallPtrSet<const Value *, 16> Active, Visited;
@@ -875,6 +923,12 @@ EJitPreservedFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
   // 4. Apply field replacements.
   bool changed = false;
   for (auto &R : replacements) {
+    // Caller-first execution can erase a pointer borrowed by a later helper.
+    // These evaluator aliases are outside the IR use list updated by RAUW.
+    if (R.LI->getType()->isPointerTy())
+      for (auto &Input : preservedPointerInputs_)
+        if (Input.second == R.LI)
+          Input.second = R.ConstVal;
     recordFrozenReplacement(R.LI, R.ConstVal, true, DL);
     R.LI->replaceAllUsesWith(R.ConstVal);
     recordValueReplacement(R.LI, R.ConstVal, true, DL, &preservedLoadArgs_);

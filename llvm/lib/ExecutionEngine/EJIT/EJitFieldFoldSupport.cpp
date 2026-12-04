@@ -2121,12 +2121,27 @@ void logReplaceFailure(LoadInst *LI, const GVPeriodMap &gvMap,
 Constant *readPreservedConstant(const uint8_t *Data, uint64_t Size,
                                        uint64_t Offset, Type *Ty,
                                        const DataLayout &DL) {
-  if (!(Ty->isIntegerTy() && Ty->getIntegerBitWidth() <= 64) &&
+  if (!(Ty->isIntegerTy() && Ty->getIntegerBitWidth() <= 128) &&
       !Ty->isFloatTy() && !Ty->isDoubleTy() &&
       !(Ty->isPointerTy() && Ty->getPointerAddressSpace() == 0 &&
-        DL.getPointerSize(0) == sizeof(uintptr_t)))
+        DL.getPointerSize(0) == sizeof(uintptr_t) &&
+        !DL.isNonIntegralAddressSpace(0)))
     return nullptr;
   const unsigned Bytes = DL.getTypeStoreSize(Ty).getFixedValue();
+  if (Bytes > 8) {
+    if (!Data || Offset > Size || Bytes > Size - Offset)
+      return nullptr;
+    const uintptr_t Base = reinterpret_cast<uintptr_t>(Data);
+    if (Offset > UINTPTR_MAX - Base ||
+        Bytes - 1 > UINTPTR_MAX - (Base + Offset))
+      return nullptr;
+    APInt Bits(Bytes * 8, 0);
+    for (unsigned I = 0; I != Bytes; ++I) {
+      const unsigned Shift = (DL.isLittleEndian() ? I : Bytes - 1 - I) * 8;
+      Bits |= APInt(Bytes * 8, Data[Offset + I]).shl(Shift);
+    }
+    return ConstantInt::get(Ty, Bits.zextOrTrunc(Ty->getIntegerBitWidth()));
+  }
   uint64_t Bits;
   if (!llvm::ejit::detail::readPreservedScalar(Data, Size, Offset, Bytes,
                                                DL.isLittleEndian(), Bits))
@@ -2684,6 +2699,10 @@ void EJitFieldFoldSupport::recordFrozenReplacement(LoadInst *LI,
         if ((isa<ConstantInt>(Value) &&
              Value->getType()->getIntegerBitWidth() <= 128) ||
             isa<ConstantFP>(Value) || isa<ConstantPointerNull>(Value))
+          Value->printAsOperand(OS, true);
+        else if (auto *CE = dyn_cast<ConstantExpr>(Value);
+                 CE && CE->getOpcode() == Instruction::IntToPtr &&
+                 isa<ConstantInt>(CE->getOperand(0)))
           Value->printAsOperand(OS, true);
         else
           Site = 0;
