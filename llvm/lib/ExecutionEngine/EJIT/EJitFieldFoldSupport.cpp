@@ -3,17 +3,18 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include "llvm/ExecutionEngine/EJIT/EJitFieldFoldSupport.h"
-#include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
+#include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOrcEngine.h"
 #include "llvm/ExecutionEngine/EJIT/EJitPreservedScalar.h"
-#include "llvm/IR/Constants.h"
 #include "llvm/IR/CFG.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Function.h"
@@ -1275,6 +1276,242 @@ static bool boundedPointerFieldAuthorized(const GlobalVariable &GV,
          Layout->authorizes(Relative % Layout->Stride, AccessSize);
 }
 
+// Prove a flattened row without equating its physical element number with the
+// lifecycle instance: (cell * N + slot % N) selects a row of N elements. Only
+// the selected entry's real period argument can establish the row coefficient.
+// Other values are evaluated under existing load witnesses, never substituted
+// into the live IR. Every arithmetic result is checked against that evaluation.
+struct PreservedAffineIndex {
+  uint64_t Scale = 0, Offset = 0;
+  uint64_t RowSpan = 0;
+  uint64_t MaxOffset = 0;
+};
+
+static uint64_t preservedRemainderSpan(const Value *V, unsigned Depth = 0) {
+  if (Depth > 16)
+    return 0;
+  const auto *Op = dyn_cast<Operator>(V);
+  if (!Op)
+    return 0;
+  if (Op->getOpcode() == Instruction::ZExt ||
+      Op->getOpcode() == Instruction::SExt)
+    return preservedRemainderSpan(Op->getOperand(0), Depth + 1);
+  if (Op->getOpcode() != Instruction::URem &&
+      Op->getOpcode() != Instruction::And)
+    return 0;
+  const auto *C = dyn_cast<ConstantInt>(Op->getOperand(1));
+  if (!C || C->getValue().getActiveBits() > 64)
+    return 0;
+  uint64_t N = C->getZExtValue();
+  if (Op->getOpcode() == Instruction::And) {
+    if (N == UINT64_MAX || !isPowerOf2_64(N + 1))
+      return 0;
+    ++N;
+  }
+  return N > 1 ? N : 0;
+}
+
+static std::optional<PreservedAffineIndex>
+preservedAffineIndex(const Value *V, const Argument *Dimension,
+                     const EJitFreeDimAssumptions &Assumed,
+                     const EJitFreeDimAssumptions &Invariant, uint64_t Instance,
+                     unsigned Depth = 0) {
+  if (Depth > 16 || !V->getType()->isIntegerTy() ||
+      V->getType()->getIntegerBitWidth() > 64)
+    return std::nullopt;
+  if (V == Dimension)
+    return PreservedAffineIndex{1, 0};
+  const auto *Op = dyn_cast<Operator>(V);
+  const unsigned Opcode = Op ? Op->getOpcode() : 0;
+  const bool Arithmetic =
+      Opcode == Instruction::ZExt || Opcode == Instruction::SExt ||
+      Opcode == Instruction::Add || Opcode == Instruction::Mul ||
+      Opcode == Instruction::Shl;
+  if (!Arithmetic) {
+    const uint64_t Span = preservedRemainderSpan(V);
+    // A free-dim witness is a representative value, not a singleton range.
+    // Only an independently bounded remainder may use it here.
+    if (auto Fixed = evalWithAssumed(V, Span ? Assumed : Invariant, 0)) {
+      if (!Fixed->isNegative() && Fixed->getActiveBits() <= 64) {
+        const uint64_t Value = Fixed->getZExtValue();
+        return PreservedAffineIndex{0, Value, Span, Span ? Span - 1 : Value};
+      }
+    }
+    return std::nullopt;
+  }
+  auto A = preservedAffineIndex(Op->getOperand(0), Dimension, Assumed,
+                                Invariant, Instance, Depth + 1);
+  if (!A)
+    return std::nullopt;
+  auto CheckedAdd = [](uint64_t A, uint64_t B, uint64_t &Out) {
+    if (B > UINT64_MAX - A)
+      return false;
+    Out = A + B;
+    return true;
+  };
+  auto CheckedMul = [](uint64_t A, uint64_t B, uint64_t &Out) {
+    if (A && B > UINT64_MAX / A)
+      return false;
+    Out = A * B;
+    return true;
+  };
+  PreservedAffineIndex R;
+  if (Op->getOpcode() == Instruction::ZExt ||
+      Op->getOpcode() == Instruction::SExt) {
+    R = *A;
+  } else {
+    if (Op->getNumOperands() != 2)
+      return std::nullopt;
+    auto B = preservedAffineIndex(Op->getOperand(1), Dimension, Assumed,
+                                  Invariant, Instance, Depth + 1);
+    if (!B)
+      return std::nullopt;
+    if (Op->getOpcode() == Instruction::Add) {
+      if ((A->RowSpan && B->RowSpan) ||
+          !CheckedAdd(A->Scale, B->Scale, R.Scale) ||
+          !CheckedAdd(A->Offset, B->Offset, R.Offset) ||
+          !CheckedAdd(A->MaxOffset, B->MaxOffset, R.MaxOffset))
+        return std::nullopt;
+      R.RowSpan = A->RowSpan ? A->RowSpan : B->RowSpan;
+    } else if (Op->getOpcode() == Instruction::Mul) {
+      if (A->Scale && B->Scale)
+        return std::nullopt;
+      if (B->Scale || B->RowSpan)
+        std::swap(A, B);
+      if (B->Scale || B->RowSpan)
+        return std::nullopt;
+      if (!CheckedMul(A->Scale, B->Offset, R.Scale) ||
+          !CheckedMul(A->Offset, B->Offset, R.Offset) ||
+          !CheckedMul(A->RowSpan, B->Offset, R.RowSpan) ||
+          !CheckedMul(A->MaxOffset, B->Offset, R.MaxOffset))
+        return std::nullopt;
+    } else if (Op->getOpcode() == Instruction::Shl && !B->Scale &&
+               !B->RowSpan && B->Offset < V->getType()->getIntegerBitWidth()) {
+      const uint64_t Factor = UINT64_C(1) << B->Offset;
+      if (!CheckedMul(A->Scale, Factor, R.Scale) ||
+          !CheckedMul(A->Offset, Factor, R.Offset) ||
+          !CheckedMul(A->RowSpan, Factor, R.RowSpan) ||
+          !CheckedMul(A->MaxOffset, Factor, R.MaxOffset))
+        return std::nullopt;
+    } else {
+      return std::nullopt;
+    }
+  }
+  uint64_t Expected, Maximum;
+  auto Actual = evalWithAssumed(V, Assumed, 0);
+  if (!Actual || Actual->isNegative() ||
+      !CheckedMul(R.Scale, Instance, Expected) ||
+      !CheckedAdd(Expected, R.MaxOffset, Maximum) ||
+      !CheckedAdd(Expected, R.Offset, Expected) ||
+      Actual->getZExtValue() != Expected)
+    return std::nullopt;
+  const unsigned Bits = V->getType()->getIntegerBitWidth();
+  if (Bits < 64 && Maximum >= (UINT64_C(1) << Bits))
+    return std::nullopt;
+  if (Opcode == Instruction::SExt) {
+    const unsigned SourceBits =
+        Op->getOperand(0)->getType()->getIntegerBitWidth();
+    if (Maximum >= (UINT64_C(1) << (SourceBits - 1)))
+      return std::nullopt;
+  }
+  return R;
+}
+
+static bool
+matchesFlattenedPreservedRow(const AbsoluteGEPChain &Chain, StringRef Period,
+                             uintptr_t Base, uintptr_t Target, uint64_t Stride,
+                             uint64_t AccessSize, const DataLayout &DL,
+                             const EJitFreeDimAssumptions &Assumed,
+                             const PreservedPointerWitness *Witness) {
+  if (!Witness || !Witness->entry || !Base || !Stride || Target < Base ||
+      Chain.RootAddress.getZExtValue() != Base)
+    return false;
+  auto ArgIndex = getMatchingBoundEntryDimensionArg(*Witness->entry, Period);
+  if (!ArgIndex)
+    return false;
+  const Argument *Dim = Witness->entry->getArg(*ArgIndex);
+  auto Fact = Witness->dimensions.find(Dim);
+  if (Fact == Witness->dimensions.end())
+    return false;
+  EJitFreeDimAssumptions Invariant;
+  Invariant.values = Witness->dimensions;
+  Invariant.phiInputs = Assumed.phiInputs;
+  Invariant.values.erase(Dim);
+  APInt Scale(64, 0), Offset(64, 0), RowSpan(64, 0), MaxOffset(64, 0);
+  for (const GEPOperator *GEP : Chain.LeafToRoot) {
+    SmallMapVector<Value *, APInt, 4> Variables;
+    APInt Constant(64, 0);
+    if (!GEP->collectOffset(DL, 64, Variables, Constant) ||
+        Constant.isNegative())
+      return false;
+    bool Overflow = false;
+    Offset = Offset.uadd_ov(Constant, Overflow);
+    if (Overflow)
+      return false;
+    MaxOffset = MaxOffset.uadd_ov(Constant, Overflow);
+    if (Overflow)
+      return false;
+    for (const auto &[Index, Coefficient] : Variables) {
+      if (Coefficient.isNegative())
+        return false;
+      auto Affine =
+          preservedAffineIndex(Index, Dim, Assumed, Invariant, Fact->second);
+      if (!Affine)
+        return false;
+      APInt MaxIndex =
+          APInt(64, Affine->Scale).umul_ov(APInt(64, Fact->second), Overflow);
+      if (Overflow)
+        return false;
+      MaxIndex = MaxIndex.uadd_ov(APInt(64, Affine->MaxOffset), Overflow);
+      const unsigned IndexBits =
+          std::min(Index->getType()->getIntegerBitWidth(),
+                   DL.getIndexSizeInBits(GEP->getPointerAddressSpace()));
+      // GEP implicitly sign-extends narrow indices. A positive witness cannot
+      // authorize the negative half of a remainder's runtime range.
+      if (Overflow || !IndexBits || IndexBits > 64 ||
+          MaxIndex.ugt(APInt::getSignedMaxValue(IndexBits).zextOrTrunc(64)))
+        return false;
+      if (Affine->RowSpan) {
+        if (!RowSpan.isZero())
+          return false;
+        RowSpan = Coefficient.umul_ov(APInt(64, Affine->RowSpan), Overflow);
+        if (Overflow)
+          return false;
+      }
+      APInt S = Coefficient.umul_ov(APInt(64, Affine->Scale), Overflow);
+      if (Overflow)
+        return false;
+      Scale = Scale.uadd_ov(S, Overflow);
+      if (Overflow)
+        return false;
+      APInt O = Coefficient.umul_ov(APInt(64, Affine->Offset), Overflow);
+      if (Overflow)
+        return false;
+      Offset = Offset.uadd_ov(O, Overflow);
+      if (Overflow)
+        return false;
+      APInt Max = Coefficient.umul_ov(APInt(64, Affine->MaxOffset), Overflow);
+      if (Overflow)
+        return false;
+      MaxOffset = MaxOffset.uadd_ov(Max, Overflow);
+      if (Overflow)
+        return false;
+    }
+  }
+  // A matching bounded inner index is required: cell*2 alone must not invent
+  // a two-element row and bypass the existing cross-member lifecycle check.
+  if (Scale.isZero() || RowSpan != Scale || Scale.urem(Stride) != 0 ||
+      MaxOffset.uge(Scale) ||
+      AccessSize > Scale.getZExtValue() - MaxOffset.getZExtValue())
+    return false;
+  bool Overflow = false;
+  APInt Expected = Scale.umul_ov(APInt(64, Fact->second), Overflow);
+  if (Overflow)
+    return false;
+  Expected = Expected.uadd_ov(Offset, Overflow);
+  return !Overflow && Expected.getZExtValue() == Target - Base;
+}
+
 // Retain a fixed outer-element selector, not just a nonzero result obtained
 // by setting an arbitrary dynamic outer index to its free-dim witness.
 static bool
@@ -1319,8 +1556,8 @@ hasConstantWitnessElement(const AbsoluteGEPChain &Chain, uintptr_t Base,
 // selected witness element and the existing period/free-dim invariants.
 // This trusted minimum extent is never registered or used by strict checking.
 static const char *checkLightweightPointerWitness(
-    const GlobalVariable &GV, LoadInst *LI, uintptr_t Base, uintptr_t Target,
-    uint64_t AccessSize, const PeriodConstOffsetMap &Fields,
+    const GlobalVariable &GV, StringRef Period, LoadInst *LI, uintptr_t Base,
+    uintptr_t Target, uint64_t AccessSize, const PeriodConstOffsetMap &Fields,
     const DataLayout &DL, const EJitFreeDimAssumptions &Assumed,
     const PreservedPointerWitness *Witness = nullptr) {
   if (!Base)
@@ -1369,7 +1606,9 @@ static const char *checkLightweightPointerWitness(
     return "nonzero-witness-unanchored-root";
   if (Relative >= Stride &&
       !hasConstantWitnessElement(*Chain, Base, Stride, Relative / Stride, DL,
-                                 Assumed, Witness))
+                                 Assumed, Witness) &&
+      !matchesFlattenedPreservedRow(*Chain, Period, Base, Target, Stride,
+                                    AccessSize, DL, Assumed, Witness))
     return "nonzero-witness-dynamic-element";
   const uint64_t ElementOffset = Relative - Relative % Stride;
   if (ElementOffset > std::numeric_limits<uint64_t>::max() - Stride)
@@ -1517,19 +1756,29 @@ const uint8_t *findPeriodAbsoluteAddress(
           continue;
         }
         if ((!Static && Instance == Witness->instances.end()) || !PointeeBase ||
-            Target < PointeeBase ||
-            (Target - PointeeBase) / Layout->Stride !=
-                (Static ? 0 : Instance->second)) {
+            Target < PointeeBase) {
           Note("untracked-pointer-element");
           continue;
+        }
+        if ((Target - PointeeBase) / Layout->Stride !=
+            (Static ? 0 : Instance->second)) {
+          auto Chain =
+              collectAbsoluteGEPChain(LI->getPointerOperand(), DL, Witness);
+          if (Static || !Chain ||
+              !matchesFlattenedPreservedRow(*Chain, Info.periodName,
+                                            PointeeBase, Target, Layout->Stride,
+                                            AccessSize, DL, Assumed, Witness)) {
+            Note("untracked-pointer-element");
+            continue;
+          }
         }
       }
       uint64_t Relative = 0;
       const char *Rejection = nullptr;
       if (!Bounds && !Explicit && (UsedAssumption || Witness)) {
         Rejection = checkLightweightPointerWitness(
-            *GV, LI, PointeeBase, Target, AccessSize, periodConstFieldMap, DL,
-            Assumed, Witness);
+            *GV, Info.periodName, LI, PointeeBase, Target, AccessSize,
+            periodConstFieldMap, DL, Assumed, Witness);
         if (!Rejection) {
           LightweightBases.push_back(PointeeBase);
           continue;

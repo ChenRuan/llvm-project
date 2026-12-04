@@ -6,8 +6,9 @@ Separate dimension preservation from physical code sharing when investigating
 multicell performance. `ejit_init_pgo_preserved(config)` runs ordinary per-member
 online PGO with dimension arguments left live and without cross-member sharing.
 It retains the representative mode's authorized-load-only specialization policy.
-It is not ordinary PGO with just an extra logging flag: pointer-period folding
-can also differ from the ordinary specializing pipeline.
+The goal is parity for authorized field reads, not identical IR: ordinary
+specialization also substitutes dimension arguments into control flow, stores
+and calls, whereas the preserved policy deliberately keeps those uses dynamic.
 
 The preserved policy now also evaluates authorized scalar loads rooted in a
 registered global pointer, or an absolute address tied to that registration.
@@ -31,6 +32,19 @@ Cell/TRP arguments themselves are never replaced. This restores covered
 specialization. Different folded pointer or scalar values remain differences in
 the final code identity; a candidate hash match alone does not authorize sharing.
 No new product option is needed.
+
+Flattened rows such as `p[cell * N + slot % N].field` are recognized even when
+the pointee layout describes one physical element rather than an entire row.
+The selected entry's real period argument establishes the row coefficient; a
+matching bounded inner remainder establishes its width. Element indexing and
+equivalent byte arithmetic are covered. The complete inner range, not just its
+free-dim witness, must fit that row. Bare `cell * 2`, a shifted next-row access,
+nonlinear dimension/remainder products and explicit short bounds remain live.
+This is an additional acceptance path after the original member check fails;
+it does not tighten the existing element-zero scalar witness contract.
+`free_dim` promises value invariance, not a fixed runtime index. The new path
+does not infer that contract for an unannotated memory-loaded index, and does
+not extend scalar representative-value permissions to pointer-result folding.
 
 Inference follows the selected entry's closed direct-call region. Unrelated
 declarations, function bodies, arguments and calls no longer trigger a
@@ -182,6 +196,17 @@ pointer constants can still distinguish otherwise similar code. Normalized
 hash equality is diagnostic evidence, **not** a replacement for exact sharing
 eligibility checks or a correctness verifier.
 
+Normalized-code schema v2 additionally includes bounded anonymous read-only
+dependency blocks from the finalized LinkGraph, including literals, validated
+GOT pointer cells and standard pointer-jump stubs. Placement changes alone do
+not distinguish these dependencies; contents, slices, fixups, addends and named
+binding identity still do. No arbitrary process-memory probing is performed.
+Writable anonymous objects, unknown code templates, dependency cycles, escaping
+addends and unsupported fixups remain unavailable. Dependencies are limited to
+256 blocks, depth 32, 8,192 edges and 1 MiB of cumulative entry/dependency bytes.
+Do not compare v1 and v2 normalized digests across package versions. This change
+improves diagnostic coverage only; it does not relax physical sharing equality.
+
 Summary groups by entry and tier. `same_module_ir_multi_code` counts normalized
 module-IR groups with multiple normalized machine-code hashes; inspect those
 rows and relocations first. It is not by itself a compiler miscompile count.
@@ -237,3 +262,10 @@ consume their counters in T2, execute T2 and check the original cell/slot/addres
 arguments. The representative stack additionally checks six-member sharing,
 unequal field values, dynamic writes and deactivate/update/reactivate. These are
 correctness checks, not a measurement of recovered product performance.
+
+Flattened-row regressions pair ordinary and preserved modes for cell/TRP 0..5,
+periods 5/10, known/unknown bounds, O2/O3 and equivalent byte arithmetic. The
+real 64-call T1-to-T2 comparison includes the flattened-pointer form and checks
+live cell/slot/address observations. Hash tests finalize x86-64 and AArch64 LE/BE
+fixups before comparing literal/stub/GOT evidence, with mutation, range, cycle
+and budget negatives.
