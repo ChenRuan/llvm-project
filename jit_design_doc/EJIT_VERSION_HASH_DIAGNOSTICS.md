@@ -174,7 +174,11 @@ node contents and helper definitions can differ even when the entry text matches
 
 ## Bounds and correlation
 
-The worker-local arena holds 16,384 append-only rows, approximately 12 MiB.
+The worker-local arena holds 16,384 append-only rows, approximately 13.4 MiB
+with the current 64-bit record layout. The printer reports exact storage_bytes.
+Optional per-T2 folded-value snapshots have a separate, disabled-by-default
+budget; see [fold snapshots](EJIT_FOLD_SNAPSHOTS.md) for actual sharing and
+BASE/member field diagnostics.
 130 entries x 6 cells x 6 TRPs x 2 tiers requires 9,360 rows. Retries and later
 generations consume additional rows. Full storage increments `full` without
 overwriting earlier evidence; it never blocks compilation. IR and assembly

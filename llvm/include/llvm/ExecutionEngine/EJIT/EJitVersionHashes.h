@@ -42,6 +42,9 @@ enum class VersionHashStage : uint8_t {
 struct VersionHashRecord {
   uint64_t sequence = 0, key = 0, irBytes = 0, reusedFrom = 0;
   uint32_t tier = 0, optLevel = 0;
+  uint32_t ownerGeneration = 0, versions[4]{};
+  uint64_t foldSnapshotEpoch = 0, successSequence = 0;
+  char source[65]{};
   uint8_t dimCount = 0, dims[4]{};
   char name[192]{}, dylib[96]{}, periods[4][32]{};
   bool truncated = false, irValid = false, linkClaimed = false;

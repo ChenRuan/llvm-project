@@ -1,6 +1,7 @@
 //===-- EJitCompileDriver.cpp - Compilation Scheduler ---------------------===//
 
 #include "llvm/ExecutionEngine/EJIT/EJitCompileDriver.h"
+#include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
 #include "EJitCodePoolCounters.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
@@ -439,6 +440,19 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   SpecializationContext ctx;
   ctx.fnName = funcName;
   ctx.cacheKey = cacheKey;
+  if (foldSnapshotStats().enabled) {
+    ctx.diagnosticSource = foldSnapshotSource(bitcode);
+    ctx.diagnosticGeneration = request ? request->generation : 0;
+    for (unsigned I = 0; I < dimCount; ++I) {
+      uint32_t Version = 0;
+      if (request)
+        for (unsigned J = 0; J < request->numDims; ++J)
+          if (request->dims[J].dimType == meta.dimTypes[I] &&
+              request->dims[J].instanceId == dims[I])
+            Version = request->versions[J];
+      ctx.diagnosticVersions.push_back(Version);
+    }
+  }
   ctx.optLevel = config_.optLevel;
   for (unsigned i = 0; i < dimCount; ++i)
     ctx.dimensions.push_back({periodNames[i], dims[i]});

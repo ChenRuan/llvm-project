@@ -78,6 +78,8 @@ set(EJIT_SOURCES
   EJitDiag.cpp
   EJitOrcEngine.cpp
   EJitVersionHashes.cpp
+  EJitFoldSnapshot.cpp
+  EJitFoldSnapshotDiagnostics.cpp
   EJitVersionCodeHash.cpp
   EJitLinkDiagPlugin.cpp
   EJitLinkOptimizationPlugin.cpp

@@ -29,6 +29,7 @@ class LoadInst;
 namespace ejit {
 
 struct SpecializationContext;
+struct EJitFoldSnapshot;
 
 struct GVPeriodInfo {
   std::string periodName;
@@ -92,6 +93,7 @@ public:
 
   /// Rebuild the metadata and assumption maps from the current module.
   void initFromModule(Module &M);
+  EJitFoldSnapshot *valueCapture = nullptr;
 
 #ifdef EJIT_SRE_PGO_BRANCH_AUDIT
   /// Identify loads using the same metadata and field-offset fallback as the
@@ -114,6 +116,9 @@ public:
 #endif
 
 protected:
+  void recordValueReplacement(LoadInst *LI, Constant *Value, bool ProvenValue,
+                              const DataLayout &DL,
+                              const EJitFreeDimAssumptions *Facts = nullptr) const;
 #ifdef EJIT_SRE_PGO_BRANCH_AUDIT
   template <typename ModuleT, typename OnLoad>
   std::vector<EJitPeriodConstLoadSite> inventory(ModuleT &M, OnLoad Found) const;

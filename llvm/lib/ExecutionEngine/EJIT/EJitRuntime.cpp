@@ -1,6 +1,7 @@
 //===-- EJitRuntime.cpp - EmbeddedJIT C Runtime API -----------------------===//
 
 #include "llvm/ExecutionEngine/EJIT/EJitRuntime.h"
+#include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/ExecutionEngine/EJIT/EJit.h"
@@ -222,6 +223,28 @@ void ejit_print_version_hash_summary(const char *name) {
 }
 
 void ejit_version_hash_reset(void) { resetVersionHashes(); }
+
+int ejit_fold_snapshot_config(int enabled, uint64_t budget_bytes) {
+  uint64_t Budget = budget_bytes ? budget_bytes : DefaultFoldSnapshotBudget;
+  if (Budget < 1024 || Budget > 1024ull * 1024 * 1024)
+    return -1;
+  if (enabled && !configureVersionHashes(true))
+    return -1;
+  return configureFoldSnapshots(enabled != 0, Budget) ? 0 : -1;
+}
+void ejit_fold_snapshot_reset(void) { resetFoldSnapshots(); }
+void ejit_print_fold_snapshot_summary(const char *name) {
+  printFoldSnapshotSummary(name);
+}
+void ejit_print_fold_snapshot_diff(const char *name, uint32_t start,
+                                  uint32_t limit) {
+  printFoldSnapshotDifferences(name, start, limit);
+}
+void ejit_print_fold_snapshot_values(const char *name, uint32_t start,
+                                    uint32_t limit) {
+  printFoldSnapshotValues(name, start, limit);
+}
+
 
 void ejit_shutdown(void) {
   EJIT_DIAG("shutting down");

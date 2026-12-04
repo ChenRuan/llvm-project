@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ExecutionEngine/EJIT/EJitVersionHashes.h"
+#include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ExecutionEngine/EJIT/EJitAtomic.h"
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
@@ -132,6 +133,7 @@ void llvm::ejit::resetVersionHashes() {
   S.stats = {};
   S.stats.enabled = Enabled;
   S.stats.generation = Generation;
+  resetFoldSnapshots();
 }
 
 VersionHashStats llvm::ejit::versionHashStats() {
@@ -189,12 +191,18 @@ uint64_t llvm::ejit::captureVersionIR(const Module &M,
   R.key = Ctx.cacheKey;
   R.tier = static_cast<uint32_t>(Ctx.tier);
   R.optLevel = static_cast<uint32_t>(Ctx.optLevel);
+  R.ownerGeneration = Ctx.diagnosticGeneration;
+  R.foldSnapshotEpoch = Ctx.foldSnapshot ? Ctx.foldSnapshot->epoch
+                                       : Ctx.diagnosticSnapshotEpoch;
+  copyLabel(R.source, sizeof(R.source), Ctx.diagnosticSource, R.truncated);
   copyLabel(R.name, sizeof(R.name), Ctx.fnName, R.truncated);
   copyLabel(R.dylib, sizeof(R.dylib), Dylib, R.truncated);
   R.dimCount = std::min<size_t>(4, Ctx.dimensions.size());
   R.truncated |= Ctx.dimensions.size() > 4;
   for (unsigned I = 0; I != R.dimCount; ++I) {
     R.dims[I] = Ctx.dimensions[I].cellIdx;
+    if (I < Ctx.diagnosticVersions.size())
+      R.versions[I] = Ctx.diagnosticVersions[I];
     copyLabel(R.periods[I], sizeof(R.periods[I]), Ctx.dimensions[I].periodName,
               R.truncated);
   }
@@ -248,6 +256,9 @@ uint64_t llvm::ejit::captureVersionIR(const Module &M,
       It->second.ready = true;
   }
   S.records[Index] = R;
+  if (Ctx.foldSnapshot &&
+      Ctx.foldSnapshot->hashGeneration == S.stats.generation)
+    retainFoldSnapshot(R.sequence, Ctx.foldSnapshot);
   return R.sequence;
 }
 
@@ -276,6 +287,11 @@ void llvm::ejit::discardPendingVersionIR(StringRef Dylib) {
   }
 }
 
+static uint64_t nextSuccessfulVersionSequence() {
+  static EJitAtomicU64 Next{1};
+  return Next.fetchAdd(1);
+}
+
 void llvm::ejit::completeVersionHash(uint64_t Sequence,
                                      const VersionMachineHashes &Code,
                                      VersionHashStage Stage) {
@@ -291,6 +307,10 @@ void llvm::ejit::completeVersionHash(uint64_t Sequence,
         S.records[Offset].sequence == Sequence) {
       auto &R = S.records[Offset];
       R.machine = Code;
+      if (!R.successSequence && Code.valid && Code.entryAddress &&
+          (Stage == VersionHashStage::Linked || Stage == VersionHashStage::Reused)) {
+        R.successSequence = nextSuccessfulVersionSequence();
+      }
       S.stats.failed += Stage == VersionHashStage::Failed &&
                         R.stage != VersionHashStage::Failed;
       R.stage = Stage;
