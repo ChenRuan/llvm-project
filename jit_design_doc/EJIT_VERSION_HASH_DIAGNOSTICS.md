@@ -66,6 +66,48 @@ support and do not regenerate assembly through a second compiler pipeline.
 
 ## What is hashed
 
+### Read the first line
+
+`ejit_print_version_hash_summary(0)` now starts with a function-level T2 overview
+before the existing per-entry detail. Example numbers (not a measured result):
+
+```text
+[VERSION_HASH_OVERVIEW] T2 functions=130 body_candidates=110/130 all_equal=90 partial_equal=20 different=15 single=3 unknown=2
+```
+
+- `body_candidates`: functions with at least two matching T2 entry-code bodies;
+  equals `all_equal + partial_equal`, not a count of versions or actual reuses.
+- `all_equal`: all captured comparable T2 members of this function have the same
+  normalized entry-code hash, with at least two distinct members.
+- `partial_equal`: some members match, but this function has multiple bodies.
+- `different`: multiple comparable members and every body differs.
+- `single`: only one comparable T2 member; no cross-member comparison yet.
+- `unknown`: no T2, pending/failed/unsupported latest capture, truncated labels,
+  or mixed optimization levels. It is not counted as a match or a difference.
+
+The denominator is distinct recorded entry names selected by the name filter,
+not every registered product function. T1-only names count as `unknown`.
+The overview uses each member's latest captured T2 attempt (key plus dimension
+names/values), so retries and older captures do not inflate the member count.
+A newer failed or pending attempt does not borrow an older successful hash.
+An unnamed reserved row could be a retry of any member: while such a row is
+present, the overview reports named functions as `unknown`, even with a name
+filter. Retry the summary after captures settle. T1-only truncation or an old
+truncated dylib label does not invalidate a later complete, identified T2.
+Potentially truncated T2 function/dimension identity remains `unknown` until
+capture reset: a subsequent short label could be a different identity with the
+same prefix, not a successful retry.
+Truncated names can undercount real functions; the following line reports
+truncated and unnamed records, and the existing summary reports storage overflow.
+
+The basis is the normalized machine-code entry body from the actual link,
+not the printed IR body or complete module. A match is a sharing candidate,
+not semantic equivalence or confirmed physical reuse: helpers, bindings, private
+state and runtime eligibility can still prevent sharing. Captured is not active
+or published. The later detailed rows retain their historical-record counts.
+
+### Hash fields
+
 | Field | Evidence |
 | --- | --- |
 | `ir_raw` | Module immediately after the actual optimization pipeline |

@@ -31,6 +31,7 @@
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/ExecutionEngine/EJIT/EJit.h"
 #include "llvm/ExecutionEngine/EJIT/EJitCompileDriver.h"
+#include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
 #include "llvm/ExecutionEngine/EJIT/EJitFuncRegistry.h"
 #include "llvm/ExecutionEngine/EJIT/EJitLibcallStubs.h"
 #include "llvm/ExecutionEngine/EJIT/EJitModuleLoader.h"
@@ -2950,6 +2951,7 @@ TEST(EJitCrossCoreRuntime,
     const auto Stats = versionHashStats();
     EXPECT_EQ(Stats.count, 7u); // One representative T1 and six logical T2s.
     unsigned Physical = 0, Reused = 0;
+    bool ComparableT2 = true;
     for (unsigned I = 0; I != Stats.count; ++I) {
       VersionHashRecord R;
       ASSERT_TRUE(getVersionHash(I, R));
@@ -2957,6 +2959,7 @@ TEST(EJitCrossCoreRuntime,
       EXPECT_TRUE(R.machine.valid);
       if (R.tier != unsigned(CompileTier::PGOUse))
         continue;
+      ComparableT2 &= !R.truncated && R.machine.normalizedValid;
       Physical += R.stage == VersionHashStage::Linked;
       Reused += R.stage == VersionHashStage::Reused;
       if (R.stage == VersionHashStage::Reused) {
@@ -2966,6 +2969,22 @@ TEST(EJitCrossCoreRuntime,
     }
     EXPECT_EQ(Physical, Private ? 6u : 1u);
     EXPECT_EQ(Reused, Private ? 0u : 5u);
+#if defined(EJIT_DIAG_ENABLE) && GTEST_HAS_STREAM_REDIRECTION
+    if (!Private) {
+      const auto OldLevel = gEJitDiagLevel;
+      gEJitDiagLevel = EJIT_LOG_LVL_INFO;
+      testing::internal::CaptureStdout();
+      printVersionHashSummary(nullptr);
+      const auto Output = testing::internal::GetCapturedStdout();
+      gEJitDiagLevel = OldLevel;
+      const char *Expected = ComparableT2
+          ? "[VERSION_HASH_OVERVIEW] T2 functions=1 body_candidates=1/1 "
+            "all_equal=1 partial_equal=0 different=0 single=0 unknown=0\n"
+          : "[VERSION_HASH_OVERVIEW] T2 functions=1 body_candidates=0/1 "
+            "all_equal=0 partial_equal=0 different=0 single=0 unknown=1\n";
+      EXPECT_EQ(Output.find(Expected), 0u) << Output;
+    }
+#endif
   }
 }
 

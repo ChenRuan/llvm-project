@@ -22,6 +22,7 @@
 #include <mutex>
 #include <new>
 #include <set>
+#include <vector>
 
 using namespace llvm;
 using namespace llvm::ejit;
@@ -418,8 +419,21 @@ void llvm::ejit::printVersionHashSummary(const char *Name) {
     std::set<VersionDigest> ir, code;
     std::map<VersionDigest, std::set<VersionDigest>> byIR, byEntry;
   };
+  struct BodyVersion {
+    VersionDigest code;
+    uint32_t optLevel;
+    bool comparable;
+  };
+  using Member =
+      std::pair<uint64_t, std::vector<std::pair<std::string, uint8_t>>>;
+  struct FunctionBodies {
+    std::map<Member, BodyVersion> latest;
+    bool ambiguousIdentity = false;
+  };
+  std::map<std::string, FunctionBodies> Bodies;
   std::map<std::pair<std::string, uint32_t>, Summary> Groups;
   const auto S = versionHashStats();
+  unsigned Unnamed = 0, Truncated = 0;
   for (unsigned I = 0; I != S.count; ++I) {
     VersionHashRecord R;
     if (!getVersionHash(I, R, S.generation) ||
@@ -427,14 +441,37 @@ void llvm::ejit::printVersionHashSummary(const char *Name) {
       EJIT_DIAG_RAW("[VERSION_HASH_SUMMARY] reset during snapshot; rerun");
       return;
     }
+    // An unidentified reservation may be a retry of any selected member.
+    Unnamed += !*R.name;
     if (Name && *Name && StringRef(Name) != "*" && Name != StringRef(R.name))
       continue;
     auto &G = Groups[{R.name, R.tier}];
     ++G.records;
-    if (!R.irValid || R.truncated || !R.machine.valid ||
-        !R.machine.normalizedValid ||
-        (R.stage != VersionHashStage::Linked &&
-         R.stage != VersionHashStage::Reused))
+    const bool Comparable =
+        R.irValid && !R.truncated && R.machine.valid &&
+        R.machine.normalizedValid &&
+        (R.stage == VersionHashStage::Linked ||
+         R.stage == VersionHashStage::Reused);
+    Truncated += R.truncated;
+    if (*R.name) {
+      auto &Body = Bodies[R.name];
+      if (R.tier == static_cast<uint32_t>(CompileTier::PGOUse)) {
+        bool IdentityMayBeTruncated =
+            StringRef(R.name).size() == sizeof(R.name) - 1 || R.dimCount == 4;
+        Member Key{R.key, {}};
+        for (unsigned D = 0; D != R.dimCount; ++D) {
+          IdentityMayBeTruncated |=
+              StringRef(R.periods[D]).size() == sizeof(R.periods[D]) - 1;
+          Key.second.emplace_back(R.periods[D], R.dims[D]);
+        }
+        Body.ambiguousIdentity |= R.truncated && IdentityMayBeTruncated;
+        // A retry is not another member. Keep its newest failure/pending state
+        // too, rather than silently falling back to an older successful link.
+        Body.latest[std::move(Key)] =
+            {R.machine.normalized, R.optLevel, Comparable};
+      }
+    }
+    if (!Comparable)
       continue;
     ++G.complete;
     G.ir.insert(R.irNormalized);
@@ -442,6 +479,42 @@ void llvm::ejit::printVersionHashSummary(const char *Name) {
     G.byIR[R.irNormalized].insert(R.machine.normalized);
     G.byEntry[R.irEntryNormalized].insert(R.machine.normalized);
   }
+  if (versionHashStats().generation != S.generation) {
+    EJIT_DIAG_RAW("[VERSION_HASH_SUMMARY] reset during snapshot; rerun");
+    return;
+  }
+  unsigned AllEqual = 0, PartialEqual = 0, Different = 0, Single = 0, Unknown = 0;
+  for (const auto &Entry : Bodies) {
+    const auto &Body = Entry.second;
+    bool Incomplete = Unnamed || Body.ambiguousIdentity || Body.latest.empty();
+    std::set<VersionDigest> Code;
+    std::set<uint32_t> OptLevels;
+    for (const auto &Version : Body.latest) {
+      Incomplete |= !Version.second.comparable;
+      Code.insert(Version.second.code);
+      OptLevels.insert(Version.second.optLevel);
+    }
+    if (Incomplete || OptLevels.size() != 1)
+      ++Unknown;
+    else if (Body.latest.size() == 1)
+      ++Single;
+    else if (Code.size() == 1)
+      ++AllEqual;
+    else if (Code.size() < Body.latest.size())
+      ++PartialEqual;
+    else
+      ++Different;
+  }
+  EJIT_DIAG_RAW(
+      "[VERSION_HASH_OVERVIEW] T2 functions=%u body_candidates=%u/%u "
+      "all_equal=%u partial_equal=%u different=%u single=%u unknown=%u",
+      unsigned(Bodies.size()), AllEqual + PartialEqual, unsigned(Bodies.size()),
+      AllEqual, PartialEqual, Different, Single, Unknown);
+  EJIT_DIAG_RAW(
+      "[VERSION_HASH_OVERVIEW] basis=normalized_entry_code "
+      "scope=latest_captured_T2_per_member unnamed_records=%u truncated_records=%u "
+      "observed-only; candidates != actual reuse",
+      Unnamed, Truncated);
   EJIT_DIAG_RAW(
       "[VERSION_HASH_SUMMARY] capture=%llu records=%u/%u full=%llu groups=%u "
       "comparison=diagnostic-only not semantic equivalence",
