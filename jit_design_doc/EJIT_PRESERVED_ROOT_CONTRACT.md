@@ -8,9 +8,10 @@ final identities must still use different physical code.
 
 - A directly registered period-pointer slot may be materialized without a
   per-load may_const tag, matching the existing ordinary specialization
-  contract. Its registration must match, its period must be tracked by the
-  selected entry (or be the built-in static period), and pointer layout,
-  byte order and explicit slot bounds must remain valid.
+  contract. Reading this common slot does not select a member, so it needs
+  neither a same-named entry dimension nor an instance in the specialization
+  context. The named registration and metadata shape must match; native
+  pointer representation, byte order and explicit slot bounds remain checked.
 - Registration is an application stability contract, not an observation that
   arbitrary memory happens to have the same value during compilation. The
   existing deactivate/update/reactivate protocol still applies to updates.
@@ -48,8 +49,27 @@ unchanged. No new wrapper ABI, frontend flag or SDK callback is required.
 ## Missing dependencies and diagnostics
 
 Do not infer a missing TRP dependency from an equal numeric cell instance.
-An untracked period remains rejected; supporting it requires explicit version
-and invalidation dependency wiring, not merely removing an optimizer guard.
+For a validated owning pointer root without a matching entry dimension, reuse
+the ordinary constant-address and lightweight scalar-witness contracts. Real
+argument values may prove an element address without replacing the argument
+in IR. An established scalar free_dim witness may prove a field value, but
+cannot freeze a pointer-valued selection. Unknown runtime indices stay live.
+
+This is compatibility with ordinary folding, not a new registration or SDK
+requirement. Explicitly bounded field reads still use their existing strict
+entry contract. Non-pointer objects and bound-pointer dependencies are not
+changed. The legacy constant-offset field path retains its historical field
+offset authorization; the lightweight path additionally checks pointer layout
+and field width. The owning-root proof, full-map ambiguity checks, stale-base
+and explicit alias bounds remain in effect.
+
+Tests compare ordinary/preserved root reads and direct field reads for fixed,
+real-dimension, runtime and free_dim indices, including explicit-bounds
+negatives. Non-inlined helper coverage records its existing ordinary limits
+separately; it is not a claim of parity for every opaque helper context.
+Executable coverage checks a missing-entry-period root through T1, exactly
+64 sampled calls and profile-guided T2, retaining live call arguments and
+addresses.
 
 The preserved-fold-summary distinguishes marked fields (marked/folded) from
 additional stable pointer replacements (stable_pointers). Root rejections use
