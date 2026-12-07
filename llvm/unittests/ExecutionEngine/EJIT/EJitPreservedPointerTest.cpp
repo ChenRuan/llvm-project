@@ -49,6 +49,7 @@ struct Probe {
   bool BigEndian;
   bool Annotated;
   bool RootAnnotated = false;
+  bool RetainRoot = false;
   alignas(64) std::array<uint8_t, 6 * 10 * 4> Data{};
   void *Pointer = Data.data();
 
@@ -69,6 +70,9 @@ struct Probe {
       S << "@cfg = external global "
         << (Root == RootKind::Array ? "[6 x %Row]" : "ptr")
         << ", !ejit.metadata !0\n";
+    if (RetainRoot)
+      S << "@llvm.used = appending global [1 x ptr] [ptr @probe], "
+           "section \"llvm.metadata\"\n";
     S << "declare void @observe(i8, i16, ptr)\n";
     S << "define i32 @probe(i8 %cell, i16 %slot, ptr %object, i1 %flag) "
          "!ejit.metadata !3 {\nentry:\n"
@@ -342,10 +346,10 @@ TEST(EJitPreservedPointer, AuthorizedRootValuesIncludeNullAndKeepDimensions) {
           ASSERT_FALSE(verifyModule(*M, &errs()));
           auto Bits = pointerBits(cast<ReturnInst>(F.back().getTerminator())
                                       ->getReturnValue());
-          EXPECT_EQ(Bits.has_value(), Marked);
-          EXPECT_EQ(Snapshot.fields.size(), Marked ? 1u : 0u);
+          EXPECT_TRUE(Bits.has_value());
+          EXPECT_EQ(Snapshot.fields.size(), 1u);
           EXPECT_TRUE(Snapshot.complete);
-          if (Marked && Bits)
+          if (Bits)
             EXPECT_EQ(*Bits, reinterpret_cast<uintptr_t>(Slot));
           for (Instruction &I : instructions(F))
             if (auto *Call = dyn_cast<CallBase>(&I)) {
@@ -356,45 +360,57 @@ TEST(EJitPreservedPointer, AuthorizedRootValuesIncludeNullAndKeepDimensions) {
 }
 
 TEST(EJitPreservedPointer, RootValueRequiresRegistrationLifecycleAndSlotBounds) {
-  for (unsigned Case = 0; Case != 7; ++Case) {
-    SCOPED_TRACE(Case);
-    LLVMContext C;
-    auto M = parseValueIR(C, rootValueIR(true, false));
-    ASSERT_TRUE(M);
-    uint32_t Object = 37;
-    void *Slot = &Object;
-    PeriodArrayRegistry R;
-    auto Spec = valueContext();
-    if (Case != 0)
-      R.registerArray("cell", "cfg", &Slot, 0);
-    if (Case == 1)
-      Spec.dimensions.clear();
-    if (Case == 2)
-      ASSERT_TRUE(R.registerPointerPeriodBounds("slot_alias", &Slot, 1));
-    for (Instruction &I : instructions(M->getFunction("value")))
-      if (auto *LI = dyn_cast<LoadInst>(&I)) {
-        if (Case == 3)
-          LI->setVolatile(true);
-        if (Case == 4)
-          LI->setAtomic(AtomicOrdering::Monotonic);
-        if (Case == 5) {
-          IRBuilder<> B(LI);
-          LI->setOperand(0, B.CreateGEP(B.getInt8Ty(), LI->getPointerOperand(),
-                                        B.getInt64(1)));
-        }
+  for (bool Marked : {false, true})
+    for (unsigned Case = 0; Case != 9; ++Case) {
+      SCOPED_TRACE(Case);
+      LLVMContext C;
+      auto M = parseValueIR(C, rootValueIR(Marked, false));
+      ASSERT_TRUE(M);
+      uint32_t Object = 37;
+      void *Slot = &Object;
+      PeriodArrayRegistry R;
+      auto Spec = valueContext();
+      if (Case != 0)
+        R.registerArray(Case >= 7 ? "trp" : "cell", "cfg", &Slot, 0);
+      if (Case >= 7) {
+        auto *Group = cast<MDNode>(M->getGlobalVariable("cfg")
+                                       ->getMetadata(MD_EJIT_METADATA)
+                                       ->getOperand(0));
+        Group->replaceOperandWith(1, MDString::get(C, "trp"));
+        if (Case == 8)
+          Spec.dimensions.push_back({"trp", 1});
       }
-    if (Case == 6)
-      M->setDataLayout("E-p:64:64-i64:64");
-    EJitPreservedFieldPass P(R);
-    P.setPreservedDimensions(Spec);
-    P.initFromModule(*M);
-    FunctionAnalysisManager AM;
-    P.run(*M->getFunction("value"), AM);
-    EXPECT_FALSE(pointerBits(cast<ReturnInst>(M->getFunction("value")->back()
-                                                .getTerminator())
-                                 ->getReturnValue()).has_value());
-    EXPECT_FALSE(verifyModule(*M, &errs()));
-  }
+      if (Case == 1)
+        Spec.dimensions.clear();
+      if (Case == 2)
+        ASSERT_TRUE(R.registerPointerPeriodBounds("slot_alias", &Slot, 1));
+      for (Instruction &I : instructions(M->getFunction("value")))
+        if (auto *LI = dyn_cast<LoadInst>(&I)) {
+          if (Case == 3)
+            LI->setVolatile(true);
+          if (Case == 4)
+            LI->setAtomic(AtomicOrdering::Monotonic);
+          if (Case == 5) {
+            IRBuilder<> B(LI);
+            LI->setOperand(0,
+                           B.CreateGEP(B.getInt8Ty(), LI->getPointerOperand(),
+                                       B.getInt64(1)));
+          }
+        }
+      if (Case == 6)
+        M->setDataLayout("E-p:64:64-i64:64");
+      EJitPreservedFieldPass P(R);
+      P.setPreservedDimensions(Spec);
+      P.initFromModule(*M);
+      FunctionAnalysisManager AM;
+      P.run(*M->getFunction("value"), AM);
+      EXPECT_FALSE(
+          pointerBits(
+              cast<ReturnInst>(M->getFunction("value")->back().getTerminator())
+                  ->getReturnValue())
+              .has_value());
+      EXPECT_FALSE(verifyModule(*M, &errs()));
+    }
 }
 
 TEST(EJitPreservedPointer, FreeDimWitnessCannotFreezePointerSelection) {
@@ -497,13 +513,17 @@ TEST(EJitPreservedPointer, FoldedPointerUpdatesCallerFirstHelperAlias) {
   P.run(*M->getFunction("value"), AM);
   for (Instruction &I : instructions(M->getFunction("value")))
     if (auto *Call = dyn_cast<CallBase>(&I))
-      EXPECT_EQ(pointerBits(Call->getArgOperand(0)),
-                reinterpret_cast<uintptr_t>(&Object));
+      EXPECT_TRUE(isa<LoadInst>(Call->getArgOperand(0)));
   P.run(*M->getFunction("helper"), AM);
   auto *Folded = dyn_cast<ConstantInt>(cast<ReturnInst>(
       M->getFunction("helper")->back().getTerminator())->getReturnValue());
   ASSERT_NE(Folded, nullptr);
   EXPECT_EQ(Folded->getZExtValue(), 37u);
+  P.run(*M->getFunction("value"), AM);
+  for (Instruction &I : instructions(M->getFunction("value")))
+    if (auto *Call = dyn_cast<CallBase>(&I))
+      EXPECT_EQ(pointerBits(Call->getArgOperand(0)),
+                reinterpret_cast<uintptr_t>(&Object));
   EXPECT_FALSE(verifyModule(*M, &errs()));
 }
 
@@ -895,6 +915,57 @@ TEST(EJitPreservedPointer, OwnStaleBoundsCannotBorrowAnAliasProof) {
       }));
 }
 
+TEST(EJitPreservedPointer,
+     RootMaterializationCannotBorrowAliasFieldPermission) {
+  for (bool HelperReturn : {false, true})
+    for (bool MarkRoot : {false, true}) {
+      Probe P(5, RootKind::Pointer, true, false);
+      P.RootAnnotated = MarkRoot;
+      EXPECT_FALSE(P.run(
+          true, 0, CompileTier::PGOUse, ejit::OptimizationLevel::L3,
+          [&](Module &M, PeriodArrayRegistry &R, SpecializationContext &) {
+            auto *GV = M.getGlobalVariable("cfg");
+            auto *MD = GV->getMetadata(MD_EJIT_METADATA);
+            auto *Alias = new GlobalVariable(M, GV->getValueType(), false,
+                                             GlobalValue::ExternalLinkage,
+                                             nullptr, "cfg_alias");
+            Alias->setMetadata(MD_EJIT_METADATA, MD);
+            R.registerArray("cell", "cfg_alias", &P.Pointer, 0);
+            ASSERT_TRUE(
+                R.registerPointerPeriodBounds("cfg_alias", P.Pointer, 120));
+            auto *Layout = cast<MDNode>(MD->getOperand(1));
+            auto *Narrow =
+                MDNode::get(M.getContext(), {Layout->getOperand(0).get(),
+                                             Layout->getOperand(1).get(),
+                                             Layout->getOperand(3).get()});
+            GV->setMetadata(
+                MD_EJIT_METADATA,
+                MDNode::get(M.getContext(), {MD->getOperand(0).get(), Narrow}));
+            if (HelperReturn) {
+              auto *Helper = Function::Create(
+                  FunctionType::get(GV->getValueType(), {}, false),
+                  GlobalValue::InternalLinkage, "root_helper", M);
+              Helper->addFnAttr(Attribute::NoInline);
+              IRBuilder<> H(
+                  BasicBlock::Create(M.getContext(), "entry", Helper));
+              auto *Root = H.CreateLoad(GV->getValueType(), GV);
+              if (MarkRoot)
+                Root->setMetadata(MD_EJIT_PERIOD_CONST,
+                                  MDNode::get(M.getContext(), {}));
+              H.CreateRet(Root);
+              LoadInst *OldRoot = nullptr;
+              for (Instruction &I : instructions(M.getFunction("probe")))
+                if (I.getName() == "root")
+                  OldRoot = cast<LoadInst>(&I);
+              ASSERT_NE(OldRoot, nullptr);
+              IRBuilder<> B(OldRoot);
+              OldRoot->replaceAllUsesWith(B.CreateCall(Helper));
+              OldRoot->eraseFromParent();
+            }
+          }));
+    }
+}
+
 TEST(EJitPreservedPointer, ZeroOffsetFieldRetainsLayoutAuthorization) {
   for (RootKind Root : {RootKind::Pointer, RootKind::Absolute}) {
     Probe P(5, Root, false, false);
@@ -1070,6 +1141,7 @@ TEST(EJitPreservedPointer, Real64SampleT2Comparison) {
       for (bool Preserve : {false, true}) {
         Probe P(5, Root, true, false);
         P.RootAnnotated = MarkRoot;
+        P.RetainRoot = true;
         const unsigned ObjectCell = Root == RootKind::StaticPointer ? 0 : Cell;
         PeriodArrayRegistry R;
         R.registerArray(Root == RootKind::StaticPointer ? "static" : "cell", "cfg",

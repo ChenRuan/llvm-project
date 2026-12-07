@@ -24,12 +24,12 @@
 // The post-specialization cleanup is the real LLVM -O2 function-simplification
 // pipeline (PassBuilder::buildFunctionSimplificationPipeline); only the light
 // cleanupFPM_ and the LowerExpect prefix are hand-added below.
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/VirtualFileSystem.h"
-#include "llvm/Transforms/IPO/Inliner.h"
 #include "llvm/Transforms/EmbeddedJIT/EJitFreeDim.h"
-#include "llvm/ADT/ScopeExit.h"
+#include "llvm/Transforms/IPO/Inliner.h"
 #include "llvm/Transforms/IPO/SCCP.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Instrumentation/InstrProfiling.h"
@@ -45,6 +45,7 @@
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Transforms/Utils/Mem2Reg.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/Transforms/Vectorize/LoopVectorize.h"
 #include "llvm/Transforms/Vectorize/SLPVectorizer.h"
 #include <limits>
@@ -195,7 +196,70 @@ resolveBoundViews(const Module &M, const SpecializationContext &ctx,
   return Views;
 }
 
+// The selected entry is exported and explicitly looked up by ORC. Retention
+// lists are not incoming execution contexts for that entry. Remove only those
+// references, then prune bounded, trivially dead internal caller chains. Keep
+// live calls, address escapes, recursion and retained helpers intact: the
+// preserved pass must still reject a non-closed entry in those cases.
+static void preparePreservedEntryReferences(Module &M, StringRef EntryName) {
+  Function *Root = M.getFunction(EntryName);
+  if (!Root || Root->isDeclaration() || !Root->hasExternalLinkage() ||
+      !hasMDStringEntry(Root->getMetadata(MD_EJIT_METADATA), TAG_EJIT_ENTRY))
+    return;
+
+  removeFromUsedLists(
+      M, [Root](Constant *C) { return C->stripPointerCasts() == Root; });
+  Root->removeDeadConstantUsers();
+  if (Root->use_empty())
+    return;
+
+  // Walk only the entry's incoming instruction users, not unrelated dead
+  // functions or registered objects. Constant/alias escapes stay conservative.
+  SmallVector<Function *, 16> Callers{Root};
+  unsigned RemainingUses = 16384;
+  for (unsigned I = 0; I < Callers.size() && Callers.size() != 128; ++I)
+    for (User *U : Callers[I]->users()) {
+      if (!RemainingUses--)
+        return;
+      auto *Inst = dyn_cast<Instruction>(U);
+      if (!Inst || is_contained(Callers, Inst->getFunction()))
+        continue;
+      Callers.push_back(Inst->getFunction());
+      if (Callers.size() == 128)
+        break;
+    }
+
+  unsigned Removed = 0;
+  for (unsigned Round = 0; Round != 8 && Removed != 128; ++Round) {
+    bool Changed = false;
+    for (Function *&F : reverse(Callers)) {
+      if (!F || F == Root || !F->hasLocalLinkage() || F->hasComdat() ||
+          hasMDStringEntry(F->getMetadata(MD_EJIT_METADATA), TAG_EJIT_ENTRY))
+        continue;
+      F->removeDeadConstantUsers();
+      if (!F->use_empty())
+        continue;
+      F->eraseFromParent();
+      F = nullptr;
+      Changed = true;
+      if (++Removed == 128)
+        break;
+    }
+    Root->removeDeadConstantUsers();
+    if (!Changed || Root->use_empty())
+      break;
+  }
+  EJIT_DIAG_VERBOSE(
+      "preserved entry references func=%s dead_functions=%u closed=%u",
+      Root->getName().str().c_str(), Removed,
+      static_cast<unsigned>(Root->use_empty()));
+}
+
 void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
+  if (preserveDimensions_) {
+    clearAnalyses();
+    preparePreservedEntryReferences(M, ctx.fnName);
+  }
   ctx.foldSnapshot = beginFoldSnapshot(M, ctx);
   auto FinishSnapshot = make_scope_exit([&] {
     if (ctx.foldSnapshot) {
