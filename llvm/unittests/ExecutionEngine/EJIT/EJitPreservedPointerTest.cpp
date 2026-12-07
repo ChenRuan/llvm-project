@@ -359,7 +359,7 @@ TEST(EJitPreservedPointer, AuthorizedRootValuesIncludeNullAndKeepDimensions) {
         }
 }
 
-TEST(EJitPreservedPointer, RootValueRequiresRegistrationLifecycleAndSlotBounds) {
+TEST(EJitPreservedPointer, RootValueRequiresRegistrationAndSlotBounds) {
   for (bool Marked : {false, true})
     for (unsigned Case = 0; Case != 9; ++Case) {
       SCOPED_TRACE(Case);
@@ -404,13 +404,147 @@ TEST(EJitPreservedPointer, RootValueRequiresRegistrationLifecycleAndSlotBounds) 
       P.initFromModule(*M);
       FunctionAnalysisManager AM;
       P.run(*M->getFunction("value"), AM);
-      EXPECT_FALSE(
+      EXPECT_EQ(
           pointerBits(
               cast<ReturnInst>(M->getFunction("value")->back().getTerminator())
                   ->getReturnValue())
-              .has_value());
+              .has_value(), Case == 1 || Case >= 7);
       EXPECT_FALSE(verifyModule(*M, &errs()));
     }
+}
+
+TEST(EJitPreservedPointer, LegacyRootDoesNotRequireEntryPeriodDimension) {
+  for (bool Marked : {false, true})
+    for (bool Preserve : {false, true})
+      for (bool EmptyContext : {false, true})
+        for (auto Level : {ejit::OptimizationLevel::L2,
+                           ejit::OptimizationLevel::L3}) {
+          LLVMContext C;
+          auto M = parseValueIR(C, rootValueIR(Marked, false));
+          ASSERT_TRUE(M);
+          auto *Group = cast<MDNode>(M->getGlobalVariable("cfg")
+                                        ->getMetadata(MD_EJIT_METADATA)
+                                        ->getOperand(0));
+          Group->replaceOperandWith(1, MDString::get(C, "trp"));
+          uint32_t Data[8]{};
+          void *Slot = Data;
+          PeriodArrayRegistry R;
+          R.registerArray("trp", "cfg", &Slot, 0);
+          Function *F = M->getFunction("value");
+          for (Instruction &I : instructions(F))
+            if (auto *Call = dyn_cast<CallBase>(&I)) {
+              IRBuilder<> B(Call);
+              Call->setArgOperand(2, B.CreateGEP(B.getInt32Ty(),
+                  Call->getArgOperand(2), B.CreateZExt(F->getArg(0),
+                                                     B.getInt64Ty())));
+            }
+          auto Spec = valueContext(5);
+          if (EmptyContext)
+            Spec.dimensions.clear();
+          Spec.optLevel = Level;
+          EJitOptimizer O(R, Preserve);
+          O.runPipeline(*M, Spec);
+          ASSERT_FALSE(verifyModule(*M, &errs()));
+          auto Bits = pointerBits(cast<ReturnInst>(F->back().getTerminator())
+                                      ->getReturnValue());
+          ASSERT_TRUE(Bits.has_value()) << "preserved=" << Preserve;
+          EXPECT_EQ(*Bits, reinterpret_cast<uintptr_t>(Slot));
+          for (Instruction &I : instructions(F)) {
+            EXPECT_FALSE(isa<LoadInst>(I));
+            if (auto *Call = dyn_cast<CallBase>(&I)) {
+              EXPECT_EQ(Call->getArgOperand(0) == F->getArg(0),
+                        Preserve || EmptyContext);
+              EXPECT_EQ(isa<Constant>(Call->getArgOperand(2)),
+                        !Preserve && !EmptyContext);
+            }
+          }
+        }
+}
+
+TEST(EJitPreservedPointer, LegacyMissingPeriodFieldContracts) {
+  for (bool Preserve : {false, true})
+    for (bool Helper : {false, true})
+      for (bool Bounds : {false, true})
+        for (unsigned IndexKind = 0; IndexKind != 4; ++IndexKind)
+          for (bool Marked : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << Preserve << ',' << Helper << ',' << Bounds << ','
+                         << IndexKind << ',' << Marked);
+            LLVMContext C;
+            std::string IR = R"(
+              target datalayout = "e-p:64:64-i64:64"
+              @cfg = external global ptr, !ejit.metadata !0
+              declare void @observe(i8, i16, ptr)
+              define i32 @value(i8 %cell, i16 %slot) !ejit.metadata !2 {
+                %root = load ptr, ptr @cfg, align 8
+                %cell64 = zext i8 %cell to i64
+                %phase = urem i16 %slot, 5
+                %slot64 = zext i16 %phase to i64
+            )";
+            StringRef Index = IndexKind == 0 ? "3"
+                               : IndexKind == 1 ? "%cell64" : "%slot64";
+            if (Helper)
+              IR += "  %v = call i32 @helper(ptr %root, i64 " +
+                    Index.str() + ")\n";
+            else
+              IR += "  %p = getelementptr i32, ptr %root, i64 " +
+                    Index.str() + "\n  %v = load i32, ptr %p, align 4" +
+                    (Marked ? ", !ejit.period_const !7\n" : "\n");
+            IR += R"(
+                %live = getelementptr i32, ptr %root, i64 %cell64
+                call void @observe(i8 %cell, i16 %slot, ptr %live)
+                ret i32 %v
+              }
+            )";
+            if (Helper)
+              IR += R"(
+                define internal i32 @helper(ptr %root, i64 %index) noinline {
+                  %p = getelementptr i32, ptr %root, i64 %index
+                  %v = load i32, ptr %p, align 4)" +
+                    std::string(Marked ? ", !ejit.period_const !7\n" : "\n") +
+                    "  ret i32 %v\n}\n";
+            IR += R"(
+              !0 = !{!1, !8}
+              !1 = !{!"ejit_group_indexed", !"trp", i32 0}
+              !2 = !{!3, !4)" + std::string(IndexKind == 3 ? ", !5" : "") + R"(}
+              !3 = !{!"ejit_entry"}
+              !4 = !{!"ejit_dim", !"cell", i32 0}
+              !5 = !{!"ejit_free_dim", !"", i32 1}
+              !7 = !{}
+              !8 = !{!"ejit_pointer_layout", i64 4)";
+            IR += Marked ? ", !9}\n!9 = !{i64 0, i64 4}\n" : "}\n";
+            auto M = parseValueIR(C, IR);
+            ASSERT_TRUE(M) << IR;
+            uint32_t Data[8] = {7, 8, 9, 10, 11, 12, 13, 14};
+            if (IndexKind == 3)
+              std::fill(std::begin(Data), std::end(Data), 17u);
+            void *Slot = Data;
+            PeriodArrayRegistry R;
+            R.registerArray("trp", "cfg", &Slot, 0);
+            if (Bounds)
+              ASSERT_TRUE(R.registerPointerPeriodBounds("cfg", Data,
+                                                       sizeof(Data)));
+            EJitOptimizer O(R, Preserve);
+            O.runPipeline(*M, valueContext(5));
+            ASSERT_FALSE(verifyModule(*M, &errs()));
+            Function *F = M->getFunction("value");
+            auto *Result = dyn_cast<ConstantInt>(
+                cast<ReturnInst>(F->back().getTerminator())->getReturnValue());
+            // Legacy does not fold this non-inlined helper fixture. Preserved
+            // closure facts also support its fixed/real argument addresses.
+            const bool Expected = Marked && !Bounds &&
+                (Helper ? Preserve && IndexKind < 2 : IndexKind != 2);
+            EXPECT_EQ(Result != nullptr, Expected);
+            if (Result)
+              EXPECT_EQ(Result->getZExtValue(),
+                        IndexKind == 0 ? 10u : IndexKind == 1 ? 12u : 17u);
+            for (Instruction &I : instructions(F))
+              if (auto *Call = dyn_cast<CallBase>(&I))
+                if (Call->getCalledFunction()->getName() == "observe") {
+                  EXPECT_EQ(Call->getArgOperand(0) == F->getArg(0), Preserve);
+                  EXPECT_EQ(isa<Constant>(Call->getArgOperand(2)), !Preserve);
+                }
+          }
 }
 
 TEST(EJitPreservedPointer, FreeDimWitnessCannotFreezePointerSelection) {
@@ -446,6 +580,85 @@ TEST(EJitPreservedPointer, FreeDimWitnessCannotFreezePointerSelection) {
   EXPECT_FALSE(pointerBits(cast<ReturnInst>(M->getFunction("value")->back()
                                               .getTerminator())
                                ->getReturnValue()).has_value());
+}
+
+TEST(EJitPreservedPointer, MissingEntryPeriodCannotFreezeFreeDimPointer) {
+  for (bool ActualIndex : {false, true}) {
+    LLVMContext C;
+    auto M = parseValueIR(C, R"(
+      target datalayout = "e-p:64:64"
+      @cfg = external global ptr, !ejit.metadata !0
+      define ptr @value(i8 %cell, i16 %slot) !ejit.metadata !2 {
+        %root = load ptr, ptr @cfg
+        %idx = and i16 %slot, 1
+        %wide = zext i16 %idx to i64
+        %addr = getelementptr ptr, ptr %root, i64 %wide
+        %p = load ptr, ptr %addr, !ejit.period_const !7
+        ret ptr %p
+      }
+      !0 = !{!1, !8}
+      !1 = !{!"ejit_group_indexed", !"trp", i32 0}
+      !2 = !{!3, !4, !5}
+      !3 = !{!"ejit_entry"}
+      !4 = !{!"ejit_dim", !"cell", i32 0}
+      !5 = !{!"ejit_free_dim", !"", i32 1}
+      !7 = !{}
+      !8 = !{!"ejit_pointer_layout", i64 8, !9}
+      !9 = !{i64 0, i64 8}
+    )");
+    ASSERT_TRUE(M);
+    uint32_t Objects[2] = {37, 59};
+    void *Pointers[2] = {&Objects[0], &Objects[1]};
+    void *Slot = Pointers;
+    PeriodArrayRegistry R;
+    R.registerArray("trp", "cfg", &Slot, 0);
+    Function *F = M->getFunction("value");
+    if (ActualIndex)
+      for (Instruction &I : instructions(F))
+        if (I.getName() == "addr") {
+          IRBuilder<> B(&I);
+          I.setOperand(1, B.CreateZExt(F->getArg(0), B.getInt64Ty()));
+        }
+    EJitOptimizer O(R, true);
+    O.runPipeline(*M, valueContext(1));
+    ASSERT_FALSE(verifyModule(*M, &errs()));
+    auto Bits = pointerBits(cast<ReturnInst>(F->back().getTerminator())
+                                ->getReturnValue());
+    EXPECT_EQ(Bits.has_value(), ActualIndex);
+    if (Bits)
+      EXPECT_EQ(*Bits, reinterpret_cast<uintptr_t>(&Objects[1]));
+  }
+}
+
+TEST(EJitPreservedPointer, MissingEntryPeriodRetainsRootValidation) {
+  for (unsigned Case = 0; Case != 6; ++Case) {
+    SCOPED_TRACE(Case);
+    Probe P(5, RootKind::Pointer, false, false);
+    EXPECT_FALSE(P.run(
+        true, 5, CompileTier::PGOUse, ejit::OptimizationLevel::L3,
+        [&](Module &M, PeriodArrayRegistry &R, SpecializationContext &) {
+          auto &C = M.getContext();
+          auto *GV = M.getGlobalVariable("cfg");
+          auto *Layout = GV->getMetadata(MD_EJIT_METADATA)->getOperand(1).get();
+          GV->setName("legacy_cfg");
+          R.registerArray(Case == 2 ? "wrong" : "trp", "legacy_cfg",
+                          &P.Pointer, Case == 3 ? 6 : 0);
+          SmallVector<Metadata *, 3> TagOps{
+              MDString::get(C, "ejit_group_indexed"), MDString::get(C, "trp")};
+          if (Case != 4)
+            TagOps.push_back(ConstantAsMetadata::get(
+                ConstantInt::get(Type::getInt32Ty(C), 0)));
+          auto *Tag = MDNode::get(C, TagOps);
+          SmallVector<Metadata *, 3> Groups{Tag, Layout};
+          if (Case == 1)
+            Groups.push_back(Tag);
+          GV->setMetadata(MD_EJIT_METADATA, MDNode::get(C, Groups));
+          if (Case == 0)
+            M.setDataLayout("E-p:64:64-i64:64");
+          if (Case == 5)
+            ASSERT_TRUE(R.registerPointerPeriodBounds("slot_alias", &P.Pointer, 1));
+        }));
+  }
 }
 
 TEST(EJitPreservedPointer, MalformedPointerSlotRegistrationStaysLive) {
@@ -918,8 +1131,9 @@ TEST(EJitPreservedPointer, OwnStaleBoundsCannotBorrowAnAliasProof) {
 TEST(EJitPreservedPointer,
      RootMaterializationCannotBorrowAliasFieldPermission) {
   for (bool HelperReturn : {false, true})
+    for (bool MissingEntryPeriod : {false, true})
     for (bool MarkRoot : {false, true}) {
-      Probe P(5, RootKind::Pointer, true, false);
+      Probe P(5, RootKind::Pointer, !MissingEntryPeriod, false);
       P.RootAnnotated = MarkRoot;
       EXPECT_FALSE(P.run(
           true, 0, CompileTier::PGOUse, ejit::OptimizationLevel::L3,
@@ -941,6 +1155,17 @@ TEST(EJitPreservedPointer,
             GV->setMetadata(
                 MD_EJIT_METADATA,
                 MDNode::get(M.getContext(), {MD->getOperand(0).get(), Narrow}));
+            if (MissingEntryPeriod) {
+              GV->setName("legacy_cfg");
+              R.registerArray("trp", "legacy_cfg", &P.Pointer, 0);
+              auto *Tag = MDNode::get(M.getContext(), {
+                  MDString::get(M.getContext(), "ejit_group_indexed"),
+                  MDString::get(M.getContext(), "trp"),
+                  ConstantAsMetadata::get(ConstantInt::get(
+                      Type::getInt32Ty(M.getContext()), 0))});
+              GV->setMetadata(MD_EJIT_METADATA,
+                              MDNode::get(M.getContext(), {Tag, Narrow}));
+            }
             if (HelperReturn) {
               auto *Helper = Function::Create(
                   FunctionType::get(GV->getValueType(), {}, false),
@@ -1138,18 +1363,25 @@ TEST(EJitPreservedPointer, Real64SampleT2Comparison) {
                         RootKind::StaticPointer, RootKind::FlattenedPointer})
     for (unsigned Cell : {0u, 5u})
       for (bool MarkRoot : {false, true})
+      for (bool MissingEntryPeriod : {false, true})
       for (bool Preserve : {false, true}) {
+        if (MissingEntryPeriod && Root != RootKind::Pointer)
+          continue;
+        SCOPED_TRACE(::testing::Message() << unsigned(Root) << ',' << Cell
+                     << ',' << MarkRoot << ',' << MissingEntryPeriod
+                     << ',' << Preserve);
         Probe P(5, Root, true, false);
         P.RootAnnotated = MarkRoot;
         P.RetainRoot = true;
         const unsigned ObjectCell = Root == RootKind::StaticPointer ? 0 : Cell;
         PeriodArrayRegistry R;
-        R.registerArray(Root == RootKind::StaticPointer ? "static" : "cell", "cfg",
+        R.registerArray(MissingEntryPeriod ? "trp" :
+                        Root == RootKind::StaticPointer ? "static" : "cell", "cfg",
                         Root == RootKind::Array
                             ? static_cast<void *>(P.Data.data())
                             : static_cast<void *>(&P.Pointer),
                         Root == RootKind::Array ? 6 : 0);
-        if (Root != RootKind::Array)
+        if (Root != RootKind::Array && !MissingEntryPeriod)
           ASSERT_TRUE(
               R.registerPointerPeriodBounds("cfg", P.Pointer, 6 * 5 * 4));
         auto JOrErr = orc::LLJITBuilder().create();
@@ -1223,6 +1455,12 @@ TEST(EJitPreservedPointer, Real64SampleT2Comparison) {
           SMDiagnostic Error;
           auto M = parseAssemblyString(P.ir(), Error, *C);
           EXPECT_NE(M, nullptr);
+          if (MissingEntryPeriod) {
+            auto *Group = cast<MDNode>(M->getGlobalVariable("cfg")
+                                          ->getMetadata(MD_EJIT_METADATA)
+                                          ->getOperand(0));
+            Group->replaceOperandWith(1, MDString::get(*C, "trp"));
+          }
           M->setDataLayout(J->getDataLayout());
           M->setTargetTriple(J->getTargetTriple());
           return orc::ThreadSafeModule(std::move(M), std::move(C));

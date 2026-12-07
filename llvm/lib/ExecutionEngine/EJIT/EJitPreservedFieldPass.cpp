@@ -509,13 +509,20 @@ EJitPreservedFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
     }
     if (!Eligible.count(GV)) {
       auto It = gvPeriodMap_.find(GV);
-      if (It != gvPeriodMap_.end() && !preservedGlobalInstance(*GV, It->second))
-        return Reject("missing-lifecycle-dependency");
-      if (It != gvPeriodMap_.end() &&
-          !hasAbsoluteAddressContract(*Root, It->second.periodName))
-        return Reject("missing-entry-period-contract");
-      return Reject(Eligible.empty() ? EligibilityReason
-                                     : "pointer-root-ineligible");
+      const bool LegacyRoot = It != gvPeriodMap_.end() &&
+          (!preservedGlobalInstance(*GV, It->second) ||
+           !hasAbsoluteAddressContract(*Root, It->second.periodName));
+      if (!LegacyRoot)
+        return Reject(Eligible.empty() ? EligibilityReason
+                                       : "pointer-root-ineligible");
+      // Validate the exact registered slot before using the ordinary pointer
+      // contract. This does not manufacture a missing member index or permit
+      // another registration to authorize the owning root's field.
+      if (!tryReplacePreservedLoadImpl(const_cast<LoadInst *>(Pointer), DL,
+                                       preservedArgs_, Depth + 1))
+        return nullptr;
+      Eligible.insert({GV, It->second});
+      Witness.legacyPointerRoot = GV;
     }
     const auto &Info = Eligible.find(GV)->second;
     void *Slot = Info.isArray
@@ -717,12 +724,6 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoadImpl(
         !isPeriodConstLoad(LI, periodConstFieldMap_, DL, Assumed))
       return Reject("gv-authorization-fallback-miss");
     const GVPeriodInfo &Info = It->second;
-    auto Instance = preservedGlobalInstance(*GV, Info);
-    if (!Instance)
-      return Reject("missing-lifecycle-dependency");
-    Function *Entry = LI->getModule()->getFunction(boundRootFunction_);
-    if (!Entry || !hasAbsoluteAddressContract(*Entry, Info.periodName))
-      return Reject("missing-entry-period-contract");
     unsigned PeriodTags = 0;
     bool ValidShape = true;
     for (const MDOperand &Op : GV->getMetadata(MD_EJIT_METADATA)->operands())
@@ -745,6 +746,8 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoadImpl(
     if (GV->getValueType()->isPointerTy()) {
       // A registered period pointer is a stable root, as in ordinary
       // specialization. This authorizes its slot, not arbitrary pointee data.
+      if (Info.periodName == kEJitStaticPeriod && !isStaticPeriodRoot(*GV, Info))
+        return Reject("registration-shape-mismatch");
       if (!Ty->isPointerTy() || Offset ||
           GV->getValueType()->getPointerAddressSpace() != 0)
         return Reject("unsupported-pointer-slot-access");
@@ -756,8 +759,6 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoadImpl(
           return Reject("registration-shape-mismatch");
         Slot = Registered->baseAddr;
       } else {
-        if (*Instance != 0)
-          return Reject("untracked-static-instance");
         Slot = registry_.getStaticVarAddr(GV->getName().str());
       }
       if (!Slot)
@@ -779,6 +780,12 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoadImpl(
       return readPreservedConstant(static_cast<const uint8_t *>(Slot), Bytes,
                                    0, Ty, DL);
     }
+    auto Instance = preservedGlobalInstance(*GV, Info);
+    if (!Instance)
+      return Reject("missing-lifecycle-dependency");
+    Function *Entry = LI->getModule()->getFunction(boundRootFunction_);
+    if (!Entry || !hasAbsoluteAddressContract(*Entry, Info.periodName))
+      return Reject("missing-entry-period-contract");
     TypeSize Extent = DL.getTypeAllocSize(GV->getValueType());
     if (Extent.isScalable() || Extent.getFixedValue() > INT64_MAX)
       return Reject("unsupported-object-extent");

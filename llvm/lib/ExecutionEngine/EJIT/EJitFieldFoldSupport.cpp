@@ -1684,6 +1684,7 @@ const uint8_t *findPeriodAbsoluteAddress(
       // and the old absolute-address fold are also used through non-inlined
       // helpers. The lightweight witness path shares that lifecycle contract;
       // it does not invent a new entry metadata requirement for such helpers.
+      const bool LegacyRoot = Witness && Witness->legacyPointerRoot == GV;
       if (DL.getPointerSize(0) != sizeof(void *))
         continue;
       void *PointerSlot = resolveBase(GV, Info, reg);
@@ -1722,7 +1723,7 @@ const uint8_t *findPeriodAbsoluteAddress(
       const bool Explicit = reg.getPointerPeriodBounds(Name);
       // Preserve existing constant-address matches before consulting discovery.
       // Explicit bounds always select strict checking, including on failure.
-      if (!Witness && !Explicit && !UsedAssumption && PointeeBase &&
+      if ((!Witness || LegacyRoot) && !Explicit && !UsedAssumption && PointeeBase &&
           Target >= PointeeBase) {
         const uint64_t FieldOffset = Target - PointeeBase;
         auto FieldIt = periodConstFieldMap.find(GV);
@@ -1744,7 +1745,10 @@ const uint8_t *findPeriodAbsoluteAddress(
         if (Bounds)
           StrictBases.push_back(reinterpret_cast<uintptr_t>(Bounds->base));
       }
-      if (Witness) {
+      // A registered pointer slot selects no member. For the owning root's
+      // legacy path, keep ordinary constant/lightweight witness semantics
+      // instead of inventing an entry dimension for the object's period.
+      if (Witness && !LegacyRoot) {
         bool Present = false;
         auto Layout = getPointerFieldLayout(*GV, Present);
         auto Instance = llvm::find_if(Witness->instances, [&](const auto &I) {

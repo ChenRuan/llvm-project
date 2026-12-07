@@ -19,6 +19,7 @@ struct PreservedPointerWitness {
   const DenseMap<const Value *, const Value *> *pointerInputs = nullptr;
   const char **rejection = nullptr;
   const Function *entry = nullptr;
+  const GlobalVariable *legacyPointerRoot = nullptr;
 };
 
 inline constexpr unsigned kMaxPhiWitnesses = 16;
