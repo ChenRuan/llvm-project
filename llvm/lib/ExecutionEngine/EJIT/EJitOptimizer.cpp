@@ -1072,4 +1072,22 @@ void EJitOptimizer::runOptimizationPipeline(
           M.getTargetTriple().isAArch64())
         vectorFPM_.run(F, FAM_);
     }
+  if (preserveDimensions_) {
+    SmallVector<EJitLocalWitnessPeriod, 4> LocalPeriods;
+    for (const auto &Dim : ctx.dimensions)
+      LocalPeriods.push_back({Dim.periodName, Dim.cellIdx});
+    EJitPreservedFieldPass FinalRoots(registry_, BoundViews, ctx.fnName,
+                                      LocalPeriods);
+    FinalRoots.setPreservedDimensions(ctx);
+    FinalRoots.valueCapture = ctx.foldSnapshot.get();
+    FinalRoots.initFromModule(M);
+    // No EJIT field folding after this point: an absolute root must not let a
+    // rejected field borrow another registration's authorization.
+    if (FinalRoots.materializeStablePointerRoots(M)) {
+      clearAnalyses();
+      for (Function &F : M)
+        if (!F.isDeclaration())
+          cleanupFPM_.run(F, FAM_);
+    }
+  }
 }

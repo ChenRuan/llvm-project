@@ -312,6 +312,13 @@ getPreservedOffset(const Value *Ptr, const DataLayout &DL,
       Ptr = Input->second;
       continue;
     }
+    if (const auto *Phi = dyn_cast<PHINode>(Ptr)) {
+      auto Selected = Assumed.phiInputs.find(Phi);
+      if (Selected == Assumed.phiInputs.end())
+        return std::nullopt;
+      Ptr = Selected->second;
+      continue;
+    }
     if (isa<GlobalVariable>(Ptr) || isa<Argument>(Ptr))
       return std::make_pair(Ptr, Total.getZExtValue());
     if (const auto *Cast = dyn_cast<BitCastOperator>(Ptr)) {
@@ -432,6 +439,13 @@ EJitPreservedFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
       Base = Input->second;
       continue;
     }
+    if (const auto *Phi = dyn_cast<PHINode>(Base)) {
+      auto Selected = Assumed.phiInputs.find(Phi);
+      if (Selected == Assumed.phiInputs.end())
+        return Reject("unresolved-pointer-phi");
+      Base = Selected->second;
+      continue;
+    }
     if (const auto *GEP = dyn_cast<GEPOperator>(Base))
       Base = GEP->getPointerOperand();
     else if (const auto *Cast = dyn_cast<BitCastOperator>(Base))
@@ -461,7 +475,13 @@ EJitPreservedFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
     const bool HostLittle = *reinterpret_cast<const uint8_t *>(&One) != 0;
     if (DL.isLittleEndian() != HostLittle)
       return Reject("witness-endian-mismatch");
-    const auto *GV = dyn_cast<GlobalVariable>(Pointer->getPointerOperand());
+    EJitFreeDimAssumptions SlotFacts = preservedArgs_;
+    SlotFacts.phiInputs = Assumed.phiInputs;
+    auto SlotAddress = getPreservedOffset(Pointer->getPointerOperand(), DL,
+                                          SlotFacts, preservedPointerInputs_);
+    const auto *GV = SlotAddress && !SlotAddress->second
+                         ? dyn_cast<GlobalVariable>(SlotAddress->first)
+                         : nullptr;
     if (!Pointer->isSimple() || !Pointer->getType()->isPointerTy() ||
         Pointer->getType()->getPointerAddressSpace() != 0)
       return Reject("unsupported-pointer-load");
@@ -682,7 +702,6 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoadImpl(
       LI->isAtomic())
     return nullptr;
   const bool Authorized = isAuthorizedPreservedLoad(LI, DL, Assumed);
-  const bool RegisteredRoot = isRegisteredPointerRootLoad(LI);
   Type *Ty = LI->getType();
   if (const char *Reason = preservedTypeRejection(Ty, DL))
     return Reject(Reason);
@@ -700,13 +719,17 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoadImpl(
   }
   // A missing load tag can be recovered only from the registered pointer
   // field layout, with the same member, lifetime, width and bounds checks.
+  auto Address =
+      getPreservedOffset(LI->getPointerOperand(), DL, *AddressFacts,
+                         preservedPointerInputs_);
+  const auto *RootGV = Address && !Address->second
+                           ? dyn_cast<GlobalVariable>(Address->first) : nullptr;
+  const bool RegisteredRoot = Ty->isPointerTy() && RootGV &&
+      RootGV->getValueType() == Ty && gvPeriodMap_.count(RootGV);
   if (!Authorized && !RegisteredRoot)
     return Ty->isPointerTy()
                ? tryReplacePreservedPointerLoad(LI, DL, *AddressFacts, Depth)
                : nullptr;
-  auto Address =
-      getPreservedOffset(LI->getPointerOperand(), DL, *AddressFacts,
-                         preservedPointerInputs_);
   if (!Address) {
     if (Constant *C = tryReplacePreservedPointerLoad(LI, DL, *AddressFacts, Depth))
       return C;
@@ -892,7 +915,7 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoad(LoadInst *LI,
   SmallVector<const PHINode *, 4> Phis;
   unsigned Count = 1;
   if (!collectPhiWitnesses(LI->getPointerOperand(), Active, Visited, Phis,
-                           Count) || Phis.empty())
+                           Count, 0, true) || Phis.empty())
     return nullptr;
 
   // Only real dimension facts can make an edge unreachable. A free-dim
@@ -964,6 +987,29 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoad(LoadInst *LI,
     Common = C;
   }
   return Common;
+}
+
+bool EJitPreservedFieldPass::materializeStablePointerRoots(Module &M) {
+  assert(mapsBuilt_ && "initFromModule must precede root materialization");
+  const DataLayout &DL = M.getDataLayout();
+  SmallVector<std::pair<LoadInst *, Constant *>, 16> Roots;
+  // Resolve the entire closed module before RAUW can change helper mappings.
+  for (Function &F : M)
+    for (BasicBlock &BB : F)
+      for (Instruction &I : BB)
+        if (auto *LI = dyn_cast<LoadInst>(&I))
+          if (isRegisteredPointerRootLoad(LI))
+            if (Constant *C = tryReplacePreservedLoad(LI, DL))
+              Roots.emplace_back(LI, C);
+  for (auto [LI, C] : Roots) {
+    recordValueReplacement(LI, C, true, DL, &preservedLoadArgs_);
+    LI->replaceAllUsesWith(C);
+    LI->eraseFromParent();
+  }
+  if (!Roots.empty())
+    EJIT_DIAG_VERBOSE("preserved-root-finalize entry=%s stable_pointers=%zu",
+                      boundRootFunction_.c_str(), Roots.size());
+  return !Roots.empty();
 }
 
 PreservedAnalyses

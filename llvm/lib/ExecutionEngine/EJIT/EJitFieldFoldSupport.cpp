@@ -977,6 +977,7 @@ struct AbsoluteGEPChain {
 
 static std::optional<AbsoluteGEPChain>
 collectAbsoluteGEPChain(const Value *Ptr, const DataLayout &DL,
+                        const EJitFreeDimAssumptions &Assumed,
                         const PreservedPointerWitness *Witness = nullptr) {
   constexpr unsigned HostPointerBits = sizeof(uintptr_t) * 8;
   if (!Ptr || !Ptr->getType()->isPointerTy() ||
@@ -989,7 +990,9 @@ collectAbsoluteGEPChain(const Value *Ptr, const DataLayout &DL,
   const Value *V = Ptr;
   unsigned Steps = 0;
   while (V) {
-    if (Witness && ++Steps > 32)
+    if ((Witness || !Assumed.phiInputs.empty()) && ++Steps > 32)
+      return std::nullopt;
+    if (!Assumed.phiInputs.empty() && hasIntermediateAddressSpaceCast(V))
       return std::nullopt;
     if (Witness && Witness->pointerInputs) {
       auto It = Witness->pointerInputs->find(V);
@@ -1003,6 +1006,13 @@ collectAbsoluteGEPChain(const Value *Ptr, const DataLayout &DL,
         V = Cast->getOperand(0);
     } else {
       V = V->stripPointerCasts();
+    }
+    if (const auto *Phi = dyn_cast<PHINode>(V)) {
+      auto Selected = Assumed.phiInputs.find(Phi);
+      if (Selected == Assumed.phiInputs.end())
+        return std::nullopt;
+      V = Selected->second;
+      continue;
     }
     auto *GEP = dyn_cast<GEPOperator>(V);
     if (!GEP)
@@ -1036,7 +1046,7 @@ getAbsoluteTarget(const Value *Ptr, const DataLayout &DL,
                   bool *UsedAssumption,
                   const PreservedPointerWitness *Witness) {
   constexpr unsigned HostPointerBits = sizeof(uintptr_t) * 8;
-  auto Chain = collectAbsoluteGEPChain(Ptr, DL, Witness);
+  auto Chain = collectAbsoluteGEPChain(Ptr, DL, Assumed, Witness);
   if (!Chain)
     return std::nullopt;
 
@@ -1156,7 +1166,7 @@ absoluteGEPChainFitsObject(const Value *Ptr, const DataLayout &DL,
                            const EJitFreeDimAssumptions &Assumed,
                            uintptr_t ObjectBase, uint64_t ObjectSize,
                            const PreservedPointerWitness *Witness) {
-  auto Chain = collectAbsoluteGEPChain(Ptr, DL, Witness);
+  auto Chain = collectAbsoluteGEPChain(Ptr, DL, Assumed, Witness);
   if (!Chain)
     return false;
 
@@ -1565,7 +1575,8 @@ static const char *checkLightweightPointerWitness(
   if (Target < Base)
     return "witness-before-pointer-base";
   const uint64_t Relative = Target - Base;
-  auto Chain = collectAbsoluteGEPChain(LI->getPointerOperand(), DL, Witness);
+  auto Chain = collectAbsoluteGEPChain(LI->getPointerOperand(), DL, Assumed,
+                                       Witness);
   if (!Chain || (Chain->LeafToRoot.empty() && !Witness))
     return "invalid-gep-witness";
   bool Present = false;
@@ -1767,7 +1778,8 @@ const uint8_t *findPeriodAbsoluteAddress(
         if ((Target - PointeeBase) / Layout->Stride !=
             (Static ? 0 : Instance->second)) {
           auto Chain =
-              collectAbsoluteGEPChain(LI->getPointerOperand(), DL, Witness);
+              collectAbsoluteGEPChain(LI->getPointerOperand(), DL, Assumed,
+                                      Witness);
           if (Static || !Chain ||
               !matchesFlattenedPreservedRow(*Chain, Info.periodName,
                                             PointeeBase, Target, Layout->Stride,
@@ -2220,12 +2232,21 @@ bool collectPhiWitnesses(
     const Value *V, SmallPtrSetImpl<const Value *> &Active,
     SmallPtrSetImpl<const Value *> &Visited,
     SmallVectorImpl<const PHINode *> &Phis, unsigned &Witnesses,
-    unsigned Depth) {
+    unsigned Depth, bool AllowPointerPhis) {
   if (Depth > kMaxAssumedEvalDepth)
     return false;
   // A local free-dim call is a value boundary. In particular, do not inspect
   // its initializer and accidentally authorize an unmarked sibling input.
-  if (isa<Constant, Argument, LoadInst, CallBase>(V))
+  // InstCombine may sink branch-local pointer loads below a PHI of their
+  // registered slots. Follow only simple pointer loads to retain that witness;
+  // scalar loads and local free-dim calls remain value boundaries.
+  if (const auto *LI = dyn_cast<LoadInst>(V)) {
+    if (AllowPointerPhis && LI->isSimple() && LI->getType()->isPointerTy())
+      return collectPhiWitnesses(LI->getPointerOperand(), Active, Visited, Phis,
+                                 Witnesses, Depth + 1, AllowPointerPhis);
+    return true;
+  }
+  if (isa<Constant, Argument, CallBase>(V))
     return true;
   if (Visited.contains(V))
     return true;
@@ -2237,7 +2258,8 @@ bool collectPhiWitnesses(
     return false;
   if (const auto *PN = dyn_cast<PHINode>(I)) {
     unsigned Count = PN->getNumIncomingValues();
-    if (!PN->getType()->isIntegerTy() || !Count ||
+    if ((!PN->getType()->isIntegerTy() &&
+         !(AllowPointerPhis && PN->getType()->isPointerTy())) || !Count ||
         Count > kMaxPhiWitnesses / Witnesses)
       return false;
     // A backedge operand belongs to the previous iteration, not the current
@@ -2250,7 +2272,7 @@ bool collectPhiWitnesses(
   }
   for (const Use &Op : I->operands())
     if (!collectPhiWitnesses(Op.get(), Active, Visited, Phis, Witnesses,
-                             Depth + 1))
+                             Depth + 1, AllowPointerPhis))
       return false;
   Active.erase(V);
   Visited.insert(V);

@@ -34,8 +34,35 @@ Follow proven closed helper aliases; defer pointer escapes, opaque helper
 contexts and exhausted use-graph budgets. A stale owning pointee descriptor
 cannot be rescued by another registration with a different base.
 
-This can deliberately retain a root load when a derived field is still
-unresolved. It is not evidence that all fields below that root failed.
+After the last field-folding round, a terminal root-only phase materializes
+validated registered pointer slots even if a derived field remains dynamic.
+It records the replacement in the value snapshot (and the representative
+stack's frozen identity), then runs ordinary LLVM cleanup only. No EJIT field
+witness evaluation may follow this phase: root provenance is no longer
+available. Live indices, pointee reads and escaping instance addresses are
+not replaced with representative values. T1 instrumentation is unchanged;
+this terminal phase runs for Baseline and profile-use T2.
+
+## Pointer PHI witnesses
+
+Preserved folding accepts bounded acyclic pointer PHIs as address witnesses,
+alongside integer PHIs. Each reachable predecessor retains its own registered
+root, field authorization, readable extent and alignment proof. PHIs in the
+same block select the same predecessor, including correlated pointer/offset
+pairs. The field folds only if all authorized alternatives produce the same
+constant. This includes InstCombine's equivalent form that sinks the pointer
+load below a PHI of registered slots. Only simple pointer loads are traversed;
+ordinary scalar loads remain value boundaries, and pointer-slot selection uses
+real dimension facts rather than scalar free_dim witnesses.
+Different values, missing registration, stale/short/null roots,
+ambiguous registrations, loop-carried PHIs and exhausted budgets remain
+unfolded. The ordinary specialization PHI policy is unchanged.
+
+The v14-shaped static object reads at byte offsets 5 (i8) and 95 (i16,
+align 1) already fold in the existing pipeline, including dependent branch
+cleanup, in both modes and byte orders. Those shapes alone do not reproduce
+the two reported zero-fold product entries. Their entry context, metadata,
+registration and rejection reason are still needed to identify that cause.
 
 ## Entry references
 
@@ -76,6 +103,8 @@ additional stable pointer replacements (stable_pointers). Root rejections use
 root_ prefixed reasons, including unresolved-derived-access, without counting
 them again as failed may_const sites. Missing dependency, missing entry period
 contract, stale root and child authorization failures remain distinguishable.
+The terminal phase reports preserved-root-finalize with stable_pointers;
+earlier unresolved-derived-access counts are intermediate, not final IR counts.
 
 Native tests and big-endian object checks are not product board acceptance
 and do not quantify recovered performance.

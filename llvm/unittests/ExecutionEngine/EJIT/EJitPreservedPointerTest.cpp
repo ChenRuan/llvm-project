@@ -21,6 +21,7 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/TargetSelect.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "gtest/gtest.h"
 #include <array>
 #include <sstream>
@@ -50,6 +51,7 @@ struct Probe {
   bool Annotated;
   bool RootAnnotated = false;
   bool RetainRoot = false;
+  bool FreeSlot = true;
   alignas(64) std::array<uint8_t, 6 * 10 * 4> Data{};
   void *Pointer = Data.data();
 
@@ -124,7 +126,9 @@ struct Probe {
       << (Root == RootKind::StaticPointer ? "static" : "cell") << "\", i32 "
       << (Root == RootKind::Array ? 6 : 0)
       << "}\n"
-         "!3 = !{!4, !5, !6";
+         "!3 = !{!4, !5";
+    if (FreeSlot)
+      S << ", !6";
     if (Root == RootKind::Bound)
       S << ", !9";
     S << "}\n!4 = !{!\"ejit_entry\"}\n"
@@ -1344,6 +1348,380 @@ TEST(EJitPreservedPointer, DisjointBoundedRegistrationDoesNotBlockFolding) {
     }
 }
 
+TEST(EJitPreservedPointer, FinalStableRootKeepsUnresolvedFieldDynamic) {
+  for (auto Tier : {CompileTier::Baseline, CompileTier::PGOUse})
+    for (bool Registered : {false, true}) {
+      LLVMContext C;
+      auto M = parseValueIR(C, R"(
+        target datalayout = "e-p:64:64-i64:64"
+        @cfg = external global ptr, !ejit.metadata !0
+        declare void @observe(i8, i16, ptr)
+        define i32 @value(i8 %cell, i16 %slot) !ejit.metadata !2 {
+          %root = load ptr, ptr @cfg, !ejit.period_const !7
+          %idx = and i16 %slot, 7
+          %wide = zext i16 %idx to i64
+          %p = getelementptr inbounds i32, ptr %root, i64 %wide
+          %v = load i32, ptr %p, !ejit.period_const !7
+          call void @observe(i8 %cell, i16 %slot, ptr %p)
+          ret i32 %v
+        }
+        !0 = !{!1, !8}
+        !1 = !{!"ejit_group_indexed", !"cell", i32 0}
+        !2 = !{!3, !4}
+        !3 = !{!"ejit_entry"}
+        !4 = !{!"ejit_dim", !"cell", i32 0}
+        !7 = !{}
+        !8 = !{!"ejit_pointer_layout", i64 32, !9}
+        !9 = !{i64 0, i64 32}
+      )");
+      ASSERT_TRUE(M);
+      uint32_t Data[8] = {1, 3, 5, 7, 9, 11, 13, 15};
+      void *Slot = Data;
+      PeriodArrayRegistry R;
+      if (Registered) {
+        R.registerArray("cell", "cfg", &Slot, 0);
+        ASSERT_TRUE(R.registerPointerPeriodBounds("cfg", Slot, sizeof(Data)));
+      }
+      auto Spec = valueContext(5);
+      Spec.tier = Tier;
+      EJitOptimizer O(R, true);
+      O.runPipeline(*M, Spec);
+      ASSERT_FALSE(verifyModule(*M, &errs()));
+      unsigned Roots = 0, Fields = 0;
+      for (Instruction &I : instructions(M->getFunction("value"))) {
+        if (auto *LI = dyn_cast<LoadInst>(&I)) {
+          Roots += LI->getType()->isPointerTy();
+          Fields += LI->getType()->isIntegerTy(32);
+        }
+        if (auto *Call = dyn_cast<CallBase>(&I)) {
+          EXPECT_EQ(Call->getArgOperand(0), M->getFunction("value")->getArg(0));
+          EXPECT_EQ(Call->getArgOperand(1), M->getFunction("value")->getArg(1));
+          EXPECT_FALSE(isa<Constant>(Call->getArgOperand(2)));
+        }
+      }
+      EXPECT_EQ(Roots, Registered ? 0u : 1u);
+      EXPECT_EQ(Fields, 1u);
+    }
+}
+
+TEST(EJitPreservedPointer, PointerPhiChecksEveryOwningRoot) {
+  for (unsigned Case = 0; Case != 11; ++Case) {
+    SCOPED_TRACE(Case);
+    LLVMContext C;
+    auto M = parseValueIR(C, R"(
+      target datalayout = "e-p:64:64-i64:64"
+      @cfg = external global ptr, !ejit.metadata !0
+      @other = external global ptr, !ejit.metadata !0
+      define i32 @value(i8 %cell, i1 %choose) !ejit.metadata !2 {
+      entry:
+        br i1 %choose, label %left, label %right
+      left:
+        %a = load ptr, ptr @cfg
+        br label %join
+      right:
+        %b = load ptr, ptr @other
+        br label %join
+      join:
+        %p = phi ptr [ %a, %left ], [ %b, %right ]
+        %v = load i32, ptr %p, !ejit.period_const !7
+        ret i32 %v
+      }
+      !0 = !{!1, !8}
+      !1 = !{!"ejit_group_indexed", !"cell", i32 0}
+      !2 = !{!3, !4}
+      !3 = !{!"ejit_entry"}
+      !4 = !{!"ejit_dim", !"cell", i32 0}
+      !7 = !{}
+      !8 = !{!"ejit_pointer_layout", i64 4, !9}
+      !9 = !{i64 0, i64 4}
+    )");
+    ASSERT_TRUE(M);
+    alignas(64) uint32_t A = 37;
+    alignas(64) uint32_t B = Case == 1 ? 41 : 37;
+    void *Left = &A, *Right = Case == 4 ? nullptr : &B;
+    if (Case == 5 || Case == 6)
+      Right = Left;
+    if (Case == 5)
+      for (Instruction &I : instructions(M->getFunction("value")))
+        if (I.getName() == "b")
+          I.setOperand(0, M->getGlobalVariable("cfg"));
+    LoadInst *RightLoad = nullptr;
+    PHINode *PointerPhi = nullptr;
+    for (Instruction &I : instructions(M->getFunction("value"))) {
+      if (I.getName() == "b")
+        RightLoad = cast<LoadInst>(&I);
+      if (I.getName() == "p")
+        PointerPhi = cast<PHINode>(&I);
+    }
+    ASSERT_TRUE(RightLoad && PointerPhi);
+    if (Case == 8) {
+      IRBuilder<> B(RightLoad->getParent()->getTerminator());
+      auto *OtherAS = B.CreateAddrSpaceCast(RightLoad, PointerType::get(C, 1));
+      PointerPhi->setIncomingValue(1,
+          B.CreateAddrSpaceCast(OtherAS, PointerType::get(C, 0)));
+    }
+    if (Case == 9)
+      RightLoad->setVolatile(true);
+    if (Case == 10)
+      RightLoad->setAtomic(AtomicOrdering::Monotonic);
+    PeriodArrayRegistry R;
+    R.registerArray("cell", "cfg", &Left, 0);
+    if (Case != 7)
+      ASSERT_TRUE(R.registerPointerPeriodBounds("cfg", Left, sizeof(A)));
+    if (Case != 2 && Case != 5)
+      R.registerArray("cell", "other", &Right, 0);
+    if (Right && Case != 5 && Case != 7)
+      ASSERT_TRUE(R.registerPointerPeriodBounds("other", Right,
+                                                Case == 3 ? 1 : sizeof(B)));
+    auto Full = CloneModule(*M);
+    EJitPreservedFieldPass P(R);
+    P.setPreservedDimensions(valueContext());
+    P.initFromModule(*M);
+    FunctionAnalysisManager AM;
+    auto &F = *M->getFunction("value");
+    P.run(F, AM);
+    ASSERT_FALSE(verifyModule(*M, &errs()));
+    auto *Value = dyn_cast<ConstantInt>(
+        cast<ReturnInst>(F.back().getTerminator())->getReturnValue());
+    std::string Rejections;
+    for (const auto &Item : P.preservedRejections())
+      Rejections += Item.getKey().str() + " ";
+    EXPECT_EQ(Value != nullptr, Case == 0 || Case == 5 || Case == 7)
+        << Rejections;
+    if (Value)
+      EXPECT_EQ(Value->getZExtValue(), 37u);
+    EXPECT_EQ(cast<BranchInst>(F.front().getTerminator())->getCondition(),
+              F.getArg(1));
+    auto Spec = valueContext();
+    Spec.tier = CompileTier::PGOUse;
+    EJitOptimizer O(R, true);
+    O.runPipeline(*Full, Spec);
+    EXPECT_FALSE(verifyModule(*Full, &errs()));
+    auto *FinalValue = dyn_cast<ConstantInt>(cast<ReturnInst>(
+        Full->getFunction("value")->back().getTerminator())->getReturnValue());
+    if ((Case == 0 || Case == 5 || Case == 7) && !FinalValue)
+      Full->print(errs(), nullptr);
+    // LLVM may erase a round-trip address-space cast before EJIT sees it.
+    if (Case != 8)
+      EXPECT_EQ(FinalValue != nullptr, Case == 0 || Case == 5 || Case == 7);
+    if (FinalValue)
+      EXPECT_EQ(FinalValue->getZExtValue(), 37u);
+  }
+}
+
+TEST(EJitPreservedPointer, FinalRootCaptureTracksRepublishedPointer) {
+  uint32_t Data[2] = {37, 41};
+  void *Slot = &Data[0];
+  for (unsigned Generation = 0; Generation != 2; ++Generation) {
+    Slot = &Data[Generation];
+    PeriodArrayRegistry R;
+    R.registerArray("cell", "cfg", &Slot, 0);
+    ASSERT_TRUE(R.registerPointerPeriodBounds("cfg", Slot, sizeof(uint32_t)));
+    LLVMContext C;
+    auto M = parseValueIR(C, R"(
+      target datalayout = "e-p:64:64-i64:64"
+      @cfg = external global ptr, !ejit.metadata !0
+      declare void @escape(ptr)
+      define i32 @value(i8 %cell, i64 %index) !ejit.metadata !2 {
+        %root = load ptr, ptr @cfg
+        %p = getelementptr i32, ptr %root, i64 %index
+        %v = load i32, ptr %p, !ejit.period_const !7
+        call void @escape(ptr %root)
+        ret i32 %v
+      }
+      !0 = !{!1}
+      !1 = !{!"ejit_group_indexed", !"cell", i32 0}
+      !2 = !{!3, !4}
+      !3 = !{!"ejit_entry"}
+      !4 = !{!"ejit_dim", !"cell", i32 0}
+      !7 = !{}
+    )");
+    ASSERT_TRUE(M);
+    EJitPreservedFieldPass P(R);
+    P.setPreservedDimensions(valueContext());
+    EJitFoldSnapshot Snapshot;
+    Snapshot.budget = 1024 * 1024;
+    tagValueSnapshot(*M);
+    P.valueCapture = &Snapshot;
+    P.initFromModule(*M);
+    FunctionAnalysisManager AM;
+    P.run(*M->getFunction("value"), AM);
+    EXPECT_TRUE(Snapshot.fields.empty());
+    EXPECT_TRUE(P.materializeStablePointerRoots(*M));
+    EXPECT_EQ(Snapshot.fields.size(), 1u);
+    EXPECT_TRUE(Snapshot.complete);
+    EXPECT_FALSE(P.materializeStablePointerRoots(*M));
+    unsigned Fields = 0;
+    for (Instruction &I : instructions(M->getFunction("value"))) {
+      if (auto *LI = dyn_cast<LoadInst>(&I)) {
+        EXPECT_TRUE(LI->getType()->isIntegerTy(32));
+        ++Fields;
+      }
+      if (auto *Call = dyn_cast<CallBase>(&I)) {
+        auto Bits = pointerBits(Call->getArgOperand(0));
+        ASSERT_TRUE(Bits.has_value());
+        EXPECT_EQ(*Bits, reinterpret_cast<uintptr_t>(Slot));
+      }
+    }
+    EXPECT_EQ(Fields, 1u);
+    EXPECT_FALSE(verifyModule(*M, &errs()));
+  }
+}
+
+TEST(EJitPreservedPointer, CorrelatedPointerAndOffsetPhi) {
+  for (bool Different : {false, true}) {
+    LLVMContext C;
+    auto M = parseValueIR(C, R"(
+      target datalayout = "e-p:64:64-i64:64"
+      @cfg = external global ptr, !ejit.metadata !0
+      @other = external global ptr, !ejit.metadata !0
+      define i32 @value(i8 %cell, i1 %choose) !ejit.metadata !2 {
+      entry:
+        br i1 %choose, label %left, label %right
+      left:
+        %a = load ptr, ptr @cfg
+        br label %join
+      right:
+        %b = load ptr, ptr @other
+        br label %join
+      join:
+        %p = phi ptr [ %a, %left ], [ %b, %right ]
+        %offset = phi i64 [ 0, %left ], [ 1, %right ]
+        %field = getelementptr inbounds i32, ptr %p, i64 %offset
+        %v = load i32, ptr %field, !ejit.period_const !7
+        ret i32 %v
+      }
+      !0 = !{!1, !8}
+      !1 = !{!"ejit_group_indexed", !"cell", i32 0}
+      !2 = !{!3, !4}
+      !3 = !{!"ejit_entry"}
+      !4 = !{!"ejit_dim", !"cell", i32 0}
+      !7 = !{}
+      !8 = !{!"ejit_pointer_layout", i64 8, !9}
+      !9 = !{i64 0, i64 8}
+    )");
+    ASSERT_TRUE(M);
+    alignas(64) uint32_t A[2] = {37, 99};
+    alignas(64) uint32_t B[2] = {99, Different ? 41u : 37u};
+    void *Left = A, *Right = B;
+    PeriodArrayRegistry R;
+    R.registerArray("cell", "cfg", &Left, 0);
+    R.registerArray("cell", "other", &Right, 0);
+    ASSERT_TRUE(R.registerPointerPeriodBounds("cfg", Left, sizeof(A)));
+    ASSERT_TRUE(R.registerPointerPeriodBounds("other", Right, sizeof(B)));
+    EJitPreservedFieldPass P(R);
+    P.setPreservedDimensions(valueContext());
+    P.initFromModule(*M);
+    FunctionAnalysisManager AM;
+    auto &F = *M->getFunction("value");
+    P.run(F, AM);
+    auto *V = dyn_cast<ConstantInt>(
+        cast<ReturnInst>(F.back().getTerminator())->getReturnValue());
+    EXPECT_EQ(V != nullptr, !Different);
+    if (V)
+      EXPECT_EQ(V->getZExtValue(), 37u);
+    EXPECT_FALSE(verifyModule(*M, &errs()));
+  }
+}
+
+TEST(EJitPreservedPointer, LoopCarriedPointerPhiIsNotAFieldWitness) {
+  LLVMContext C;
+  auto M = parseValueIR(C, R"(
+    target datalayout = "e-p:64:64-i64:64"
+    @cfg = external global ptr, !ejit.metadata !0
+    define i32 @value(i8 %cell, i1 %again) !ejit.metadata !2 {
+    entry:
+      %root = load ptr, ptr @cfg
+      br label %loop
+    loop:
+      %p = phi ptr [ %root, %entry ], [ %next, %loop ]
+      %v = load i32, ptr %p, !ejit.period_const !7
+      %next = getelementptr i32, ptr %p, i64 1
+      br i1 %again, label %loop, label %exit
+    exit:
+      ret i32 %v
+    }
+    !0 = !{!1, !8}
+    !1 = !{!"ejit_group_indexed", !"cell", i32 0}
+    !2 = !{!3, !4}
+    !3 = !{!"ejit_entry"}
+    !4 = !{!"ejit_dim", !"cell", i32 0}
+    !7 = !{}
+    !8 = !{!"ejit_pointer_layout", i64 4, !9}
+    !9 = !{i64 0, i64 4}
+  )");
+  ASSERT_TRUE(M);
+  uint32_t Data[2] = {37, 41};
+  void *Slot = Data;
+  PeriodArrayRegistry R;
+  R.registerArray("cell", "cfg", &Slot, 0);
+  ASSERT_TRUE(R.registerPointerPeriodBounds("cfg", Slot, sizeof(Data)));
+  EJitPreservedFieldPass P(R);
+  P.setPreservedDimensions(valueContext());
+  P.initFromModule(*M);
+  FunctionAnalysisManager AM;
+  auto &F = *M->getFunction("value");
+  P.run(F, AM);
+  EXPECT_TRUE(isa<LoadInst>(
+      cast<ReturnInst>(F.back().getTerminator())->getReturnValue()));
+  EXPECT_FALSE(verifyModule(*M, &errs()));
+}
+
+TEST(EJitPreservedPointer, StaticConstantGepOffsetsFiveAndNinetyFive) {
+  for (bool Preserve : {false, true})
+    for (bool BigEndian : {false, true})
+      for (auto Tier : {CompileTier::Baseline, CompileTier::PGOUse}) {
+        LLVMContext C;
+        auto M = parseValueIR(C, R"(
+          target datalayout = "e-p:64:64-i64:64"
+          @cap = external global [128 x i8], !ejit.metadata !0
+          declare void @unexpected()
+          define i32 @value(i8 %cell) !ejit.metadata !2 {
+            %a = load i8, ptr getelementptr inbounds (i8, ptr @cap, i64 5),
+                      align 1, !ejit.period_const !7
+            %b = load i16, ptr getelementptr inbounds (i8, ptr @cap, i64 95),
+                      align 1, !ejit.period_const !7
+            %cond = icmp eq i8 %a, 0
+            br i1 %cond, label %good, label %bad
+          bad:
+            call void @unexpected()
+            ret i32 0
+          good:
+            %v = zext i16 %b to i32
+            ret i32 %v
+          }
+          !0 = !{!1, !8, !9}
+          !1 = !{!"ejit_group", !"static"}
+          !2 = !{!3, !4}
+          !3 = !{!"ejit_entry"}
+          !4 = !{!"ejit_dim", !"cell", i32 0}
+          !7 = !{}
+          !8 = !{!"ejit_period_const_field", i64 5}
+          !9 = !{!"ejit_period_const_field", i64 95}
+        )");
+        ASSERT_TRUE(M);
+        if (BigEndian)
+          M->setDataLayout("E-p:64:64-i64:64");
+        uint8_t Data[128]{};
+        Data[BigEndian ? 96 : 95] = 37;
+        PeriodArrayRegistry R;
+        R.registerStaticVar("cap", Data);
+        auto Spec = valueContext(5);
+        Spec.tier = Tier;
+        EJitOptimizer O(R, Preserve);
+        O.runPipeline(*M, Spec);
+        ASSERT_FALSE(verifyModule(*M, &errs()));
+        for (Instruction &I : instructions(M->getFunction("value"))) {
+          EXPECT_FALSE((isa<LoadInst, BranchInst, CallBase>(I)));
+          if (auto *Ret = dyn_cast<ReturnInst>(&I)) {
+            auto *Value = dyn_cast<ConstantInt>(Ret->getReturnValue());
+            ASSERT_NE(Value, nullptr);
+            EXPECT_EQ(Value->getZExtValue(), 37u);
+          }
+        }
+      }
+}
+
 #ifndef EJIT_FREESTANDING
 namespace {
 static uint8_t ObservedCell;
@@ -1364,15 +1742,23 @@ TEST(EJitPreservedPointer, Real64SampleT2Comparison) {
     for (unsigned Cell : {0u, 5u})
       for (bool MarkRoot : {false, true})
       for (bool MissingEntryPeriod : {false, true})
+      for (bool DynamicSlot : {false, true})
       for (bool Preserve : {false, true}) {
         if (MissingEntryPeriod && Root != RootKind::Pointer)
           continue;
+        if (DynamicSlot && Root != RootKind::Pointer)
+          continue;
         SCOPED_TRACE(::testing::Message() << unsigned(Root) << ',' << Cell
                      << ',' << MarkRoot << ',' << MissingEntryPeriod
-                     << ',' << Preserve);
+                     << ',' << Preserve << ',' << DynamicSlot);
         Probe P(5, Root, true, false);
         P.RootAnnotated = MarkRoot;
         P.RetainRoot = true;
+        P.FreeSlot = !DynamicSlot;
+        if (DynamicSlot)
+          for (unsigned C = 0; C != 6; ++C)
+            for (unsigned S = 0; S != P.Slots; ++S)
+              P.Data[(C * P.Slots + S) * 4] += S;
         const unsigned ObjectCell = Root == RootKind::StaticPointer ? 0 : Cell;
         PeriodArrayRegistry R;
         R.registerArray(MissingEntryPeriod ? "trp" :
@@ -1408,6 +1794,7 @@ TEST(EJitPreservedPointer, Real64SampleT2Comparison) {
         EJitOptimizer Optimizer(R, Preserve);
         std::vector<std::string> Names;
         unsigned FinalMarked = 0;
+        unsigned FinalPointerLoads = 0;
         std::optional<uint64_t> Entries;
         J->getIRTransformLayer().setTransform(
             [&](orc::ThreadSafeModule TSM,
@@ -1432,8 +1819,10 @@ TEST(EJitPreservedPointer, Real64SampleT2Comparison) {
                   if (auto Count = M.getFunction("probe")->getEntryCount())
                     Entries = Count->getCount();
                   for (Instruction &I : instructions(M.getFunction("probe")))
-                    if (auto *LI = dyn_cast<LoadInst>(&I))
+                    if (auto *LI = dyn_cast<LoadInst>(&I)) {
                       FinalMarked += LI->hasMetadata(MD_EJIT_PERIOD_CONST);
+                      FinalPointerLoads += LI->getType()->isPointerTy();
+                    }
                 }
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
                 if (!Optimizer.getLastPeriodConstLoadSites().empty())
@@ -1469,7 +1858,8 @@ TEST(EJitPreservedPointer, Real64SampleT2Comparison) {
         using Fn = uint32_t (*)(uint8_t, uint16_t, void *, bool);
         Fn T1 = cantFail(J->lookup("probe")).toPtr<Fn>();
         for (unsigned I = 0; I != 64; ++I) {
-          EXPECT_EQ(T1(Cell, I, P.Data.data(), I & 1), 7 + ObjectCell);
+          EXPECT_EQ(T1(Cell, I, P.Data.data(), I & 1),
+                    7 + ObjectCell + (DynamicSlot ? I % P.Slots : 0));
           EXPECT_EQ(ObservedCell, Cell);
           EXPECT_EQ(ObservedSlot, I);
           EXPECT_EQ(ObservedAddress, P.Data.data() + (ObjectCell * 5 + I % 5) * 4);
@@ -1489,9 +1879,11 @@ TEST(EJitPreservedPointer, Real64SampleT2Comparison) {
         Fn T2 = cantFail(J->lookup(JD, "probe")).toPtr<Fn>();
         ASSERT_TRUE(Entries.has_value());
         EXPECT_EQ(*Entries, 64u);
-        EXPECT_EQ(FinalMarked, 0u);
+        EXPECT_EQ(FinalMarked, DynamicSlot ? 1u : 0u);
+        EXPECT_EQ(FinalPointerLoads, 0u);
         for (unsigned I = 0; I != 64; ++I) {
-          EXPECT_EQ(T2(Cell, I, P.Data.data(), I & 1), 7 + ObjectCell);
+          EXPECT_EQ(T2(Cell, I, P.Data.data(), I & 1),
+                    7 + ObjectCell + (DynamicSlot ? I % P.Slots : 0));
           EXPECT_EQ(ObservedCell, Cell);
           EXPECT_EQ(ObservedSlot, I);
           EXPECT_EQ(ObservedAddress, P.Data.data() + (ObjectCell * 5 + I % 5) * 4);
