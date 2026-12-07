@@ -644,6 +644,69 @@ TEST(EJitFinalCodeIdentity, NormalizesOnlyDisplayNamesAndModulePaths) {
   EXPECT_TRUE(A->identity().equals(B->identity()));
 }
 
+TEST(EJitFinalCodeIdentity, FinalPreservedRootsKeepCaptureAndExactIdentity) {
+  alignas(64) uint32_t First[48] = {}, Second[48] = {};
+  void *Slot = First;
+  const char *IR = R"(
+    @cfg = external global ptr, !ejit.metadata !0
+    define i32 @f(i8 %cell, i16 %slot) !ejit.metadata !2 {
+      %root = load ptr, ptr @cfg
+      %c = zext i8 %cell to i64
+      %row = mul i64 %c, 8
+      %s = and i16 %slot, 7
+      %wide = zext i16 %s to i64
+      %idx = add i64 %row, %wide
+      %p = getelementptr i32, ptr %root, i64 %idx
+      %v = load i32, ptr %p, !ejit.period_const !7
+      ret i32 %v
+    }
+    !0 = !{!1}
+    !1 = !{!"ejit_group_indexed", !"cell", i32 0}
+    !2 = !{!3, !4}
+    !3 = !{!"ejit_entry"}
+    !4 = !{!"ejit_dim", !"cell", i32 0}
+    !7 = !{}
+  )";
+  auto Run = [&](uint8_t Cell, void *Pointee) {
+    Slot = Pointee;
+    PeriodArrayRegistry Registry;
+    Registry.registerArray("cell", "cfg", &Slot, 0);
+    EXPECT_TRUE(Registry.registerPointerPeriodBounds("cfg", Slot, sizeof(First)));
+    EJitOptimizer O(Registry, true);
+    EJitCandidateDirectory Directory;
+    EJitCandidateCapture Capture(Directory, scope(), {}, {true, 256});
+    auto TSM = parse(IR);
+    TSM.withModuleDo([&](Module &M) {
+      SpecializationContext X;
+      X.fnName = "f";
+      X.tier = CompileTier::PGOUse;
+      X.dimensions.push_back({"cell", Cell});
+      X.candidateCapture = &Capture;
+      O.runPipeline(M, X);
+      EXPECT_EQ(Capture.frozen.count, 1u);
+      EXPECT_EQ(Capture.frozen.omitted, 0u);
+      unsigned Fields = 0;
+      for (BasicBlock &BB : *M.getFunction("f"))
+        for (Instruction &I : BB)
+          if (auto *LI = dyn_cast<LoadInst>(&I)) {
+            EXPECT_TRUE(LI->getType()->isIntegerTy(32));
+            ++Fields;
+          }
+      EXPECT_EQ(Fields, 1u);
+      EXPECT_FALSE(M.getFunction("f")->getArg(0)->use_empty());
+      EXPECT_FALSE(verifyModule(M, &errs()));
+      O.clearAnalyses();
+    });
+    return cantFail(EJitPreparedCode::create(std::move(TSM), scope(), {}));
+  };
+  auto A = Run(0, First);
+  auto Same = Run(5, First);
+  auto Different = Run(5, Second);
+  ASSERT_TRUE(A && Same && Different);
+  EXPECT_TRUE(A->identity().equals(Same->identity()));
+  EXPECT_FALSE(A->identity().equals(Different->identity()));
+}
+
 TEST(EJitFinalCodeIdentity, FrozenProvenanceDoesNotChangeIdentity) {
   auto A = prepare(Simple);
   auto B = prepare(R"(

@@ -16,6 +16,9 @@ public:
   void setPreservedDimensions(const SpecializationContext &Ctx);
   void initFromModule(Module &M);
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+  // Terminal phase: no field-witness evaluation may run after roots lose their
+  // provenance. Remaining dynamic field accesses keep their runtime semantics.
+  bool materializeStablePointerRoots(Module &M);
 
   // Final rejection counts for the most recent function run, not probe attempts.
   const StringMap<uint64_t> &preservedRejections() const {

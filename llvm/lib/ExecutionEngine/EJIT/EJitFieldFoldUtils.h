@@ -83,7 +83,7 @@ bool collectPhiWitnesses(
     const Value *V, SmallPtrSetImpl<const Value *> &Active,
     SmallPtrSetImpl<const Value *> &Visited,
     SmallVectorImpl<const PHINode *> &Phis, unsigned &Witnesses,
-    unsigned Depth = 0);
+    unsigned Depth = 0, bool AllowPointerPhis = false);
 
 Constant *
 tryReplacePeriodPointerBase(LoadInst *LI, const GVPeriodMap &gvMap,
