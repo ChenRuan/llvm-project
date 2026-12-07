@@ -196,13 +196,16 @@ static void checkStaticPointerField(bool Indexed, bool Bounds, bool Absolute) {
   ASSERT_NE(Address, nullptr);
   replace(*M, R, context());
   EXPECT_EQ(markedLoads(*M), 0u);
-  EXPECT_EQ(loads(*M->getFunction("f")), 1u);
+  EXPECT_EQ(loads(*M->getFunction("f")), 0u);
   for (Instruction &I : instructions(M->getFunction("f"))) {
     if (auto *Call = dyn_cast<CallBase>(&I)) {
       EXPECT_EQ(Call->getArgOperand(0), M->getFunction("f")->getArg(0));
       EXPECT_EQ(Call->getArgOperand(1), Address);
-      EXPECT_EQ(Address->getPointerOperand(), Root);
-      EXPECT_EQ(Root->getPointerOperand(), M->getGlobalVariable("static_cfg"));
+      auto *Base = dyn_cast<ConstantExpr>(Address->getPointerOperand());
+      ASSERT_NE(Base, nullptr);
+      ASSERT_EQ(Base->getOpcode(), Instruction::IntToPtr);
+      EXPECT_EQ(cast<ConstantInt>(Base->getOperand(0))->getZExtValue(),
+                reinterpret_cast<uintptr_t>(Data));
     }
     if (auto *Return = dyn_cast<ReturnInst>(&I)) {
       auto *Value = dyn_cast<ConstantInt>(Return->getReturnValue());
@@ -212,7 +215,7 @@ static void checkStaticPointerField(bool Indexed, bool Bounds, bool Absolute) {
   }
 }
 
-TEST(PreservedStatic, PointerFieldFoldsWithoutFreezingRoot) {
+TEST(PreservedStatic, RegisteredStableRootAndFieldFoldTogether) {
   for (bool Indexed : {false, true})
     for (bool Bounds : {false, true})
       for (bool Absolute : {false, true}) {
@@ -235,18 +238,24 @@ TEST(PreservedStatic, RejectsMissingLifecycleRegistrationAndBounds) {
     const char *Reason;
   };
   const Case Cases[] = {
-      {false, "other", false, true, 0, true, 16, "missing-lifecycle-dependency"},
-      {false, "static", true, true, 0, true, 16, "missing-lifecycle-dependency"},
-      {false, "static", false, true, 0, false, 16, "witness-root-not-registered"},
-      {true, "static", false, false, 0, true, 16, "missing-or-invalid-pointer-layout"},
+      {false, "other", false, true, 0, true, 16,
+       "missing-lifecycle-dependency"},
+      {false, "static", true, true, 0, true, 16,
+       "missing-lifecycle-dependency"},
+      {false, "static", false, true, 0, false, 16,
+       "witness-root-not-registered"},
+      {true, "static", false, false, 0, true, 16,
+       "missing-or-invalid-pointer-layout"},
       {true, "static", false, true, 1, true, 16, "untracked-pointer-element"},
-      {true, "other", false, true, 0, true, 16, "no-eligible-pointer-root"},
-      {true, "static", true, false, 0, true, 16, "missing-or-invalid-pointer-layout"},
+      {true, "other", false, true, 0, true, 16, "missing-lifecycle-dependency"},
+      {true, "static", true, false, 0, true, 16,
+       "missing-or-invalid-pointer-layout"},
       {true, "static", true, true, 1, true, 16, "untracked-pointer-element"},
-      {true, "other", true, true, 0, true, 16, "no-eligible-pointer-root"},
+      {true, "other", true, true, 0, true, 16, "missing-lifecycle-dependency"},
       {true, "static", true, true, 0, false, 16, "witness-root-not-registered"},
       {true, "static", true, true, 0, true, 4, "explicit-alias-bounds"},
-      {true, "static", false, true, 0, false, 16, "witness-root-not-registered"},
+      {true, "static", false, true, 0, false, 16,
+       "witness-root-not-registered"},
       {true, "static", false, true, 0, true, 4, "explicit-alias-bounds"}};
   for (const auto &Test : Cases) {
     SCOPED_TRACE(Test.Reason);
@@ -562,7 +571,7 @@ TEST_F(PreservedDimsTest, AtomicVolatileUnknownAndPoisonRemainLoads) {
   }
 }
 
-TEST_F(PreservedDimsTest, PointerBaseAndUnboundedPointeeStayDynamic) {
+TEST_F(PreservedDimsTest, RegisteredRootDoesNotAuthorizeUnboundedPointee) {
   auto M = parse(C, R"(
     %base = load ptr, ptr @pointer
     %p = getelementptr i32, ptr %base, i64 %cell
@@ -575,6 +584,7 @@ TEST_F(PreservedDimsTest, PointerBaseAndUnboundedPointeeStayDynamic) {
   R.registerArray("cell", "pointer", &Pointer, 6);
   replace(*M, R, context());
   EXPECT_EQ(loads(*M->getFunction("f")), 2u);
+  EXPECT_EQ(markedLoads(*M), 1u);
 }
 
 static const char *Helper = R"(

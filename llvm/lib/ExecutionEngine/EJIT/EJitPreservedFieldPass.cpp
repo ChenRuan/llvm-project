@@ -421,9 +421,6 @@ EJitPreservedFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
     }
     Eligible.insert({GV, Info});
   }
-  if (Eligible.empty())
-    return Reject(EligibilityReason);
-
   PreservedPointerWitness Witness{preservedArgs_.values, preservedDimensions_};
   Witness.entry = Root;
   Witness.pointerInputs = &preservedPointerInputs_;
@@ -469,8 +466,7 @@ EJitPreservedFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
         Pointer->getType()->getPointerAddressSpace() != 0)
       return Reject("unsupported-pointer-load");
     if (!GV || !GV->getValueType()->isPointerTy()) {
-      if (PointerInt || Depth == 16 ||
-          !Pointer->hasMetadata(MD_EJIT_PERIOD_CONST))
+      if (PointerInt || Depth == 16)
         return Reject("unauthorized-pointer-hop");
       EJitFreeDimAssumptions Actual = preservedArgs_;
       Actual.phiInputs = Assumed.phiInputs;
@@ -483,6 +479,10 @@ EJitPreservedFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
         return preservedLoadReject_ ? nullptr : Reject("unresolved-pointer-hop");
       if (Address->isZero())
         return Reject("witness-null-pointee");
+      // Registration may authorize the pointer slot without a per-load tag.
+      // It does not authorize arbitrary fields in the child allocation.
+      if (!isAuthorizedPreservedLoad(LI, DL, Actual))
+        return Reject("pointer-hop-field-not-authorized");
       Witness.root = Pointer;
       Witness.address = Address->getZExtValue();
       // Match the ordinary indirect contract: marked pointer hops may be
@@ -507,8 +507,16 @@ EJitPreservedFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
           reinterpret_cast<const uint8_t *>(Target->getZExtValue()), Bytes, 0,
           LI->getType(), DL);
     }
-    if (!Eligible.count(GV))
-      return Reject("pointer-root-ineligible");
+    if (!Eligible.count(GV)) {
+      auto It = gvPeriodMap_.find(GV);
+      if (It != gvPeriodMap_.end() && !preservedGlobalInstance(*GV, It->second))
+        return Reject("missing-lifecycle-dependency");
+      if (It != gvPeriodMap_.end() &&
+          !hasAbsoluteAddressContract(*Root, It->second.periodName))
+        return Reject("missing-entry-period-contract");
+      return Reject(Eligible.empty() ? EligibilityReason
+                                     : "pointer-root-ineligible");
+    }
     const auto &Info = Eligible.find(GV)->second;
     void *Slot = Info.isArray
                      ? registry_.getArrayInfo(GV->getName().str())->baseAddr
@@ -553,6 +561,8 @@ EJitPreservedFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
   }
   // Replace only the authorized load result. Pointer-valued results are
   // evaluated with real dimension facts, not representative free-dim values.
+  if (Eligible.empty())
+    return Reject(EligibilityReason);
   Constant *Result = tryReplacePeriodAbsoluteAddress(LI, *Root, Eligible,
                                          periodConstFieldMap_, registry_, DL,
                                          Assumed, &Witness);
@@ -576,6 +586,84 @@ static const char *preservedTypeRejection(Type *Ty, const DataLayout &DL) {
                          : "unsupported-scalar-type";
 }
 
+bool EJitPreservedFieldPass::isRegisteredPointerRootLoad(
+    const LoadInst *LI) const {
+  const auto *GV = dyn_cast<GlobalVariable>(LI->getPointerOperand());
+  return LI->isSimple() && LI->getType()->isPointerTy() && GV &&
+         GV->getValueType() == LI->getType() && GV->getAddressSpace() == 0 &&
+         gvPeriodMap_.count(GV);
+}
+
+bool EJitPreservedFieldPass::isAuthorizedPreservedLoad(
+    LoadInst *LI, const DataLayout &DL,
+    const EJitFreeDimAssumptions &Assumed) const {
+  if (isPeriodConstLoad(LI, periodConstFieldMap_, DL, Assumed))
+    return true;
+  for (const BoundPointerState &State : boundStates_)
+    if (isBoundPeriodConstLoad(LI, State.boundArguments,
+                               State.periodConstFields, DL, Assumed))
+      return true;
+  return false;
+}
+
+bool EJitPreservedFieldPass::canMaterializePointerRoot(
+    LoadInst *LI, const DataLayout &DL) const {
+  SmallVector<Value *, 16> Work{LI};
+  SmallPtrSet<Value *, 32> Seen;
+  unsigned Budget = 4096;
+  while (!Work.empty()) {
+    Value *V = Work.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    for (User *U : V->users()) {
+      if (!Budget--)
+        return false;
+      // A remaining field must keep its owning root across later pass rounds;
+      // an absolute address could otherwise borrow an alias's permission.
+      if (auto *Load = dyn_cast<LoadInst>(U)) {
+        if (isAuthorizedPreservedLoad(Load, DL, preservedLoadArgs_))
+          return false;
+      } else if (auto *Store = dyn_cast<StoreInst>(U)) {
+        if (Store->getValueOperand() == V)
+          return false;
+        continue;
+      } else if (auto *Ret = dyn_cast<ReturnInst>(U)) {
+        // A helper return reaches caller-result uses outside this walk.
+        // The selected entry itself has no incoming module execution context.
+        if (Ret->getFunction()->getName() != boundRootFunction_)
+          return false;
+      } else if (auto *Call = dyn_cast<CallBase>(U)) {
+        Function *Callee = getDirectCallee(*Call);
+        if (!Callee)
+          return false;
+        if (!Callee->isDeclaration()) {
+          if (!preservedFunctions_.count(Callee))
+            return false;
+          bool Mapped = false;
+          for (unsigned I = 0; I != Call->arg_size(); ++I) {
+            if (Call->getArgOperand(I) != V)
+              continue;
+            if (I >= Callee->arg_size())
+              return false;
+            Argument *Formal = Callee->getArg(I);
+            auto Input = preservedPointerInputs_.find(Formal);
+            if (Input == preservedPointerInputs_.end() || Input->second != V)
+              return false;
+            Work.push_back(Formal);
+            Mapped = true;
+          }
+          if (!Mapped)
+            return false;
+        }
+      }
+      if (auto *I = dyn_cast<Instruction>(U))
+        if (!I->getType()->isVoidTy())
+          Work.push_back(I);
+    }
+  }
+  return true;
+}
+
 Constant *EJitPreservedFieldPass::tryReplacePreservedLoadImpl(
     LoadInst *LI, const DataLayout &DL,
     const EJitFreeDimAssumptions &Assumed, unsigned Depth) {
@@ -586,14 +674,8 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoadImpl(
   if (Depth > 16 || !preservedFunctions_.count(LI->getFunction()) || LI->isVolatile() ||
       LI->isAtomic())
     return nullptr;
-  bool Authorized =
-      isPeriodConstLoad(LI, periodConstFieldMap_, DL, Assumed);
-  for (const BoundPointerState &State : boundStates_)
-    Authorized |=
-        isBoundPeriodConstLoad(LI, State.boundArguments,
-                               State.periodConstFields, DL, Assumed);
-  if (!Authorized)
-    return nullptr;
+  const bool Authorized = isAuthorizedPreservedLoad(LI, DL, Assumed);
+  const bool RegisteredRoot = isRegisteredPointerRootLoad(LI);
   Type *Ty = LI->getType();
   if (const char *Reason = preservedTypeRejection(Ty, DL))
     return Reject(Reason);
@@ -609,6 +691,12 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoadImpl(
     PointerFacts.phiInputs = Assumed.phiInputs;
     AddressFacts = &PointerFacts;
   }
+  // A missing load tag can be recovered only from the registered pointer
+  // field layout, with the same member, lifetime, width and bounds checks.
+  if (!Authorized && !RegisteredRoot)
+    return Ty->isPointerTy()
+               ? tryReplacePreservedPointerLoad(LI, DL, *AddressFacts, Depth)
+               : nullptr;
   auto Address =
       getPreservedOffset(LI->getPointerOperand(), DL, *AddressFacts,
                          preservedPointerInputs_);
@@ -625,12 +713,16 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoadImpl(
     auto It = gvPeriodMap_.find(GV);
     if (It == gvPeriodMap_.end())
       return Reject("gv-not-period-registered");
-    if (!isPeriodConstLoad(LI, periodConstFieldMap_, DL, Assumed))
+    if (!RegisteredRoot &&
+        !isPeriodConstLoad(LI, periodConstFieldMap_, DL, Assumed))
       return Reject("gv-authorization-fallback-miss");
     const GVPeriodInfo &Info = It->second;
     auto Instance = preservedGlobalInstance(*GV, Info);
     if (!Instance)
       return Reject("missing-lifecycle-dependency");
+    Function *Entry = LI->getModule()->getFunction(boundRootFunction_);
+    if (!Entry || !hasAbsoluteAddressContract(*Entry, Info.periodName))
+      return Reject("missing-entry-period-contract");
     unsigned PeriodTags = 0;
     bool ValidShape = true;
     for (const MDOperand &Op : GV->getMetadata(MD_EJIT_METADATA)->operands())
@@ -651,10 +743,8 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoadImpl(
     if (PeriodTags != 1 || !ValidShape || !GV->getValueType()->isSized())
       return Reject("ambiguous-or-unbounded-registration");
     if (GV->getValueType()->isPointerTy()) {
-      // Registration describes this pointer SLOT, not the pointee extent.
-      // Pointee field-offset metadata alone does not authorize its root value.
-      if (!LI->hasMetadata(MD_EJIT_PERIOD_CONST))
-        return Reject("pointer-root-value-not-authorized");
+      // A registered period pointer is a stable root, as in ordinary
+      // specialization. This authorizes its slot, not arbitrary pointee data.
       if (!Ty->isPointerTy() || Offset ||
           GV->getValueType()->getPointerAddressSpace() != 0)
         return Reject("unsupported-pointer-slot-access");
@@ -675,6 +765,17 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoadImpl(
       if (!registry_.isWithinExplicitPointerBounds(
               Slot, reinterpret_cast<uintptr_t>(Slot), Bytes, false))
         return Reject("explicit-pointer-slot-bounds");
+      void *Pointee = nullptr;
+      std::memcpy(&Pointee, Slot, sizeof(Pointee));
+      // Materialization loses the root GV in subsequent address analysis.
+      // Do not let another registration rescue a stale owning descriptor.
+      if (const auto *Bounds =
+              registry_.getPointerPeriodBounds(GV->getName().str()))
+        if (Pointee != Bounds->base)
+          return Reject("stale-pointer-base");
+      if (!Pointee && hasMDStringEntry(GV->getMetadata(MD_EJIT_METADATA),
+                                       "ejit_pointer_layout"))
+        return Reject("witness-null-pointee");
       return readPreservedConstant(static_cast<const uint8_t *>(Slot), Bytes,
                                    0, Ty, DL);
     }
@@ -768,12 +869,8 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoad(LoadInst *LI,
     return nullptr;
   };
   Type *Ty = LI->getType();
-  bool Authorized = isPeriodConstLoad(LI, periodConstFieldMap_, DL,
-                                      preservedLoadArgs_);
-  for (const BoundPointerState &State : boundStates_)
-    Authorized |= isBoundPeriodConstLoad(LI, State.boundArguments,
-        State.periodConstFields, DL, preservedLoadArgs_);
-  if (!Authorized)
+  bool Authorized = isAuthorizedPreservedLoad(LI, DL, preservedLoadArgs_);
+  if (!Authorized && !isRegisteredPointerRootLoad(LI))
     return nullptr;
   if (!preservedFunctions_.count(LI->getFunction()))
     return Reject(preservedInitReject_ ? preservedInitReject_
@@ -880,11 +977,14 @@ EJitPreservedFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
   // 1. Use cached module-level metadata maps (built once per module by
   //    initFromModule(), reused across all function runs).
 
-  // Only authorized load results may change; live roots remain inputs.
+  // Replace authorized fields and registered stable roots, never live dims.
   struct Replacement { LoadInst *LI; Constant *ConstVal; };
   SmallVector<Replacement, 16> replacements;
+  SmallVector<Replacement, 8> roots;
 #ifdef EJIT_DIAG_ENABLE
-  size_t totalLoads = 0, periodConstLoads = 0;
+  size_t totalLoads = 0, periodConstLoads = 0, foldedFields = 0,
+         foldedPointers = 0;
+  StringMap<uint64_t> RootRejects;
   // Only the ejit_entry function (or any function that actually has period_const
   // activity / replacements) is worth a per-function diagnostic block. Silent
   // for the common case of an auxiliary callee with no period_const loads, which
@@ -903,19 +1003,26 @@ EJitPreservedFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
       ++totalLoads;
 #endif
 
-      bool IsMayConst =
-          isPeriodConstLoad(LI, periodConstFieldMap_, DL, preservedLoadArgs_);
-      for (const BoundPointerState &State : boundStates_)
-        IsMayConst |= isBoundPeriodConstLoad(LI, State.boundArguments,
-                                             State.periodConstFields, DL,
-                                             preservedLoadArgs_);
+      bool IsMayConst = isAuthorizedPreservedLoad(LI, DL, preservedLoadArgs_);
 #ifdef EJIT_DIAG_ENABLE
       periodConstLoads += IsMayConst;
 #endif
-      if (Constant *C = tryReplacePreservedLoad(LI, DL))
+      if (Constant *C = tryReplacePreservedLoad(LI, DL)) {
+        if (isRegisteredPointerRootLoad(LI)) {
+          roots.push_back({LI, C});
+          continue;
+        }
         replacements.push_back({LI, C});
-      else if (IsMayConst)
+#ifdef EJIT_DIAG_ENABLE
+        foldedFields += IsMayConst;
+        foldedPointers += !IsMayConst;
+#endif
+      } else if (IsMayConst)
         recordPreservedRejection();
+#ifdef EJIT_DIAG_ENABLE
+      else if (isRegisteredPointerRootLoad(LI))
+        ++RootRejects[preservedLoadReject_ ? preservedLoadReject_ : "unknown"];
+#endif
       // Failure must not enter a legacy pattern that freezes a pointer base
       // or reads an unbounded pointee. Only a proven load result may change.
     }
@@ -923,7 +1030,8 @@ EJitPreservedFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
 
   // 4. Apply field replacements.
   bool changed = false;
-  for (auto &R : replacements) {
+  size_t Applied = 0;
+  auto Apply = [&](const Replacement &R) {
     // Caller-first execution can erase a pointer borrowed by a later helper.
     // These evaluator aliases are outside the IR use list updated by RAUW.
     if (R.LI->getType()->isPointerTy())
@@ -933,7 +1041,29 @@ EJitPreservedFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
     R.LI->replaceAllUsesWith(R.ConstVal);
     recordValueReplacement(R.LI, R.ConstVal, true, DL, &preservedLoadArgs_);
     R.LI->eraseFromParent();
+    ++Applied;
     changed = true;
+  };
+  for (const auto &R : replacements)
+    Apply(R);
+  for (const auto &R : roots) {
+    if (!canMaterializePointerRoot(R.LI, DL)) {
+      if (isAuthorizedPreservedLoad(R.LI, DL, preservedLoadArgs_)) {
+        preservedLoadReject_ = "unresolved-derived-access";
+        recordPreservedRejection();
+      }
+#ifdef EJIT_DIAG_ENABLE
+      else
+        ++RootRejects["unresolved-derived-access"];
+#endif
+      continue;
+    }
+#ifdef EJIT_DIAG_ENABLE
+    bool IsMayConst = isAuthorizedPreservedLoad(R.LI, DL, preservedLoadArgs_);
+    foldedFields += IsMayConst;
+    foldedPointers += !IsMayConst;
+#endif
+    Apply(R);
   }
 
 #ifdef EJIT_DIAG_ENABLE
@@ -945,11 +1075,9 @@ EJitPreservedFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
   // functions that matter. Raise the log level to VERBOSE to see this detail.
   if (isEjitEntry || periodConstLoads > 0 || changed) {
     EJIT_DIAG_VERBOSE("struct-field run func=%s entry=%d replaced=%zu",
-                      F.getName().str().c_str(), isEjitEntry ? 1 : 0,
-                      replacements.size());
+                      F.getName().str().c_str(), isEjitEntry ? 1 : 0, Applied);
     EJIT_DIAG_VERBOSE("  loads total=%zu period_const=%zu replaced=%zu",
-                      totalLoads, periodConstLoads,
-                      replacements.size());
+                      totalLoads, periodConstLoads, Applied);
     if (gEJitDiagLevel >= EJIT_LOG_LVL_VERBOSE) {
       SmallVector<StringRef, 16> Reasons;
       for (const auto &Item : preservedRejects_)
@@ -959,17 +1087,23 @@ EJitPreservedFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
       for (StringRef Reason : Reasons)
         Counts += " " + Reason.str() + "=" +
                   std::to_string(preservedRejects_.lookup(Reason));
+      Reasons.clear();
+      for (const auto &Item : RootRejects)
+        Reasons.push_back(Item.getKey());
+      llvm::sort(Reasons);
+      for (StringRef Reason : Reasons)
+        Counts += " root_" + Reason.str() + "=" +
+                  std::to_string(RootRejects.lookup(Reason));
       EJIT_DIAG_VERBOSE("preserved-fold-summary func=%s marked=%zu folded=%zu "
-                        "init=%s%s",
+                        "stable_pointers=%zu init=%s%s",
                         F.getName().str().c_str(), periodConstLoads,
-                        replacements.size(),
+                        foldedFields, foldedPointers,
                         preservedInitReject_ ? preservedInitReject_ : "ok",
                         Counts.c_str());
     }
   }
 #endif
-  LLVM_DEBUG(if (changed) dbgs() << "ejit-struct-field: replaced "
-                                 << replacements.size()
+  LLVM_DEBUG(if (changed) dbgs() << "ejit-struct-field: replaced " << Applied
                                  << " load(s) in " << F.getName() << "\n");
   return changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

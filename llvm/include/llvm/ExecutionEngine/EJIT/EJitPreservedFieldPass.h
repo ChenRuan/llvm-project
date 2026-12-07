@@ -45,6 +45,10 @@ private:
   std::optional<uint8_t> preservedGlobalInstance(
       const GlobalVariable &GV, const GVPeriodInfo &Info) const;
   void initPreservedDimensions(Module &M);
+  bool isRegisteredPointerRootLoad(const LoadInst *LI) const;
+  bool canMaterializePointerRoot(LoadInst *LI, const DataLayout &DL) const;
+  bool isAuthorizedPreservedLoad(LoadInst *LI, const DataLayout &DL,
+                                 const EJitFreeDimAssumptions &Assumed) const;
   Constant *tryReplacePreservedLoad(LoadInst *LI, const DataLayout &DL);
   Constant *tryReplacePreservedLoadImpl(
       LoadInst *LI, const DataLayout &DL,

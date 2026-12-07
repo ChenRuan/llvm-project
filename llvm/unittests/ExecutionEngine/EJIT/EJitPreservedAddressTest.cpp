@@ -424,6 +424,90 @@ static Instruction *named(Module &M, StringRef Name) {
   return nullptr;
 }
 
+TEST(EJitPreservedAddress, RegisteredPointerFieldRecoversMissingLoadTag) {
+  for (unsigned Cell : {0u, 1u, 5u})
+    for (auto Level :
+         {ejit::OptimizationLevel::L2, ejit::OptimizationLevel::L3})
+      for (bool Layout : {false, true})
+        for (bool MarkLeaf : {false, true}) {
+          Fixture F(Layout ? NestedPointer : NestedUnmarked);
+          LLVMContext C;
+          SMDiagnostic Error;
+          auto M = parseAssemblyString(F.source(), Error, C);
+          ASSERT_TRUE(M) << Error.getMessage().str();
+          M->setDataLayout("e-p:64:64-i64:64-n8:16:32:64-S128");
+          M->setTargetTriple(Triple("aarch64-unknown-linux-gnu"));
+          named(*M, "field")->setMetadata(MD_EJIT_PERIOD_CONST, nullptr);
+          if (!MarkLeaf)
+            named(*M, "value")->setMetadata(MD_EJIT_PERIOD_CONST, nullptr);
+          PeriodArrayRegistry R;
+          R.registerArray("cell", "cfg", &F.Root, 0);
+          ASSERT_TRUE(R.registerPointerPeriodBounds("leaf", F.Values.data(),
+                                                    sizeof(F.Values)));
+          SpecializationContext Spec;
+          Spec.fnName = "probe";
+          Spec.dimensions.push_back({"cell", static_cast<uint8_t>(Cell)});
+          Spec.optLevel = Level;
+          EJitOptimizer Opt(R, true);
+          Opt.runPipeline(*M, Spec);
+          ASSERT_FALSE(verifyModule(*M, &errs()));
+          EXPECT_EQ(countFieldLoads(*M), Layout && MarkLeaf ? 0u : 1u);
+          if (Layout && MarkLeaf) {
+            auto *Ret = cast<ReturnInst>(
+                M->getFunction("probe")->back().getTerminator());
+            auto *Value = dyn_cast<ConstantInt>(Ret->getReturnValue());
+            ASSERT_NE(Value, nullptr);
+            EXPECT_EQ(Value->getZExtValue(), F.Values[Cell]);
+          }
+          bool LiveCell = false;
+          for (Instruction &I : instructions(M->getFunction("probe")))
+            if (auto *Store = dyn_cast<StoreInst>(&I))
+              if (Store->getPointerOperand() == M->getGlobalVariable("seen"))
+                LiveCell |= Store->getValueOperand() ==
+                            M->getFunction("probe")->getArg(0);
+          EXPECT_TRUE(LiveCell);
+        }
+}
+
+TEST(EJitPreservedAddress, StableRootRefreshDoesNotFreezeLiveCellAddress) {
+  for (unsigned Generation : {1u, 2u}) {
+    Fixture F(Pointer);
+    std::array<uint32_t, 6> Replacement{17, 18, 19, 20, 21, 22};
+    if (Generation == 2)
+      F.Root = Replacement.data();
+    LLVMContext C;
+    SMDiagnostic Error;
+    auto M = parseAssemblyString(F.source(), Error, C);
+    ASSERT_TRUE(M);
+    M->setDataLayout("e-p:64:64-i64:64-n8:16:32:64-S128");
+    PeriodArrayRegistry R;
+    R.registerArray("cell", "cfg", &F.Root, 0);
+    SpecializationContext Spec;
+    Spec.fnName = "probe";
+    Spec.dimensions.push_back({"cell", 5});
+    auto *Field = cast<GetElementPtrInst>(named(*M, "field"));
+    IRBuilder<> B(named(*M, "value"));
+    auto Observe = M->getOrInsertFunction(
+        "observe_ptr",
+        FunctionType::get(B.getVoidTy(), {Field->getType()}, false));
+    B.CreateCall(Observe, {Field});
+    EJitPreservedFieldPass Pass(R);
+    Pass.setPreservedDimensions(Spec);
+    Pass.initFromModule(*M);
+    FunctionAnalysisManager AM;
+    Pass.run(*M->getFunction("probe"), AM);
+    ASSERT_FALSE(verifyModule(*M, &errs()));
+    EXPECT_EQ(named(*M, "root"), nullptr);
+    auto *Base = dyn_cast<ConstantExpr>(Field->getPointerOperand());
+    ASSERT_NE(Base, nullptr);
+    EXPECT_EQ(cast<ConstantInt>(Base->getOperand(0))->getZExtValue(),
+              reinterpret_cast<uintptr_t>(F.Root));
+    EXPECT_EQ(Field->getOperand(1), named(*M, "ci"));
+    EXPECT_EQ(named(*M, "ci")->getOperand(0),
+              M->getFunction("probe")->getArg(0));
+  }
+}
+
 static void checkRejection(
     Kind K, unsigned Cell,
     function_ref<void(Module &, Fixture &, PeriodArrayRegistry &)> Change) {
