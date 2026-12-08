@@ -13,6 +13,7 @@
 #include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
 #include "llvm/ExecutionEngine/EJIT/EJitPreservedFieldPass.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
+#include "llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
@@ -21,6 +22,7 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/TargetSelect.h"
+#include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "gtest/gtest.h"
 #include <array>
@@ -1623,6 +1625,193 @@ TEST(EJitPreservedPointer, CorrelatedPointerAndOffsetPhi) {
     EXPECT_FALSE(verifyModule(*M, &errs()));
   }
 }
+
+TEST(EJitPreservedPointer, SelectChecksEveryOwningRootAndCorrelatedOffset) {
+  // Select the loaded roots, or sink the load below a select of their slots.
+  // The latter is an InstCombine form of the same pointer PHI.
+  for (bool SelectSlots : {false, true})
+    for (unsigned Case = 0; Case != 11; ++Case) {
+      SCOPED_TRACE(::testing::Message() << SelectSlots << ',' << Case);
+      LLVMContext C;
+      auto M = parseValueIR(C, R"(
+        target datalayout = "e-p:64:64-i64:64"
+        @cfg = external global ptr, !ejit.metadata !0
+        @other = external global ptr, !ejit.metadata !0
+        define i32 @value(i8 %cell, i1 %choose) !ejit.metadata !2 {
+          %a = load ptr, ptr @cfg
+          %b = load ptr, ptr @other
+          %root = select i1 %choose, ptr %a, ptr %b
+          %offset = select i1 %choose, i64 0, i64 1
+          %p = getelementptr inbounds i32, ptr %root, i64 %offset
+          %v = load i32, ptr %p, !ejit.period_const !7
+          ret i32 %v
+        }
+        !0 = !{!1, !8}
+        !1 = !{!"ejit_group_indexed", !"cell", i32 0}
+        !2 = !{!3, !4}
+        !3 = !{!"ejit_entry"}
+        !4 = !{!"ejit_dim", !"cell", i32 0}
+        !7 = !{}
+        !8 = !{!"ejit_pointer_layout", i64 8, !9}
+        !9 = !{i64 0, i64 8}
+      )");
+      ASSERT_TRUE(M);
+      Function &F = *M->getFunction("value");
+      LoadInst *A = nullptr, *B = nullptr;
+      SelectInst *Root = nullptr, *Offset = nullptr;
+      for (Instruction &I : instructions(F)) {
+        if (I.getName() == "a") A = cast<LoadInst>(&I);
+        if (I.getName() == "b") B = cast<LoadInst>(&I);
+        if (I.getName() == "root") Root = cast<SelectInst>(&I);
+        if (I.getName() == "offset") Offset = cast<SelectInst>(&I);
+      }
+      ASSERT_TRUE(A && B && Root && Offset);
+      if (SelectSlots) {
+        IRBuilder<> Builder(Root);
+        auto *Slots = Builder.CreateSelect(F.getArg(1),
+            M->getGlobalVariable("cfg"), M->getGlobalVariable("other"));
+        auto *Load = Builder.CreateLoad(Builder.getPtrTy(), Slots);
+        Root->replaceAllUsesWith(Load);
+        Root->eraseFromParent();
+        A->eraseFromParent();
+        B->eraseFromParent();
+        A = B = Load;
+      }
+      if (Case == 5) B->setVolatile(true);
+      if (Case == 6) B->setAtomic(AtomicOrdering::Monotonic);
+      if (Case == 7) {
+        // Marking the selector free_dim must not freeze a live pointer arm.
+        MDNode *Free = MDNode::get(C, {MDString::get(C, "ejit_free_dim"),
+                                     MDString::get(C, ""),
+                                     ConstantAsMetadata::get(
+                                         ConstantInt::get(Type::getInt32Ty(C), 1))});
+        auto *MD = F.getMetadata(MD_EJIT_METADATA);
+        SmallVector<Metadata *, 4> Ops;
+        for (const MDOperand &Op : MD->operands()) Ops.push_back(Op.get());
+        Ops.push_back(Free);
+        F.setMetadata(MD_EJIT_METADATA, MDNode::get(C, Ops));
+      }
+      if (Case == 8) {
+        // A real cell condition, unlike free_dim, can select one live arm.
+        IRBuilder<> Builder(&F.getEntryBlock().front());
+        F.getArg(1)->replaceAllUsesWith(Builder.CreateICmpEQ(
+            F.getArg(0), Builder.getInt8(0)));
+      }
+      if (Case == 9) {
+        // Same select is not enough when the offset has an independent
+        // condition: the cross product includes a different field value.
+        IRBuilder<> Builder(Offset);
+        Offset->setCondition(Builder.CreateICmpEQ(F.getArg(0), Builder.getInt8(0)));
+      }
+      alignas(64) uint32_t LeftData[2] = {37, 99};
+      alignas(64) uint32_t RightData[2] = {99, 37};
+      if (Case == 1 || Case == 7 || Case == 8) RightData[1] = 41;
+      void *Left = LeftData, *Right = Case == 4 ? nullptr : RightData;
+      PeriodArrayRegistry R;
+      R.registerArray("cell", "cfg", &Left, 0);
+      ASSERT_TRUE(R.registerPointerPeriodBounds("cfg", Left, sizeof(LeftData)));
+      if (Case != 2) R.registerArray("cell", "other", &Right, 0);
+      if (Right)
+        ASSERT_TRUE(R.registerPointerPeriodBounds("other", Right,
+                        Case == 3 ? 4 : sizeof(RightData)));
+      if (Case == 10) Right = Left; // Stale registered pointee, not a new proof.
+      EJitPreservedFieldPass P(R);
+      P.setPreservedDimensions(valueContext());
+      P.initFromModule(*M);
+      FunctionAnalysisManager AM;
+      P.run(F, AM);
+      EXPECT_FALSE(verifyModule(*M, &errs()));
+      auto *V = dyn_cast<ConstantInt>(
+          cast<ReturnInst>(F.back().getTerminator())->getReturnValue());
+      EXPECT_EQ(V != nullptr, Case == 0 || Case == 8);
+      if (V) EXPECT_EQ(V->getZExtValue(), 37u);
+    }
+}
+
+#ifndef EJIT_FREESTANDING
+TEST(EJitPreservedPointer, NativePipelinePointerPhiBecomesSelect) {
+  ASSERT_FALSE(InitializeNativeTarget());
+  ASSERT_FALSE(InitializeNativeTargetAsmPrinter());
+  auto Builder = orc::JITTargetMachineBuilder::detectHost();
+  ASSERT_TRUE(bool(Builder));
+  auto Machine = Builder->createTargetMachine();
+  ASSERT_TRUE(bool(Machine));
+  for (bool Different : {false, true})
+    for (unsigned Cell : {0u, 5u})
+      for (auto Level : {ejit::OptimizationLevel::L2,
+                         ejit::OptimizationLevel::L3}) {
+        LLVMContext C;
+        auto M = parseValueIR(C, R"(
+          %Cell = type { [6 x %Trp] }
+          %Trp = type { i32, i32, [14 x i32] }
+          @cfg = external global ptr, !ejit.metadata !0
+          @other = external global ptr, !ejit.metadata !0
+          define i32 @value(i8 %cell, i1 %choose) !ejit.metadata !2 {
+          entry:
+            %c = zext i8 %cell to i64
+            br i1 %choose, label %left, label %right
+          left:
+            %a = load ptr, ptr @cfg
+            br label %join
+          right:
+            %b = load ptr, ptr @other
+            br label %join
+          join:
+            %root = phi ptr [ %a, %left ], [ %b, %right ]
+            %p = getelementptr %Cell, ptr %root, i64 %c, i32 0, i64 0, i32 0
+            %v = load i32, ptr %p, !ejit.period_const !7
+            %enabled = icmp eq i32 %v, 37
+            br i1 %enabled, label %yes, label %no
+          yes:
+            ret i32 19
+          no:
+            ret i32 23
+          }
+          !0 = !{!1, !8}
+          !1 = !{!"ejit_group_indexed", !"cell", i32 0}
+          !2 = !{!3, !4}
+          !3 = !{!"ejit_entry"}
+          !4 = !{!"ejit_dim", !"cell", i32 0}
+          !7 = !{}
+          !8 = !{!"ejit_pointer_layout", i64 384, !9}
+          !9 = !{i64 0, i64 4}
+        )");
+        ASSERT_TRUE(M);
+        M->setDataLayout((*Machine)->createDataLayout());
+        M->setTargetTriple((*Machine)->getTargetTriple());
+        alignas(64) uint32_t LeftData[6 * 96]{};
+        alignas(64) uint32_t RightData[6 * 96]{};
+        for (unsigned I = 0; I != 6; ++I) {
+          LeftData[I * 96] = 37;
+          RightData[I * 96] = Different ? 41 : 37;
+        }
+        void *Left = LeftData, *Right = RightData;
+        PeriodArrayRegistry R;
+        R.registerArray("cell", "cfg", &Left, 0);
+        R.registerArray("cell", "other", &Right, 0);
+        ASSERT_TRUE(R.registerPointerPeriodBounds("cfg", Left, sizeof(LeftData)));
+        ASSERT_TRUE(R.registerPointerPeriodBounds("other", Right, sizeof(RightData)));
+        auto Spec = valueContext(Cell);
+        Spec.tier = CompileTier::PGOUse;
+        Spec.optLevel = Level;
+        EJitOptimizer O(R, true, Machine->get());
+        O.runPipeline(*M, Spec);
+        EXPECT_FALSE(verifyModule(*M, &errs()));
+        unsigned Marked = 0;
+        for (Instruction &I : instructions(M->getFunction("value")))
+          if (auto *LI = dyn_cast<LoadInst>(&I))
+            Marked += LI->hasMetadata(MD_EJIT_PERIOD_CONST);
+        if (Marked != (Different ? 1u : 0u)) M->print(errs(), nullptr);
+        EXPECT_EQ(Marked, Different ? 1u : 0u);
+        if (!Different) {
+          auto *V = dyn_cast<ConstantInt>(cast<ReturnInst>(
+              M->getFunction("value")->back().getTerminator())->getReturnValue());
+          EXPECT_NE(V, nullptr);
+          if (V) EXPECT_EQ(V->getZExtValue(), 19u);
+        }
+      }
+}
+#endif
 
 TEST(EJitPreservedPointer, LoopCarriedPointerPhiIsNotAFieldWitness) {
   LLVMContext C;
