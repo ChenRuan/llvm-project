@@ -2341,10 +2341,17 @@ Constant *tryReplacePhiWitness(
     return nullptr;
   SmallPtrSet<const Value *, 16> Active, Visited;
   SmallVector<const PHINode *, 4> Phis;
+  SmallVector<const SelectInst *, 4> Selects;
   unsigned Witnesses = 1;
   if (!collectPhiWitnesses(LI->getPointerOperand(), Active, Visited, Phis,
-                           Witnesses) || Phis.empty())
+                           Witnesses, 0, true, &Selects) ||
+      (Phis.empty() && Selects.empty()))
     return nullptr;
+
+  SmallVector<const Value *, 4> Conditions;
+  for (const SelectInst *SI : Selects)
+    if (!llvm::is_contained(Conditions, SI->getCondition()))
+      Conditions.push_back(SI->getCondition());
 
   const GlobalVariable *GV = findRootGV(LI->getPointerOperand());
   auto Global = Globals.find(GV);
@@ -2364,6 +2371,17 @@ Constant *tryReplacePhiWitness(
       unsigned Count = PN->getNumIncomingValues();
       Selected.phiInputs[PN] = PN->getIncomingValue(Choice % Count);
       Choice /= Count;
+    }
+    // InstCombine can turn a pointer PHI into a select. Keep pointer and
+    // offset selects with the same condition correlated, and check both
+    // arms even if free_dim supplied a scalar witness for the condition.
+    for (const Value *Condition : Conditions) {
+      bool TrueArm = Choice % 2;
+      Choice /= 2;
+      for (const SelectInst *SI : Selects)
+        if (SI->getCondition() == Condition)
+          Selected.selectInputs[SI] =
+              TrueArm ? SI->getTrueValue() : SI->getFalseValue();
     }
     Constant *C = tryReplacePeriodAbsoluteAddress(
         LI, *LI->getFunction(), Globals, Fields, Registry, DL, Selected);
