@@ -719,7 +719,7 @@ TEST(EJitFinalCodeIdentity, FrozenProvenanceDoesNotChangeIdentity) {
   EXPECT_TRUE(A->identity().equals(B->identity()));
 }
 
-TEST(EJitFinalCodeIdentity, SelectFieldWitnessSixCellsSixTrps) {
+static void checkFieldWitnessSixCellsSixTrps(bool HelperReturn) {
   struct Row { uint32_t Value[6]; };
   alignas(64) Row Rows[13]{};
   void *Left = Rows;
@@ -767,6 +767,30 @@ TEST(EJitFinalCodeIdentity, SelectFieldWitnessSixCellsSixTrps) {
         EJitCandidateCapture Capture(Directory, scope(), {}, {true, 256});
         auto TSM = parse(IR);
         TSM.withModuleDo([&](Module &M) {
+          if (HelperReturn) {
+            auto &C = M.getContext();
+            auto *Entry = M.getFunction("f");
+            GetElementPtrInst *Old = nullptr;
+            for (BasicBlock &BB : *Entry)
+              for (Instruction &I : BB)
+                if (I.getName() == "p") Old = cast<GetElementPtrInst>(&I);
+            ASSERT_NE(Old, nullptr);
+            auto *Helper = Function::Create(
+                FunctionType::get(PointerType::getUnqual(C),
+                    {Type::getInt8Ty(C), Type::getInt8Ty(C)}, false),
+                GlobalValue::InternalLinkage, "get_cfg", M);
+            Helper->addFnAttr(Attribute::NoInline);
+            IRBuilder<> H(BasicBlock::Create(C, "entry", Helper));
+            auto *Root = H.CreateLoad(PointerType::getUnqual(C),
+                                      M.getGlobalVariable("cfg"));
+            auto *CI = H.CreateZExt(Helper->getArg(0), H.getInt64Ty());
+            auto *TI = H.CreateZExt(Helper->getArg(1), H.getInt64Ty());
+            H.CreateRet(H.CreateGEP(Old->getSourceElementType(), Root, {CI, TI}));
+            IRBuilder<> B(Old);
+            Old->replaceAllUsesWith(B.CreateCall(
+                Helper, {Entry->getArg(0), Entry->getArg(1)}));
+            Old->eraseFromParent();
+          }
           SpecializationContext X;
           X.fnName = "f";
           X.tier = CompileTier::PGOUse;
@@ -795,6 +819,14 @@ TEST(EJitFinalCodeIdentity, SelectFieldWitnessSixCellsSixTrps) {
       }
     EXPECT_EQ(Groups.size(), DifferentMembers ? 36u : 1u);
   }
+}
+
+TEST(EJitFinalCodeIdentity, SelectFieldWitnessSixCellsSixTrps) {
+  checkFieldWitnessSixCellsSixTrps(false);
+}
+
+TEST(EJitFinalCodeIdentity, HelperReturnWitnessSixCellsSixTrps) {
+  checkFieldWitnessSixCellsSixTrps(true);
 }
 
 TEST(EJitFinalCodeIdentity, RetainsConstantsHelperBodiesAndSemanticMetadata) {
