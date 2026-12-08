@@ -719,6 +719,84 @@ TEST(EJitFinalCodeIdentity, FrozenProvenanceDoesNotChangeIdentity) {
   EXPECT_TRUE(A->identity().equals(B->identity()));
 }
 
+TEST(EJitFinalCodeIdentity, SelectFieldWitnessSixCellsSixTrps) {
+  struct Row { uint32_t Value[6]; };
+  alignas(64) Row Rows[13]{};
+  void *Left = Rows;
+  void *Right = Rows + 6; // Deliberately adjacent registered objects.
+  const char *IR = R"(
+    @cfg = external global ptr, !ejit.metadata !0
+    @other = external global ptr, !ejit.metadata !0
+    define i32 @f(i8 %cell, i8 %trp, i1 %choose) !ejit.metadata !2 {
+      %a = load ptr, ptr @cfg
+      %b = load ptr, ptr @other
+      %root = select i1 %choose, ptr %a, ptr %b
+      %c = zext i8 %cell to i64
+      %t = zext i8 %trp to i64
+      %p = getelementptr [6 x i32], ptr %root, i64 %c, i64 %t
+      %v = load i32, ptr %p, !ejit.period_const !7
+      ret i32 %v
+    }
+    !0 = !{!1, !8}
+    !1 = !{!"ejit_group_indexed", !"cell", i32 0}
+    !2 = !{!3, !4, !5}
+    !3 = !{!"ejit_entry"}
+    !4 = !{!"ejit_dim", !"cell", i32 0}
+    !5 = !{!"ejit_dim", !"trp", i32 1}
+    !7 = !{}
+    !8 = !{!"ejit_pointer_layout", i64 24, !9}
+    !9 = !{i64 0, i64 24}
+  )";
+  for (bool DifferentMembers : {false, true}) {
+    for (unsigned C = 0; C != 6; ++C)
+      for (unsigned T = 0; T != 6; ++T)
+        Rows[C].Value[T] = Rows[C + 6].Value[T] =
+            37 + (DifferentMembers ? C * 6 + T : 0);
+    std::vector<std::unique_ptr<EJitPreparedCode>> Groups;
+    for (uint8_t Cell = 0; Cell != 6; ++Cell)
+      for (uint8_t Trp = 0; Trp != 6; ++Trp) {
+        SCOPED_TRACE(::testing::Message() << DifferentMembers << ','
+                     << unsigned(Cell) << ',' << unsigned(Trp));
+        PeriodArrayRegistry Registry;
+        Registry.registerArray("cell", "cfg", &Left, 0);
+        Registry.registerArray("cell", "other", &Right, 0);
+        ASSERT_TRUE(Registry.registerPointerPeriodBounds("cfg", Left, 6 * sizeof(Row)));
+        ASSERT_TRUE(Registry.registerPointerPeriodBounds("other", Right, 6 * sizeof(Row)));
+        EJitOptimizer O(Registry, true);
+        EJitCandidateDirectory Directory;
+        EJitCandidateCapture Capture(Directory, scope(), {}, {true, 256});
+        auto TSM = parse(IR);
+        TSM.withModuleDo([&](Module &M) {
+          SpecializationContext X;
+          X.fnName = "f";
+          X.tier = CompileTier::PGOUse;
+          X.dimensions.push_back({"cell", Cell});
+          X.dimensions.push_back({"trp", Trp});
+          X.candidateCapture = &Capture;
+          O.runPipeline(M, X);
+          EXPECT_GE(Capture.frozen.count, 1u);
+          EXPECT_EQ(Capture.frozen.omitted, 0u);
+          for (BasicBlock &BB : *M.getFunction("f"))
+            for (Instruction &I : BB)
+              EXPECT_FALSE(isa<LoadInst>(I));
+          auto *V = dyn_cast<ConstantInt>(cast<ReturnInst>(
+              M.getFunction("f")->back().getTerminator())->getReturnValue());
+          ASSERT_NE(V, nullptr);
+          EXPECT_EQ(V->getZExtValue(), Rows[Cell].Value[Trp]);
+          EXPECT_FALSE(verifyModule(M, &errs()));
+          O.clearAnalyses();
+        });
+        auto Code = cantFail(EJitPreparedCode::create(std::move(TSM), scope(), {}));
+        ASSERT_TRUE(Code);
+        bool Found = false;
+        for (const auto &Group : Groups)
+          Found |= Group->identity().equals(Code->identity());
+        if (!Found) Groups.push_back(std::move(Code));
+      }
+    EXPECT_EQ(Groups.size(), DifferentMembers ? 36u : 1u);
+  }
+}
+
 TEST(EJitFinalCodeIdentity, RetainsConstantsHelperBodiesAndSemanticMetadata) {
   const char *Pairs[][2] = {
       {Simple, "define i32 @f(i32 %x) { %y = add i32 %x, 9 ret i32 %y }"},
