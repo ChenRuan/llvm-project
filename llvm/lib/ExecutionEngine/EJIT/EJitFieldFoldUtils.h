@@ -27,6 +27,9 @@ inline constexpr unsigned kMaxPhiWitnessNodes = 64;
 
 Function *getDirectCallee(CallBase &CB);
 
+const Value *getSelectedWitnessInput(const Value *V,
+                                    const EJitFreeDimAssumptions &Assumed);
+
 std::optional<APInt>
 evalWithAssumed(const Value *V, const EJitFreeDimAssumptions &Assumed,
                 unsigned Depth);
@@ -83,7 +86,8 @@ bool collectPhiWitnesses(
     const Value *V, SmallPtrSetImpl<const Value *> &Active,
     SmallPtrSetImpl<const Value *> &Visited,
     SmallVectorImpl<const PHINode *> &Phis, unsigned &Witnesses,
-    unsigned Depth = 0, bool AllowPointerPhis = false);
+    unsigned Depth = 0, bool AllowPointerPhis = false,
+    SmallVectorImpl<const SelectInst *> *Selects = nullptr);
 
 Constant *
 tryReplacePeriodPointerBase(LoadInst *LI, const GVPeriodMap &gvMap,

@@ -58,6 +58,30 @@ Different values, missing registration, stale/short/null roots,
 ambiguous registrations, loop-carried PHIs and exhausted budgets remain
 unfolded. The ordinary specialization PHI policy is unchanged.
 
+### Selects produced by CFG simplification
+
+The preserved pass also enumerates scalar-condition selects, including
+`select(load @a, load @b)` and `load(select(@a, @b))`. Selects using the same
+condition take correlated arms, including pointer/offset pairs. Each arm
+retains its owning-root checks; only equal field results replace a load.
+Only real dimension facts may eliminate an arm. A scalar free_dim marker
+does not authorize freezing a pointer choice. Live dimensions, stores and
+escaping addresses are not rewritten by this comparison. Combined PHI/select
+enumeration retains the existing 16-witness and bounded traversal limits.
+
+An explicit named registration beginning exactly at its current pointee
+distinguishes a legitimate adjacent object from the preceding object's
+one-past address. Other overlapping/containing bounds still apply, as do the
+owning registration's full range checks. Without that exact registration,
+one-past pointers remain rejected and cannot borrow neighbor or allocator
+bounds. This does not relax unknown-root or stale-registration handling.
+
+Coverage includes direct select forms, correlated and independent conditions,
+real-dimension versus free_dim conditions, different values and invalid roots,
+and the complete native-target O2/O3 pipeline. The representative stack also
+compares final exact identities for 6 cells x 6 TRPs: equal fields form one
+group, while 36 different field values remain 36 independent identities.
+
 The v14-shaped static object reads at byte offsets 5 (i8) and 95 (i16,
 align 1) already fold in the existing pipeline, including dependent branch
 cleanup, in both modes and byte orders. Those shapes alone do not reproduce

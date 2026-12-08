@@ -83,6 +83,7 @@ void EJitPreservedFieldPass::initPreservedDimensions(Module &M) {
   preservedArgs_.values.clear();
   preservedLoadArgs_.values.clear();
   preservedLoadArgs_.phiInputs.clear();
+  preservedLoadArgs_.selectInputs.clear();
   preservedLoadArgs_.hasLocalMarkers = false;
   preservedFunctions_.clear();
   if (!preservedContextValid_) {
@@ -312,11 +313,11 @@ getPreservedOffset(const Value *Ptr, const DataLayout &DL,
       Ptr = Input->second;
       continue;
     }
-    if (const auto *Phi = dyn_cast<PHINode>(Ptr)) {
-      auto Selected = Assumed.phiInputs.find(Phi);
-      if (Selected == Assumed.phiInputs.end())
+    if (isa<PHINode, SelectInst>(Ptr)) {
+      const Value *Selected = getSelectedWitnessInput(Ptr, Assumed);
+      if (!Selected)
         return std::nullopt;
-      Ptr = Selected->second;
+      Ptr = Selected;
       continue;
     }
     if (isa<GlobalVariable>(Ptr) || isa<Argument>(Ptr))
@@ -439,11 +440,11 @@ EJitPreservedFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
       Base = Input->second;
       continue;
     }
-    if (const auto *Phi = dyn_cast<PHINode>(Base)) {
-      auto Selected = Assumed.phiInputs.find(Phi);
-      if (Selected == Assumed.phiInputs.end())
-        return Reject("unresolved-pointer-phi");
-      Base = Selected->second;
+    if (isa<PHINode, SelectInst>(Base)) {
+      const Value *Selected = getSelectedWitnessInput(Base, Assumed);
+      if (!Selected)
+        return Reject("unresolved-pointer-choice");
+      Base = Selected;
       continue;
     }
     if (const auto *GEP = dyn_cast<GEPOperator>(Base))
@@ -477,6 +478,7 @@ EJitPreservedFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
       return Reject("witness-endian-mismatch");
     EJitFreeDimAssumptions SlotFacts = preservedArgs_;
     SlotFacts.phiInputs = Assumed.phiInputs;
+    SlotFacts.selectInputs = Assumed.selectInputs;
     auto SlotAddress = getPreservedOffset(Pointer->getPointerOperand(), DL,
                                           SlotFacts, preservedPointerInputs_);
     const auto *GV = SlotAddress && !SlotAddress->second
@@ -490,6 +492,7 @@ EJitPreservedFieldPass::tryReplacePreservedPointerLoad(LoadInst *LI,
         return Reject("unauthorized-pointer-hop");
       EJitFreeDimAssumptions Actual = preservedArgs_;
       Actual.phiInputs = Assumed.phiInputs;
+      Actual.selectInputs = Assumed.selectInputs;
       Constant *P = tryReplacePreservedLoadImpl(
           const_cast<LoadInst *>(Pointer), DL, Actual, Depth + 1);
       auto *CE = dyn_cast_or_null<ConstantExpr>(P);
@@ -715,6 +718,7 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoadImpl(
     // for a scalar field is not permission to freeze which object is selected.
     PointerFacts = preservedArgs_;
     PointerFacts.phiInputs = Assumed.phiInputs;
+    PointerFacts.selectInputs = Assumed.selectInputs;
     AddressFacts = &PointerFacts;
   }
   // A missing load tag can be recovered only from the registered pointer
@@ -913,9 +917,11 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoad(LoadInst *LI,
     return C;
   SmallPtrSet<const Value *, 16> Active, Visited;
   SmallVector<const PHINode *, 4> Phis;
+  SmallVector<const SelectInst *, 4> Selects;
   unsigned Count = 1;
   if (!collectPhiWitnesses(LI->getPointerOperand(), Active, Visited, Phis,
-                           Count, 0, true) || Phis.empty())
+                           Count, 0, true, &Selects) ||
+      (Phis.empty() && Selects.empty()))
     return nullptr;
 
   // Only real dimension facts can make an edge unreachable. A free-dim
@@ -967,6 +973,24 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoad(LoadInst *LI,
       return Reject("phi-witness-budget-or-unreachable");
     Count *= Inputs.back().size();
   }
+  DenseMap<const Value *, unsigned> Conditions;
+  SmallVector<SmallVector<bool, 2>, 4> Arms;
+  for (const SelectInst *SI : Selects) {
+    const Value *Condition = SI->getCondition();
+    if (Conditions.count(Condition))
+      continue;
+    Conditions[Condition] = Arms.size();
+    Arms.emplace_back();
+    if (auto Known = evalWithAssumed(Condition, preservedArgs_, 0))
+      Arms.back().push_back(!Known->isZero());
+    else {
+      Arms.back().push_back(false);
+      Arms.back().push_back(true);
+    }
+    if (Arms.back().size() > kMaxPhiWitnesses / Count)
+      return Reject("select-witness-budget-exhausted");
+    Count *= Arms.back().size();
+  }
   Constant *Common = nullptr;
   for (unsigned N = 0; N != Count; ++N) {
     EJitFreeDimAssumptions Selected = preservedLoadArgs_;
@@ -979,11 +1003,20 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoad(LoadInst *LI,
     for (const PHINode *Phi : Phis)
       Selected.phiInputs[Phi] = Phi->getIncomingValueForBlock(
           Predecessors[Groups.lookup(Phi->getParent())]);
+    SmallVector<bool, 4> Truth;
+    for (const auto &Possible : Arms) {
+      Truth.push_back(Possible[Choice % Possible.size()]);
+      Choice /= Possible.size();
+    }
+    for (const SelectInst *SI : Selects)
+      Selected.selectInputs[SI] = Truth[Conditions.lookup(SI->getCondition())]
+                                     ? SI->getTrueValue() : SI->getFalseValue();
     Constant *C = tryReplacePreservedLoadImpl(LI, DL, Selected);
     if (!C)
       return nullptr;
     if (Common && Common != C)
-      return Reject("phi-values-differ");
+      return Reject(Selects.empty() ? "phi-values-differ"
+                                   : "select-values-differ");
     Common = C;
   }
   return Common;

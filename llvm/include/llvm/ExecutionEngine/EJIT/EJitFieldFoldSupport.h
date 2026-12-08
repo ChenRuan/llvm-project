@@ -25,6 +25,7 @@
 
 namespace llvm {
 class PHINode;
+class SelectInst;
 class LoadInst;
 namespace ejit {
 
@@ -53,6 +54,9 @@ struct EJitFreeDimAssumptions {
   // Per-candidate PHI edges, not new free-dim permissions. Populated only by
   // the bounded all-incoming-values comparison; live SSA is never rewritten.
   DenseMap<const PHINode *, const Value *> phiInputs;
+  // Correlated select arms from the same bounded comparison, not assumptions
+  // about the condition's runtime value.
+  DenseMap<const SelectInst *, const Value *> selectInputs;
   // Set only while collecting validated local marker calls. The pass never
   // creates markers, so marker-free modules need no dependency graph walks.
   bool hasLocalMarkers = false;

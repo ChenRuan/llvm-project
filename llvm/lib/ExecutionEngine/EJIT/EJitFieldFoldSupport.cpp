@@ -177,6 +177,19 @@ static bool usesLocalFreeDim(const Value *V,
 /// is not one this pass should be reasoning about.
 static constexpr unsigned kMaxAssumedEvalDepth = 16;
 
+const Value *getSelectedWitnessInput(const Value *V,
+                                    const EJitFreeDimAssumptions &Assumed) {
+  if (const auto *PN = dyn_cast<PHINode>(V)) {
+    auto It = Assumed.phiInputs.find(PN);
+    return It == Assumed.phiInputs.end() ? nullptr : It->second;
+  }
+  if (const auto *SI = dyn_cast<SelectInst>(V)) {
+    auto It = Assumed.selectInputs.find(SI);
+    return It == Assumed.selectInputs.end() ? nullptr : It->second;
+  }
+  return nullptr;
+}
+
 /// Constant-fold an integer expression, taking the value of any argument in
 /// \p Assumed from that map. Returns std::nullopt when the expression reaches
 /// anything else — a load, a call, an unmapped argument, an unhandled opcode —
@@ -275,6 +288,8 @@ evalWithAssumed(const Value *V, const EJitFreeDimAssumptions &Assumed,
     return Res;
   }
   case Instruction::Select: {
+    if (const Value *Input = getSelectedWitnessInput(V, Assumed))
+      return evalWithAssumed(Input, Assumed, Depth + 1);
     auto C = evalWithAssumed(Op->getOperand(0), Assumed, Depth + 1);
     if (!C)
       return std::nullopt;
@@ -429,7 +444,8 @@ computeGEPOffset(const GEPOperator *GEP, const DataLayout &DL,
       IdxList.push_back(*I);
       continue;
     }
-    if (Assumed.values.empty() && Assumed.phiInputs.empty())
+    if (Assumed.values.empty() && Assumed.phiInputs.empty() &&
+        Assumed.selectInputs.empty())
       return std::nullopt;
     auto Folded = evalWithAssumed(*I, Assumed, 0);
     if (!Folded)
@@ -852,7 +868,8 @@ static std::optional<APInt> computeAbsoluteGEPOffset(
       Indices.push_back(CI->getValue());
       continue;
     }
-    if (Assumed.values.empty() && Assumed.phiInputs.empty())
+    if (Assumed.values.empty() && Assumed.phiInputs.empty() &&
+        Assumed.selectInputs.empty())
       return std::nullopt;
     auto Folded = evalWithAssumed(*I, Assumed, 0);
     if (!Folded || Folded->getBitWidth() > 64)
@@ -990,9 +1007,11 @@ collectAbsoluteGEPChain(const Value *Ptr, const DataLayout &DL,
   const Value *V = Ptr;
   unsigned Steps = 0;
   while (V) {
-    if ((Witness || !Assumed.phiInputs.empty()) && ++Steps > 32)
+    if ((Witness || !Assumed.phiInputs.empty() || !Assumed.selectInputs.empty()) &&
+        ++Steps > 32)
       return std::nullopt;
-    if (!Assumed.phiInputs.empty() && hasIntermediateAddressSpaceCast(V))
+    if ((!Assumed.phiInputs.empty() || !Assumed.selectInputs.empty()) &&
+        hasIntermediateAddressSpaceCast(V))
       return std::nullopt;
     if (Witness && Witness->pointerInputs) {
       auto It = Witness->pointerInputs->find(V);
@@ -1007,11 +1026,11 @@ collectAbsoluteGEPChain(const Value *Ptr, const DataLayout &DL,
     } else {
       V = V->stripPointerCasts();
     }
-    if (const auto *Phi = dyn_cast<PHINode>(V)) {
-      auto Selected = Assumed.phiInputs.find(Phi);
-      if (Selected == Assumed.phiInputs.end())
+    if (isa<PHINode, SelectInst>(V)) {
+      const Value *Selected = getSelectedWitnessInput(V, Assumed);
+      if (!Selected)
         return std::nullopt;
-      V = Selected->second;
+      V = Selected;
       continue;
     }
     auto *GEP = dyn_cast<GEPOperator>(V);
@@ -1446,6 +1465,7 @@ matchesFlattenedPreservedRow(const AbsoluteGEPChain &Chain, StringRef Period,
   EJitFreeDimAssumptions Invariant;
   Invariant.values = Witness->dimensions;
   Invariant.phiInputs = Assumed.phiInputs;
+  Invariant.selectInputs = Assumed.selectInputs;
   Invariant.values.erase(Dim);
   APInt Scale(64, 0), Offset(64, 0), RowSpan(64, 0), MaxOffset(64, 0);
   for (const GEPOperator *GEP : Chain.LeafToRoot) {
@@ -1533,6 +1553,7 @@ hasConstantWitnessElement(const AbsoluteGEPChain &Chain, uintptr_t Base,
   APInt Current = Chain.RootAddress;
   EJitFreeDimAssumptions NoAssumed;
   NoAssumed.phiInputs = Assumed.phiInputs;
+  NoAssumed.selectInputs = Assumed.selectInputs;
   if (Witness)
     NoAssumed.values = Witness->dimensions;
   for (auto It = Chain.LeafToRoot.rbegin(); It != Chain.LeafToRoot.rend();
@@ -1672,7 +1693,7 @@ const uint8_t *findPeriodAbsoluteAddress(
   }
   const uintptr_t Target = static_cast<uintptr_t>(TargetValue->getZExtValue());
   if ((usesLocalFreeDim(LI->getPointerOperand(), Assumed) ||
-       !Assumed.phiInputs.empty()) &&
+       !Assumed.phiInputs.empty() || !Assumed.selectInputs.empty()) &&
       (Target % LI->getAlign().value() ||
        Target % DL.getABITypeAlign(LI->getType()).value())) {
     Note("witness-alignment-mismatch");
@@ -1725,13 +1746,19 @@ const uint8_t *findPeriodAbsoluteAddress(
                 (Static ? 0 : Instance->second))
           CandidatePriority = 3;
       }
-      if (Witness &&
-          !reg.isWithinExplicitPointerBounds(Pointee, Target, AccessSize)) {
+      const std::string Name = GV->getName().str();
+      const auto *OwnBounds = reg.getPointerPeriodBounds(Name);
+      // A named registration at this exact start identifies a distinct
+      // object, even if it is adjacent to another object's one-past address.
+      // Keep all containing/overlapping alias limits; an unregistered
+      // one-past pointer still cannot borrow allocator or neighbor bounds.
+      const bool OwnStart = OwnBounds && OwnBounds->base == Pointee;
+      if (Witness && !reg.isWithinExplicitPointerBounds(
+                         Pointee, Target, AccessSize, !OwnStart)) {
         Note("explicit-alias-bounds", CandidatePriority);
         continue;
       }
-      const std::string Name = GV->getName().str();
-      const bool Explicit = reg.getPointerPeriodBounds(Name);
+      const bool Explicit = OwnBounds;
       // Preserve existing constant-address matches before consulting discovery.
       // Explicit bounds always select strict checking, including on failure.
       if ((!Witness || LegacyRoot) && !Explicit && !UsedAssumption && PointeeBase &&
@@ -2232,7 +2259,8 @@ bool collectPhiWitnesses(
     const Value *V, SmallPtrSetImpl<const Value *> &Active,
     SmallPtrSetImpl<const Value *> &Visited,
     SmallVectorImpl<const PHINode *> &Phis, unsigned &Witnesses,
-    unsigned Depth, bool AllowPointerPhis) {
+    unsigned Depth, bool AllowPointerPhis,
+    SmallVectorImpl<const SelectInst *> *Selects) {
   if (Depth > kMaxAssumedEvalDepth)
     return false;
   // A local free-dim call is a value boundary. In particular, do not inspect
@@ -2243,7 +2271,7 @@ bool collectPhiWitnesses(
   if (const auto *LI = dyn_cast<LoadInst>(V)) {
     if (AllowPointerPhis && LI->isSimple() && LI->getType()->isPointerTy())
       return collectPhiWitnesses(LI->getPointerOperand(), Active, Visited, Phis,
-                                 Witnesses, Depth + 1, AllowPointerPhis);
+                                 Witnesses, Depth + 1, AllowPointerPhis, Selects);
     return true;
   }
   if (isa<Constant, Argument, CallBase>(V))
@@ -2270,9 +2298,33 @@ bool collectPhiWitnesses(
     Witnesses *= Count;
     Phis.push_back(PN);
   }
+  if (const auto *SI = dyn_cast<SelectInst>(I); SI && Selects) {
+    if (!SI->getCondition()->getType()->isIntegerTy(1) ||
+        (!SI->getType()->isIntegerTy() &&
+         !(AllowPointerPhis && SI->getType()->isPointerTy())))
+      return false;
+    bool NewCondition = llvm::none_of(*Selects, [&](const SelectInst *Other) {
+      return Other->getCondition() == SI->getCondition();
+    });
+    if (NewCondition) {
+      if (Witnesses > kMaxPhiWitnesses / 2)
+        return false;
+      Witnesses *= 2;
+    }
+    Selects->push_back(SI);
+    // The condition is a choice, not another address expression. Enumerate
+    // its two arms without borrowing free-dim facts to discard a live arm.
+    for (const Value *Arm : {SI->getTrueValue(), SI->getFalseValue()})
+      if (!collectPhiWitnesses(Arm, Active, Visited, Phis, Witnesses,
+                               Depth + 1, AllowPointerPhis, Selects))
+        return false;
+    Active.erase(V);
+    Visited.insert(V);
+    return true;
+  }
   for (const Use &Op : I->operands())
     if (!collectPhiWitnesses(Op.get(), Active, Visited, Phis, Witnesses,
-                             Depth + 1, AllowPointerPhis))
+                             Depth + 1, AllowPointerPhis, Selects))
       return false;
   Active.erase(V);
   Visited.insert(V);
