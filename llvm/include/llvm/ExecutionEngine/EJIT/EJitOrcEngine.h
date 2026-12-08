@@ -74,6 +74,11 @@ bool shouldCaptureDump(CompileTier tier, StringRef filter, StringRef fnName);
 /// view and printDumpedModule() for the complete module.
 void setDumpFuncFilter(const std::string &name);
 
+enum class DumpFormat : uint32_t { IR = 1, Assembly = 2, Both = 3 };
+/// Select capture work as well as stored text. IR-only skips diagnostic ASM
+/// codegen; ASM-only skips IR text rendering. Does not affect file dumps.
+void setDumpFuncFilter(const std::string &name, DumpFormat format);
+
 /// Bind the optional shared taskpool dump state. In a shared-taskpool build
 /// this lets any core set the dump filter and discover which worker core owns
 /// the latest capture. Full IR/ASM payloads remain in the worker-local dump
@@ -87,6 +92,8 @@ void setDumpSharedState(EJitSharedTaskPoolState *state);
 /// Returns true when a local payload was printed or matching remote-owner
 /// metadata was found.
 bool printDumped(const char *name);
+/// Select already-saved text without regenerating either representation.
+bool printDumped(const char *name, DumpFormat format);
 
 /// Print the complete specialization module captured for \p name (or every
 /// saved module when \p name is null/empty). Payloads are worker-local; unlike

@@ -343,13 +343,23 @@ static std::string &dumpFuncFilter() {
   return Filter;
 }
 
+static DumpFormat &dumpCaptureFormat() {
+  static DumpFormat Format = DumpFormat::Both;
+  return Format;
+}
+
 EJitSharedTaskPoolState *gDumpSharedState = nullptr;
 
 void setDumpFuncFilter(const std::string &name) {
+  setDumpFuncFilter(name, DumpFormat::Both);
+}
+
+void setDumpFuncFilter(const std::string &name, DumpFormat format) {
   std::string &Filter = dumpFuncFilter();
   {
     std::lock_guard<DumpMutexType> lock(dumpMutex());
     Filter = name;
+    dumpCaptureFormat() = format;
     EJIT_DIAG_DEBUG("set_dump_filter value=%s &filter=%p",
                     Filter.empty() ? "(off)" : Filter.c_str(), (void *)&Filter);
   }
@@ -376,7 +386,11 @@ void setDumpFuncFilter(const std::string &name) {
     D.keyLo = 0;
     D.workerCore = kEJitInvalidCoreId;
     D.resultName[0] = 0;
-    D.filterEnabled.storeRelease(len ? 1u : 0u);
+    // Keep the legacy enabled value 1 for both formats. Bits 1/2 select
+    // IR-only/ASM-only without changing the shared-state layout.
+    const uint32_t FormatBits = format == DumpFormat::IR ? 2u
+                               : format == DumpFormat::Assembly ? 4u : 0u;
+    D.filterEnabled.storeRelease(len ? 1u | FormatBits : 0u);
     D.lock.storeRelease(0);
     EJIT_DIAG_DEBUG("set_dump_filter shared enabled=%u len=%u &shared=%p",
                     len ? 1u : 0u, len, (void *)gDumpSharedState);
@@ -392,12 +406,14 @@ void setDumpSharedState(EJitSharedTaskPoolState *state) {
   // (possibly a different core) sees an empty shared filter and never captures,
   // even though the producer thinks dump is armed.
   std::string filter;
+  DumpFormat format;
   {
     std::lock_guard<DumpMutexType> lock(dumpMutex());
     filter = dumpFuncFilter();
+    format = dumpCaptureFormat();
   }
   if (gDumpSharedState && !filter.empty())
-    setDumpFuncFilter(filter);
+    setDumpFuncFilter(filter, format);
 }
 
 static void sharedDumpLock(EJitSharedDumpState &D) {
@@ -408,30 +424,35 @@ static void sharedDumpLock(EJitSharedDumpState &D) {
 
 static void sharedDumpUnlock(EJitSharedDumpState &D) { D.lock.storeRelease(0); }
 
-static bool getSharedDumpFilter(std::string &out) {
+static bool getSharedDumpFilter(std::string &out, DumpFormat &format) {
   if (!gDumpSharedState)
     return false;
   EJitSharedDumpState &D = gDumpSharedState->dump;
   sharedDumpLock(D);
-  bool enabled = D.filterEnabled.loadAcquire() != 0;
+  const uint32_t Flags = D.filterEnabled.loadAcquire();
+  bool enabled = (Flags & 1u) != 0;
   if (enabled) {
     uint32_t len = D.filterLen;
     if (len >= kEJitSharedDumpNameBytes)
       len = kEJitSharedDumpNameBytes - 1;
     out.assign(D.filterName, D.filterName + len);
+    format = Flags & 2u ? DumpFormat::IR
+             : Flags & 4u ? DumpFormat::Assembly : DumpFormat::Both;
   }
   sharedDumpUnlock(D);
   return enabled;
 }
 
-static bool getActiveDumpFilter(std::string &out) {
-  if (getSharedDumpFilter(out))
-    return true;
+static bool getActiveDumpFilter(std::string &out, DumpFormat &format) {
+  // An attached shared filter is authoritative, including a peer disabling it.
+  if (gDumpSharedState)
+    return getSharedDumpFilter(out, format);
   std::lock_guard<DumpMutexType> lock(dumpMutex());
   std::string &Filter = dumpFuncFilter();
   if (Filter.empty())
     return false;
   out = Filter;
+  format = dumpCaptureFormat();
   return true;
 }
 
@@ -535,7 +556,7 @@ static void captureSharedDumpMetadata(const std::string &fnName,
       (void *)gDumpSharedState);
 }
 
-static bool printSharedDumpHint(const char *name) {
+static bool printSharedDumpHint(const char *name, DumpFormat format) {
   if (!gDumpSharedState)
     return false;
   EJitSharedDumpState &D = gDumpSharedState->dump;
@@ -574,6 +595,15 @@ static bool printSharedDumpHint(const char *name) {
   (void)keyHi;
   (void)keyLo;
   (void)stored;
+  if (format != DumpFormat::Both) {
+    EJIT_DIAG_RAW("print_dumped: dump for \"%s\" is worker-local "
+                  "worker_core=%u; run %s() on the worker core. "
+                  "ir_size=%u asm_size=%u",
+                  stored, workerCore,
+                  format == DumpFormat::IR ? "dump_all_ir" : "dump_all_asm",
+                  irSize, asmSize);
+    return true;
+  }
   if (workerCore == kEJitInvalidCoreId)
     EJIT_DIAG_RAW("print_dumped: dump for \"%s\" is worker-local; run "
                   "ejit_print_dumped(\"%s\") on the worker core. ir_size=%u "
@@ -672,7 +702,7 @@ static bool renderDumpAssembly(TargetMachine &TM, std::unique_ptr<Module> M,
 /// the IR and ASM bodies. SRE-safe: no Twine, no lambda, no temporary label.
 static void printOneDumpSafe(const char *requestedName,
                              const std::string &storedName,
-                             const DumpEntry &e) {
+                             const DumpEntry &e, DumpFormat format) {
   uint32_t keyHi = (uint32_t)(e.cacheKey >> 32);
   uint32_t keyLo = (uint32_t)(e.cacheKey & 0xffffffffu);
   (void)keyHi;
@@ -685,10 +715,15 @@ static void printOneDumpSafe(const char *requestedName,
                 requestedName ? requestedName : "(list)", storedName.c_str(),
                 Tier, keyHi, keyLo, (unsigned)e.FunctionIR.size(),
                 (unsigned)e.FunctionASM.size());
-  if (!e.FunctionIR.empty())
+  if (format != DumpFormat::Assembly && !e.FunctionIR.empty())
     dumpLinesSafe("dump IR", e.FunctionIR);
-  if (!e.FunctionASM.empty())
+  if (format != DumpFormat::IR && !e.FunctionASM.empty())
     dumpLinesSafe("dump ASM", e.FunctionASM);
+  if (format == DumpFormat::IR && e.FunctionIR.empty())
+    EJIT_DIAG_RAW("dump IR unavailable stored=%s: not captured", storedName.c_str());
+  if (format == DumpFormat::Assembly && e.FunctionASM.empty())
+    EJIT_DIAG_RAW("dump ASM unavailable stored=%s: not captured or backend unavailable",
+                  storedName.c_str());
 }
 
 static void printOneModuleDumpSafe(const char *requestedName,
@@ -715,6 +750,10 @@ static void printOneModuleDumpSafe(const char *requestedName,
 /// Print saved IR+ASM through EJIT_DIAG, one line per IR/ASM line. A null/empty
 /// name prints all payloads available on this core.
 bool printDumped(const char *name) {
+  return printDumped(name, DumpFormat::Both);
+}
+
+bool printDumped(const char *name, DumpFormat format) {
   auto &Filter = dumpFuncFilter();
   auto &Store = dumpStore();
   (void)Filter;
@@ -729,13 +768,13 @@ bool printDumped(const char *name) {
     if (hasName) {
       auto it = Store.find(name);
       if (it != Store.end()) {
-        printOneDumpSafe(name, it->first, it->second);
+        printOneDumpSafe(name, it->first, it->second, format);
         return true;
       }
     } else if (!Store.empty()) {
       EJIT_DIAG_RAW("print_dumped saved entries=%u", (unsigned)Store.size());
       for (auto &kv : Store) {
-        printOneDumpSafe(nullptr, kv.first, kv.second);
+        printOneDumpSafe(nullptr, kv.first, kv.second, format);
         ejitDiagPrintThrottle();
       }
       return true;
@@ -743,7 +782,7 @@ bool printDumped(const char *name) {
   }
   // A non-worker core cannot read the worker-private payload. Shared state
   // carries only enough metadata to direct the caller to the owning core.
-  if (printSharedDumpHint(name))
+  if (printSharedDumpHint(name, format))
     return true;
   if (hasName)
     EJIT_DIAG_DEBUG("print_dumped miss name=%s store_size=%u", name,
@@ -781,8 +820,10 @@ bool printDumpedModule(const char *name) {
 
 #else
 void setDumpFuncFilter(const std::string &) {}
+void setDumpFuncFilter(const std::string &, DumpFormat) {}
 void setDumpSharedState(EJitSharedTaskPoolState *) {}
 bool printDumped(const char *) { return false; }
+bool printDumped(const char *, DumpFormat) { return false; }
 bool printDumpedModule(const char *) { return false; }
 #endif // EJIT_DUMP_SUPPORT
 
@@ -1037,7 +1078,8 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
           // payloads for recent captures.
           {
             std::string DumpFilter;
-            bool hasFilter = getActiveDumpFilter(DumpFilter);
+            DumpFormat Format = DumpFormat::Both;
+            bool hasFilter = getActiveDumpFilter(DumpFilter, Format);
             // Tier-1 is temporary profiling code. Capturing it doubles the
             // already expensive diagnostic ASM codegen and lengthens the
             // lifecycle race window before publish. The public dump APIs show
@@ -1056,11 +1098,13 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
               // diagnostic path is disabled or fails. Capture only the entry
               // definition: M also contains its full direct-call closure.
               std::string FunctionIR;
-              if (!detail::renderDumpFunctionIR(M, ctx->fnName, FunctionIR))
-                EJIT_DIAG("dump capture: function not found fn=%s",
-                          ctx->fnName.c_str());
               std::string ModuleIR;
-              detail::renderDumpModuleIR(M, ModuleIR);
+              if (Format != DumpFormat::Assembly) {
+                if (!detail::renderDumpFunctionIR(M, ctx->fnName, FunctionIR))
+                  EJIT_DIAG("dump capture: function not found fn=%s",
+                            ctx->fnName.c_str());
+                detail::renderDumpModuleIR(M, ModuleIR);
+              }
 
               std::string FunctionAsm;
               std::string ModuleAsm;
@@ -1080,7 +1124,8 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
           // path of the emit does not call errs(), so once the path is
           // compiled in it is SRE-safe.
 #if !defined(EJIT_TRIM_LLVM_BACKEND) || defined(EJIT_DUMP_ASM)
-              if (engine->P->optimizerTM && engine->P->dumpModuleTM) {
+              if (Format != DumpFormat::IR && engine->P->optimizerTM &&
+                  engine->P->dumpModuleTM) {
                 EJIT_DIAG_DEBUG("dump asm begin fn=%s", ctx->fnName.c_str());
                 bool FunctionOK = renderDumpAssembly(
                     *engine->P->optimizerTM,
