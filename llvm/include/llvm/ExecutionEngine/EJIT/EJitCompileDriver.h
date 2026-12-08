@@ -180,6 +180,7 @@ public:
 #endif
 
 private:
+  bool representativeEntryEnabled(uint32_t funcIndex) const;
   /// A dequeued request has already passed the shared-record boundary.
   void *compileNowValidated(const EJitCompileRequest &req);
   static bool taskpoolCompileThunk(void *ctx, const EJitCompileRequest &req,

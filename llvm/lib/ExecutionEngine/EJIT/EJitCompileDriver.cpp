@@ -15,6 +15,7 @@
 #include "llvm/ExecutionEngine/EJIT/EJitRepresentativeGroup.h"
 #include "llvm/ExecutionEngine/EJIT/EJitReuseDiagnostics.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRuntime.h"
+#include "llvm/ExecutionEngine/EJIT/EJitRegistryEntry.h"
 #include <cassert>
 #ifdef EJIT_SRE_CODE_POOL
 #include "llvm/ExecutionEngine/EJIT/EJitSrePlatform.h"
@@ -559,6 +560,10 @@ EJitCompileDriver::EJitCompileDriver(const Config &config,
   // Publish the policy bit only when the driver later initializes the shared
   // blob. Every attached facade must make the same opt-in decision.
   sharedPool_.setRepresentativeSharingEnabled(repGroups_ != nullptr);
+  sharedPool_.setRepresentativeEntryCallback(
+      [](void *Ctx, uint32_t F) {
+        return static_cast<EJitCompileDriver *>(Ctx)->representativeEntryEnabled(F);
+      }, this);
   sharedPool_.setPeriodConstRankingCallback(&sharedPeriodConstRankingThunk, this);
   sharedPool_.setWorkerHooks(&EJitCompileDriver::sharedWorkerStart,
                              &EJitCompileDriver::sharedWorkerStop, this);
@@ -804,6 +809,8 @@ bool EJitCompileDriver::candidateClassifyThunk(void *Ctx,
 }
 
 bool EJitCompileDriver::classifyRepresentativeRequest(const EJitCompileRequest &Req) {
+  if (!representativeEntryEnabled(stripReqTier(Req.funcIndex)))
+    return false;
   if (!repGroups_ || !candidateDirectory_ || !jitEngine_) {
     EJIT_DIAG(
         "ejit_diag stage=CANDIDATE outcome=FAILURE reason=OWNER_UNAVAILABLE "
@@ -996,6 +1003,8 @@ EJitSharedTaskPool::SamplingAdmission EJitCompileDriver::samplingAdmissionThunk(
     void *ctx, uint32_t funcIndex, const EJitDimPair *dims, uint32_t numDims,
     uint32_t boundCount, uint64_t attemptToken) {
   auto *drv = static_cast<EJitCompileDriver *>(ctx);
+  if (!drv->representativeEntryEnabled(funcIndex))
+    return EJitSharedTaskPool::SamplingAdmission::Grant;
   if (!drv->sharedPool_.isOwner())
     return drv->sharedPool_.requestRepresentativeAdmission(
         funcIndex, dims, numDims, boundCount, attemptToken);
@@ -1314,7 +1323,7 @@ EJitCompileDriver::admitSamplingRequest(uint32_t funcIndex,
                                         uint32_t numDims,
                                         uint64_t attemptToken) {
   using Admission = EJitSharedTaskPool::SamplingAdmission;
-  if (!repGroups_)
+  if (!representativeEntryEnabled(funcIndex))
     return Admission::Grant; // sharing off: legacy per-request admission
   if (attemptToken) {
     EJitSharedTaskPool::RequestAttemptSnapshot Attempt;
@@ -1487,6 +1496,8 @@ bool EJitCompileDriver::representativeWakeThunk(void *ctx, uint32_t funcIndex,
                                                 uint32_t numDims,
                                                 EJitCompileRequest &Out) {
   auto *drv = static_cast<EJitCompileDriver *>(ctx);
+  if (!drv->representativeEntryEnabled(funcIndex))
+    return false;
   if (!drv->sharedPool_.isOwner())
     return drv->sharedPool_.requestRepresentativeWake(funcIndex, dims, numDims,
                                                        Out);
@@ -1532,7 +1543,7 @@ bool EJitCompileDriver::representativeWakeThunk(void *ctx, uint32_t funcIndex,
 EJitGroupHandle EJitCompileDriver::repGroupFor(uint32_t funcIndex,
                                                const EJitDimPair *dims,
                                                uint32_t numDims) {
-  if (!repGroups_)
+  if (!representativeEntryEnabled(funcIndex))
     return {};
   const uint64_t GroupKey = candidateGroupKey(funcIndex, dims, numDims);
   if (GroupKey == 0 || GroupKey == UINT64_MAX)
@@ -1553,6 +1564,8 @@ bool EJitCompileDriver::bindRepresentativeTier1(
   if (!repGroups_ || !Request || Request->attemptToken == 0)
     return false;
   const uint32_t FuncIdx = stripReqTier(Request->funcIndex);
+  if (!representativeEntryEnabled(FuncIdx))
+    return false;
   const uint64_t GroupKey =
       candidateGroupKey(FuncIdx, Request->dims, Request->numDims);
   const EJitGroupHandle G =
@@ -1988,13 +2001,22 @@ void *EJitCompileDriver::sharePhysicalTier2(
   return Linked->fn;
 }
 
+bool EJitCompileDriver::representativeEntryEnabled(uint32_t funcIndex) const {
+  return repGroups_ && loader_.getVersionPolicy(stripReqTier(funcIndex)) !=
+                           EJIT_VERSION_POLICY_TRADITIONAL;
+}
+
 bool EJitCompileDriver::startSharedTaskPool() {
   // Publish this core's funcIndex/dimType registration digest so a peer with a
   // divergent mapping is cleanly rejected at attach (spec §11), never silently
   // running against mismatched indices.
-  sharedPool_.setRegistrationFingerprint(sharedCompilePolicyFingerprint(
+  uint64_t Fingerprint = sharedCompilePolicyFingerprint(
       EJitFuncRegistry::instance().fingerprint(),
-      EJitLifecycleRegistry::instance().fingerprint(), config_));
+      EJitLifecycleRegistry::instance().fingerprint(), config_);
+  if (const uint64_t Policy = loader_.versionPolicyFingerprint())
+    Fingerprint ^= Policy + 0x9e3779b97f4a7c15ULL + (Fingerprint << 6) +
+                   (Fingerprint >> 2);
+  sharedPool_.setRegistrationFingerprint(Fingerprint);
   // V1 representative sharing needs the observed Tier-1 dispatch contract: the
   // group quota must be owned by a REAL committed dispatch, which requires the
   // request-attempt protocol (otherwise the pool never arms a slot's
@@ -2130,8 +2152,10 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
                                      bool storeLru,
                                      const EJitCompileRequest *request) {
   auto CapturePipelines = make_scope_exit([&] { capturePipelineStats(); });
+  const uint32_t Policy = loader_.getVersionPolicy(cacheKey >> 32);
+  const bool Representative = representativeEntryEnabled(cacheKey >> 32);
 #ifdef EJIT_SRE_TASKPOOL_TESTING
-  if (repGroups_ && tier == kEJitTierPgoUse) {
+  if (Representative && tier == kEJitTierPgoUse) {
     EJitSharedTaskPool::RequestAttemptSnapshot Status;
     if (request && sharedPool_.requestAttemptStatus(request->attemptToken, Status) &&
         !(Status.flags & EJitAttemptHoldsAdmission)) {
@@ -2165,6 +2189,14 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
               funcIdx);
     return nullptr;
   }
+
+  if (Policy != EJIT_VERSION_POLICY_INHERIT)
+    EJIT_DIAG("ejit route func=%s tier=%u policy=%s preserved=%u representative=%u",
+              funcName.c_str(), tier,
+              Policy == EJIT_VERSION_POLICY_TRADITIONAL ? "traditional" : "selected",
+              unsigned(Policy != EJIT_VERSION_POLICY_TRADITIONAL &&
+                       (config_.preserveDimensions || config_.enableRepresentativeSharing)),
+              unsigned(Representative));
 
   EJIT_DIAG("cache MISS key=0x%016lx func=%s dims=[%u,%u,%u,%u]", cacheKey,
             funcName.c_str(), dims[0], dims[1], dims[2], dims[3]);
@@ -2205,6 +2237,7 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
 
   // Build specialization context
   SpecializationContext ctx;
+  ctx.traditionalVersion = Policy == EJIT_VERSION_POLICY_TRADITIONAL;
   ctx.fnName = funcName;
   ctx.cacheKey = cacheKey;
   if (foldSnapshotStats().enabled) {
@@ -2423,7 +2456,7 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
             ctx.valueProfileSnapshotComplete = haveVp;
             const size_t totalScalar = scalarSites.size();
             const size_t dropped = llvm::count_if(scalarSites, belowScalarThreshold);
-            if (!config_.enableRepresentativeSharing)
+            if (ctx.traditionalVersion || !config_.enableRepresentativeSharing)
               llvm::erase_if(scalarSites, belowScalarThreshold);
             ctx.scalarValueSites.assign(scalarSites.begin(), scalarSites.end());
             ctx.profileData = synthesizeProfileBuffer(refs, valueSites);
@@ -2946,7 +2979,7 @@ void *EJitCompileDriver::compileNowValidated(const EJitCompileRequest &req) {
   EJIT_DIAG("compileNow dispatch func=%u key=0x%016lx dims=[%u,%u,%u,%u]",
             funcIdx, cacheKey, packedDims[0], packedDims[1], packedDims[2],
             packedDims[3]);
-  if (repGroups_ && tier == kEJitTierPgoUse) {
+  if (representativeEntryEnabled(funcIdx) && tier == kEJitTierPgoUse) {
     lockRepGroups();
     auto C = candidateBindings_.find(cacheKey);
     const bool Failed = C != candidateBindings_.end() && C->second.finalFailed;
@@ -2954,7 +2987,7 @@ void *EJitCompileDriver::compileNowValidated(const EJitCompileRequest &req) {
     if (Failed) return nullptr; // raced a terminal decision: no new source read
   }
   void *Fn = compileCold(cacheKey, tier, /*storeLru=*/false, &req);
-  if (repGroups_ && tier == kEJitTierPgoUse) {
+  if (representativeEntryEnabled(funcIdx) && tier == kEJitTierPgoUse) {
     bool Terminal = false;
     if (!Fn) {
       EJitSharedTaskPool::RequestAttemptSnapshot Status;
@@ -3016,7 +3049,7 @@ void EJitCompileDriver::notifyTaskpoolPgoLifecycleDrop(
 
 void EJitCompileDriver::notifyTaskpoolPublished(const EJitCompileRequest &req,
                                                 bool published) {
-  if (repGroups_ && published) {
+  if (representativeEntryEnabled(stripReqTier(req.funcIndex)) && published) {
     lockRepGroups();
     for (auto &B : repTier1Bindings_)
       if (B.requestAttemptToken == req.attemptToken &&

@@ -122,6 +122,15 @@ EJit::EJit(const Config &config) : config_(config) {
           reg.registerArray(e->name1, e->name2, const_cast<void *>(e->ptr),
                             e->size);
           break;
+        case EJIT_REG_VERSION_POLICY:
+          if (!e->name1 || e->ptr || e->name2 ||
+              e->size > EJIT_VERSION_POLICY_SELECTED ||
+              !moduleLoader_->registerVersionPolicy(
+                  e->name1, static_cast<uint32_t>(e->size)))
+            recordInitError(EJIT_ERR_INVALID_PARAM,
+                            "version policy registration rejected (invalid or "
+                            "conflicting policy)", e->name1 ? e->name1 : "");
+          break;
         case EJIT_REG_STATIC_VAR:
           reg.registerStaticVar(e->name1, const_cast<void *>(e->ptr));
           break;
@@ -244,6 +253,12 @@ EJit::EJit(const Config &config) : config_(config) {
                         "bitcode registration rejected (null/zero payload, "
                         "funcIndex capacity, or conflicting re-register)",
                         be.funcName);
+
+    for (const auto &Policy : data.versionPolicies)
+      if (!moduleLoader_->registerVersionPolicy(Policy.funcName, Policy.policy))
+        recordInitError(EJIT_ERR_INVALID_PARAM,
+                        "version policy registration rejected (invalid or "
+                        "conflicting policy)", Policy.funcName);
 
     // Populate period registry (constructor path)
     PeriodArrayRegistry &reg = runtimeState_->getRegistry();
@@ -492,6 +507,15 @@ void EJit::registerSymbol(const std::string &name, void *addr) {
   }
   if (compileDriver_)
     compileDriver_->registerSymbol(name, addr);
+}
+
+bool EJit::registerVersionPolicy(const std::string &funcName, uint32_t policy) {
+  if (registrationFrozen()) {
+    EJIT_DIAG("registerVersionPolicy reject func=%s: registration frozen",
+              funcName.c_str());
+    return false;
+  }
+  return moduleLoader_->registerVersionPolicy(funcName, policy);
 }
 
 bool EJit::registerBitcode(const std::string &funcName, const uint8_t *data,

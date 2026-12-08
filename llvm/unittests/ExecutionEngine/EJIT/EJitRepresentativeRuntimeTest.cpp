@@ -33,12 +33,14 @@
 #include "llvm/ExecutionEngine/EJIT/EJitCompileDriver.h"
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
 #include "llvm/ExecutionEngine/EJIT/EJitFuncRegistry.h"
+#include "llvm/ExecutionEngine/EJIT/EJitLifecycleRegistry.h"
 #include "llvm/ExecutionEngine/EJIT/EJitLibcallStubs.h"
 #include "llvm/ExecutionEngine/EJIT/EJitModuleLoader.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOrcEngine.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRepresentativeGroup.h"
 #include "llvm/ExecutionEngine/EJIT/EJitReuseDiagnostics.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRuntime.h"
+#include "llvm/ExecutionEngine/EJIT/EJitRegistryEntry.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRuntimeState.h"
 #include "llvm/ExecutionEngine/EJIT/EJitSharedTaskPool.h"
 #include "llvm/ExecutionEngine/EJIT/EJitTaskPoolTypes.h"
@@ -3488,6 +3490,261 @@ TEST(EJitCrossCoreRuntime,
               "cell0-t2=%p cell6-t1=%p cell6-t2=%p t1=64/64 groups=%zu "
               "rebound-t1=%p\n",
               Cell0.T1, Cell0.T2, Cell6.T1, Cell6.T2, Groups, Rebound);
+}
+
+// Explicit policies share the init and worker, but never the traditional
+// entry's candidate state, optimizer, sampling quota or physical code.
+void checkSelectiveRuntime(bool Sharing, bool Preserved) {
+  CrossCoreReset Reset;
+  initRuntimeOnce();
+  auto *Rows = RepresentativeRuntime::rows();
+  for (unsigned Cell = 0; Cell != 2; ++Cell) {
+    Rows[Cell].gain = 7;
+    for (auto &V : Rows[Cell].live) V = 0;
+  }
+  Config C;
+  C.compileMode = CompileMode::Async;
+  C.enablePgo = true;
+  C.enableRepresentativeSharing = Sharing;
+  C.preserveDimensions = Preserved;
+  EJitRuntimeState OS, PS;
+  EJitModuleLoader OL, PL;
+  const std::string Names[] = {RepresentativeRuntime::entryName(),
+                             RepresentativeRuntime::pressureEntryNames()[0]};
+  const uint32_t Indices[] = {RepresentativeRuntime::funcIndex(),
+                             RepresentativeRuntime::pressureFuncIndices()[0]};
+  std::string BC[2];
+  for (unsigned E = 0; E != 2; ++E) {
+    LLVMContext Context;
+    auto M = buildEntryModule(Context, Names[E]);
+    raw_string_ostream Out(BC[E]);
+    WriteBitcodeToFile(*M, Out);
+    ASSERT_TRUE(OL.registerBitcode(Names[E],
+        reinterpret_cast<const uint8_t *>(BC[E].data()), BC[E].size()));
+    const uint32_t Policy = E ? EJIT_VERSION_POLICY_TRADITIONAL
+                              : EJIT_VERSION_POLICY_SELECTED;
+    ASSERT_TRUE(OL.registerVersionPolicy(Names[E], Policy));
+    ASSERT_TRUE(PL.registerVersionPolicy(Names[E], Policy));
+  }
+  OS.getRegistry().registerArray("cell", "cfg", Rows, kCells);
+  EJitCompileDriver Owner(C, OS, OL), Peer(C, PS, PL);
+  registerCrossCoreOwnerSymbols(Owner);
+  auto *OP = Owner.sharedTaskPool();
+  auto *PP = Peer.sharedTaskPool();
+  for (auto *P : {OP, PP}) {
+    P->setCodeSharingEnabled(true);
+    P->setPrepareCodeCallback(&crossCoreHostCodeAlreadyExecutable, nullptr);
+    ASSERT_TRUE(P->setRequestAttemptsEnabled(true));
+    P->setPgoEnabled(true, kQuota, 1);
+  }
+  EJitCoreId::setCurrentForTest(6);
+  ASSERT_TRUE(Owner.startSharedTaskPool());
+  CrossCoreOwnerShutdown Shutdown{OP};
+  for (unsigned I = 0; I != 2; ++I) {
+    ASSERT_TRUE(OP->setInstanceEnabled(RepresentativeRuntime::cellSlot(), I, true));
+    ASSERT_TRUE(OP->setInstanceEnabled(RepresentativeRuntime::trpSlot(), I, true));
+  }
+  EJitCoreId::setCurrentForTest(16);
+  ASSERT_TRUE(Peer.startSharedTaskPool());
+  EXPECT_EQ(PP->representativeEntryEnabled(Indices[0]), Sharing);
+  EXPECT_FALSE(PP->representativeEntryEnabled(Indices[1]));
+
+  // A failed ordinary T1 must release the sole active-PGO admission. It must
+  // not consume the representative failure hook or create a candidate borrow.
+  struct Compiler {
+    EJitCompileDriver *Driver;
+    uint32_t Traditional;
+    std::atomic<unsigned> FailT1{1}, FailT2{1};
+    static bool run(void *Opaque, const EJitCompileRequest &Req, void **Fn) {
+      auto &Self = *static_cast<Compiler *>(Opaque);
+      if (stripReqTier(Req.funcIndex) == Self.Traditional) {
+        auto &Fail = decodeReqTier(Req.funcIndex) == kEJitTierInstrumented
+                         ? Self.FailT1 : Self.FailT2;
+        if (Fail.exchange(0)) { *Fn = nullptr; return false; }
+      }
+      *Fn = Self.Driver->compileNow(Req);
+      return *Fn != nullptr;
+    }
+  } Compile{&Owner, Indices[1]};
+  OP->setCompiler(&Compiler::run, &Compile);
+  std::vector<void *> TraditionalT2;
+  void *SelectedT2 = nullptr;
+  for (unsigned E : {1u, 0u}) {
+    const auto Before = Owner.pipelineStats();
+    for (unsigned Cell = 0; Cell != 2; ++Cell)
+      for (unsigned Trp = 0; Trp != 2; ++Trp) {
+        const EJitDimPair Dims[] = {{RepresentativeRuntime::cellSlot(), Cell},
+                                   {RepresentativeRuntime::trpSlot(), Trp}};
+        void *T1 = nullptr, *T2 = nullptr;
+        unsigned Executed = 0;
+        const bool SharedMember = !E && Sharing && SelectedT2;
+        for (unsigned Try = 0; Try != 16384 && !T2; ++Try) {
+          auto R = PP->compileOrGet(Indices[E], Dims, 2, nullptr);
+          if (R.fnPtr) {
+            if (SharedMember || (T1 && R.fnPtr != T1)) {
+              T2 = R.fnPtr;
+              executeAndCheckRows(Rows, T2, Cell, Trp, 17);
+            } else {
+              if (!T1) T1 = R.fnPtr;
+              if (Executed < kQuota) {
+                executeAndCheckRows(Rows, T1, Cell, Trp, ++Executed);
+                // Another traditional identity cannot take this active slot
+                // or park itself in the representative admission queue.
+                if (E && Executed == 1 && Cell == 0 && Trp == 0) {
+                  const EJitDimPair OtherDims[] = {
+                      {RepresentativeRuntime::cellSlot(), 1},
+                      {RepresentativeRuntime::trpSlot(), 1}};
+                  auto Other = PP->compileOrGet(Indices[E], OtherDims, 2, nullptr);
+                  EXPECT_EQ(Other.fnPtr, nullptr);
+                  if (Other.hasReadToken) PP->releaseRead(Other.bucketIndex);
+                }
+              }
+            }
+          }
+          if (R.hasReadToken) PP->releaseRead(R.bucketIndex);
+          if (!T2 && (!R.fnPtr || Executed == kQuota))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_NE(T2, nullptr) << E << ':' << Cell << ':' << Trp;
+        EXPECT_EQ(Executed, SharedMember ? 0u : kQuota);
+        if (E) {
+          EXPECT_EQ(std::count(TraditionalT2.begin(), TraditionalT2.end(), T2), 0);
+          TraditionalT2.push_back(T2);
+        } else if (SelectedT2 && Sharing) {
+          EXPECT_EQ(T2, SelectedT2);
+        } else {
+          SelectedT2 = T2;
+        }
+      }
+    const auto After = Owner.pipelineStats();
+    if (E) {
+      EXPECT_EQ(After.candidate, Before.candidate);
+      const auto Metadata = Owner.representativeDriverMetadataForTest();
+      EXPECT_EQ(Metadata.candidateBudgetDefers, 0u);
+      EXPECT_EQ(Metadata.candidateBindings, 0u);
+      EXPECT_EQ(Metadata.waiters, 0u);
+      EXPECT_EQ(Metadata.sessions, 0u);
+      EXPECT_EQ(Metadata.groupHandles, 0u);
+      EXPECT_EQ(OP->state()->admissionWaiting.loadAcquire(), 0u);
+    }
+  }
+  EXPECT_EQ(Compile.FailT1.load(), 0u);
+  EXPECT_EQ(Compile.FailT2.load(), 0u);
+  EXPECT_EQ(OP->state()->pgoActiveFunctionCount.loadAcquire(), 0u);
+  if (Sharing) {
+    EJitGroupDiagnostics D;
+    EJitGroupSnapshot S;
+    EJitFrozenProfileBundle B;
+    size_t Groups = 0;
+    ASSERT_TRUE(Owner.representativeSnapshot(D, S, Groups, B));
+    EXPECT_EQ(Groups, 1u);
+    EXPECT_EQ(S.representative.dispatchCount, kQuota);
+  } else {
+    EXPECT_FALSE(Owner.representativeSharingActive());
+    EXPECT_EQ(Owner.pipelineStats().candidate, 0u);
+  }
+}
+
+TEST(EJitSelectiveRuntime, MixedRepresentativeAndTraditional64CellTrp) {
+  checkSelectiveRuntime(true, false);
+}
+TEST(EJitSelectiveRuntime, MixedPreservedAndTraditional64CellTrp) {
+  checkSelectiveRuntime(false, true);
+}
+TEST(EJitSelectiveRuntime, SelectedOrdinaryRemainsOrdinary64CellTrp) {
+  checkSelectiveRuntime(false, false);
+}
+
+TEST(EJitSelectiveRuntime, OptimizerChoiceIsPerRequestAndPreservedIRIsDistinct) {
+  RepresentativeRuntime::initializeTargets();
+  LLVMContext Context;
+  auto M = std::make_unique<Module>("selective-ir", Context);
+  M->setTargetTriple(Triple(sys::getDefaultTargetTriple()));
+  IRBuilder<> B(Context);
+  auto *F = Function::Create(FunctionType::get(B.getInt32Ty(), {B.getInt32Ty()}, false),
+                             GlobalValue::ExternalLinkage, "route_ir", *M);
+  F->setMetadata("ejit.metadata", MDNode::get(Context, {
+      MDNode::get(Context, {MDString::get(Context, "ejit_entry")}),
+      MDNode::get(Context, {MDString::get(Context, "ejit_dim"),
+                           MDString::get(Context, "cell"),
+                           ConstantAsMetadata::get(B.getInt32(0))})}));
+  B.SetInsertPoint(BasicBlock::Create(Context, "entry", F));
+  B.CreateRet(B.CreateAdd(F->getArg(0), B.getInt32(3)));
+  std::string BC;
+  raw_string_ostream Out(BC);
+  WriteBitcodeToFile(*M, Out);
+  Config C;
+  C.preserveDimensions = true;
+  EJitRuntimeState State;
+  auto Engine = EJitOrcEngine::Create(C, State.getRegistry(), State);
+  ASSERT_TRUE(bool(Engine)) << toString(Engine.takeError());
+  SpecializationContext Spec;
+  Spec.fnName = "route_ir";
+  Spec.dimensions.push_back({"cell", 5});
+  EJitCodeIdentityScope Scope;
+  Scope.entry = Spec.fnName;
+  Scope.compilerPolicy = "selective-test";
+  Scope.source.fill(1);
+  std::string IR[3];
+  for (unsigned I = 0; I != 3; ++I) {
+    Spec.traditionalVersion = I == 1;
+    (*Engine)->setActiveContext(&Spec);
+    auto Prepared = (*Engine)->prepareFinalCode(BC, I + 1, Spec.fnName, Scope);
+    ASSERT_TRUE(bool(Prepared)) << toString(Prepared.takeError());
+    IR[I] = (*Prepared)->identity().canonicalIR().str();
+  }
+  EXPECT_EQ(IR[0], IR[2]);
+  EXPECT_NE(IR[0], IR[1]);
+  EXPECT_NE(IR[1].find("ret i32 8"), std::string::npos);
+  (*Engine)->setActiveContext(nullptr);
+}
+
+TEST(EJitSelectiveRuntime, ContradictoryPoliciesRejectPeerAttach) {
+  CrossCoreReset Reset;
+  initRuntimeOnce();
+  Config C;
+  C.compileMode = CompileMode::Async;
+  C.enablePgo = true;
+  C.enableRepresentativeSharing = true;
+  EJitRuntimeState OS, PS;
+  EJitModuleLoader OL, PL;
+  ASSERT_EQ(OL.versionPolicyFingerprint(), 0u);
+  ASSERT_TRUE(OL.registerVersionPolicy(RepresentativeRuntime::entryName(),
+                                      EJIT_VERSION_POLICY_SELECTED));
+  ASSERT_TRUE(PL.registerVersionPolicy(RepresentativeRuntime::entryName(),
+                                      EJIT_VERSION_POLICY_TRADITIONAL));
+  EJitCompileDriver Owner(C, OS, OL), Peer(C, PS, PL);
+  EJitCoreId::setCurrentForTest(6);
+  ASSERT_TRUE(Owner.startSharedTaskPool());
+  CrossCoreOwnerShutdown Shutdown{Owner.sharedTaskPool()};
+  EJitCoreId::setCurrentForTest(16);
+  EXPECT_FALSE(Peer.startSharedTaskPool());
+}
+
+TEST(EJitSelectiveRuntime, NoListPreservesLegacyAttachFingerprint) {
+  CrossCoreReset Reset;
+  initRuntimeOnce();
+  Config C;
+  C.compileMode = CompileMode::Async;
+  C.enablePgo = true;
+  C.enableRepresentativeSharing = true;
+  EJitRuntimeState OS, PS;
+  EJitModuleLoader OL, PL;
+  EXPECT_EQ(OL.getVersionPolicy(RepresentativeRuntime::funcIndex()),
+            EJIT_VERSION_POLICY_INHERIT);
+  EXPECT_EQ(OL.versionPolicyFingerprint(), 0u);
+  EJitCompileDriver Owner(C, OS, OL), Peer(C, PS, PL);
+  EJitCoreId::setCurrentForTest(6);
+  ASSERT_TRUE(Owner.startSharedTaskPool());
+  CrossCoreOwnerShutdown Shutdown{Owner.sharedTaskPool()};
+  EXPECT_EQ(Owner.sharedTaskPool()->state()->registrationFingerprint.loadAcquire(),
+            sharedCompilePolicyFingerprint(
+                EJitFuncRegistry::instance().fingerprint(),
+                EJitLifecycleRegistry::instance().fingerprint(), C));
+  EJitCoreId::setCurrentForTest(16);
+  EXPECT_TRUE(Peer.startSharedTaskPool());
+  EXPECT_TRUE(Peer.sharedTaskPool()->representativeEntryEnabled(
+      RepresentativeRuntime::funcIndex()));
 }
 
 void checkCandidateAotFallback(EJitCandidateLimits Limits,

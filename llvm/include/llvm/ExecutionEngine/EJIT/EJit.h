@@ -86,6 +86,7 @@ public:
   /// ejit_init) so the running worker never races a registry write.
   bool registerBitcode(const std::string &funcName, const uint8_t *data,
                        size_t size);
+  bool registerVersionPolicy(const std::string &funcName, uint32_t policy);
   bool registerPeriodArray(const std::string &periodName,
                            const std::string &varName, void *baseAddr,
                            uint64_t arraySize);
