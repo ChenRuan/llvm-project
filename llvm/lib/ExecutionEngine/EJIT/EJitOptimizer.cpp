@@ -28,6 +28,7 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Transforms/EmbeddedJIT/EJitFreeDim.h"
+#include "llvm/Transforms/IPO/FunctionAttrs.h"
 #include "llvm/Transforms/IPO/Inliner.h"
 #include "llvm/Transforms/IPO/SCCP.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
@@ -1089,5 +1090,20 @@ void EJitOptimizer::runOptimizationPipeline(
         if (!F.isDeclaration())
           cleanupFPM_.run(F, FAM_);
     }
+  }
+  // Field folding can make a retained accessor's result unused. Let LLVM
+  // prove its effects before deleting the call; noinline is not a reason to
+  // execute a pure, unused call, and impure/non-returning calls must survive.
+  if (llvm::any_of(M, [](const Function &F) {
+        return !F.isDeclaration() && F.hasLocalLinkage() && !F.use_empty();
+      })) {
+    clearAnalyses();
+    ModulePassManager Attributes;
+    Attributes.addPass(createModuleToPostOrderCGSCCPassAdaptor(
+        PostOrderFunctionAttrsPass()));
+    Attributes.run(M, MAM_);
+    for (Function &F : M)
+      if (!F.isDeclaration())
+        cleanupFPM_.run(F, FAM_);
   }
 }

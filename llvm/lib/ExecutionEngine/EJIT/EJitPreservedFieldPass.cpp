@@ -277,6 +277,39 @@ void EJitPreservedFieldPass::initPreservedDimensions(Module &M) {
     }
   }
 
+  // A direct, closed, straight-line accessor can also supply a pointer to its
+  // caller. Keep the call and live arguments intact; only the load evaluator
+  // follows its return expression. All formal facts above still need every
+  // caller to agree, and the ordinary root/field authorization checks apply.
+  unsigned ReturnBudget = MaxHelperEdges;
+  for (const Function *F : Ordered) {
+    if (F == Root || F->size() != 1 || !F->getReturnType()->isPointerTy())
+      continue;
+    const auto *Ret = dyn_cast<ReturnInst>(F->front().getTerminator());
+    if (!Ret || !Ret->getReturnValue())
+      continue;
+    bool ReadOnly = true;
+    for (const Instruction &I : F->front()) {
+      if (!ReturnBudget) {
+        ReadOnly = false;
+        break;
+      }
+      --ReturnBudget;
+      if (I.mayHaveSideEffects() || isa<CallBase, AllocaInst>(I)) {
+        ReadOnly = false;
+        break;
+      }
+    }
+    if (!ReadOnly)
+      continue;
+    for (CallBase *CB : Callers[F]) {
+      if (!ReturnBudget)
+        break;
+      --ReturnBudget;
+      preservedPointerInputs_[CB] = Ret->getReturnValue();
+    }
+  }
+
   preservedLoadArgs_ = preservedArgs_;
   // Authorized local markers can contribute to a load address, never to the
   // real call-edge argument proofs above.

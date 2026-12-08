@@ -1215,6 +1215,106 @@ TEST(EJitPreservedPointer, ZeroOffsetFieldRetainsLayoutAuthorization) {
   }
 }
 
+TEST(EJitPreservedPointer, ClosedPointerReturnKeepsLiveInstance) {
+  enum Kind { Closed, ConflictingCaller, Escaped, DynamicArgument, Writes,
+              VolatileRoot, Unregistered };
+  for (Kind K : {Closed, ConflictingCaller, Escaped, DynamicArgument, Writes,
+                 VolatileRoot, Unregistered})
+    for (unsigned Cell : {0u, 5u})
+      for (auto Tier : {CompileTier::Baseline, CompileTier::Instrumented,
+                        CompileTier::PGOUse}) {
+        SCOPED_TRACE(testing::Message() << K << ':' << Cell << ':' << int(Tier));
+        Probe P(5, RootKind::Pointer, true, false);
+        EXPECT_EQ(P.run(true, Cell, Tier, ejit::OptimizationLevel::L2,
+            [&](Module &M, PeriodArrayRegistry &, SpecializationContext &) {
+              auto &C = M.getContext();
+              auto *Entry = M.getFunction("probe");
+              GetElementPtrInst *Old = nullptr;
+              for (Instruction &I : instructions(Entry))
+                if (I.getName() == "p") Old = cast<GetElementPtrInst>(&I);
+              ASSERT_NE(Old, nullptr);
+              auto *GV = M.getGlobalVariable("cfg");
+              auto *Helper = Function::Create(
+                  FunctionType::get(PointerType::getUnqual(C),
+                                    {Type::getInt8Ty(C)}, false),
+                  GlobalValue::InternalLinkage,
+                  "get_cfg", M);
+              Helper->addFnAttr(Attribute::NoInline);
+              IRBuilder<> H(BasicBlock::Create(C, "entry", Helper));
+              if (K == Writes) {
+                auto *State = new GlobalVariable(M, Type::getInt8Ty(C), false,
+                    GlobalValue::ExternalLinkage, nullptr, "live_state");
+                H.CreateStore(Helper->getArg(0), State);
+              }
+              auto *R = H.CreateLoad(GV->getValueType(), GV);
+              R->setVolatile(K == VolatileRoot);
+              auto *Index = H.CreateZExt(Helper->getArg(0), Type::getInt64Ty(C));
+              H.CreateRet(H.CreateGEP(Old->getSourceElementType(), R, Index));
+              IRBuilder<> B(Old);
+              Value *Actual = Entry->getArg(0);
+              if (K == DynamicArgument)
+                Actual = B.CreateTrunc(Entry->getArg(1), Type::getInt8Ty(C));
+              auto *Call = B.CreateCall(Helper, {Actual});
+              if (K == Escaped)
+                B.CreateCall(M.getFunction("observe"),
+                             {Entry->getArg(0), Entry->getArg(1), Helper});
+              Old->setOperand(0, Call);
+              Old->setOperand(1, B.getInt64(0));
+              if (K == ConflictingCaller) {
+                auto *Other = B.CreateCall(Helper, {B.getInt8(Cell == 0 ? 5 : 0)});
+                B.CreateCall(M.getFunction("observe"),
+                             {Entry->getArg(0), Entry->getArg(1), Other});
+              }
+              if (K == Unregistered) GV->setName("unknown_cfg");
+            }), K == Closed);
+      }
+}
+
+TEST(EJitPreservedPointer, PostFoldAccessorCleanupRespectsEffects) {
+  const char *Bodies[] = {
+      "ret i32 9",
+      "%v = load i32, ptr @live ret i32 %v",
+      "store i32 9, ptr @live ret i32 9",
+      "%v = load volatile i32, ptr @live ret i32 %v",
+      "%v = call i32 @opaque() ret i32 %v",
+      "br label %spin spin: br label %spin"};
+  for (unsigned K = 0; K != std::size(Bodies); ++K)
+    for (bool Preserve : {false, true})
+      for (auto Tier : {CompileTier::Baseline, CompileTier::Instrumented,
+                        CompileTier::PGOUse}) {
+        SCOPED_TRACE(testing::Message() << K << ':' << Preserve << ':' << int(Tier));
+        LLVMContext C;
+        auto M = parseValueIR(C, std::string(R"(
+          @live = external global i32
+          declare i32 @opaque()
+          define i32 @value(i8 %cell) !ejit.metadata !0 {
+            %unused = call i32 @accessor()
+            ret i32 7
+          }
+          define internal i32 @accessor() noinline {
+          )") + Bodies[K] + R"(
+          }
+          !0 = !{!1, !2}
+          !1 = !{!"ejit_entry"}
+          !2 = !{!"ejit_dim", !"cell", i32 0}
+        )");
+        ASSERT_NE(M, nullptr);
+        PeriodArrayRegistry R;
+        EJitOptimizer O(R, Preserve);
+        auto X = valueContext(5);
+        X.tier = Tier;
+        O.runPipeline(*M, X);
+        EXPECT_FALSE(verifyModule(*M, &errs()));
+        unsigned Calls = 0;
+        for (Instruction &I : instructions(M->getFunction("value")))
+          if (auto *CB = dyn_cast<CallBase>(&I))
+            if (CB->getCalledFunction() &&
+                CB->getCalledFunction()->getName() == "accessor") ++Calls;
+        EXPECT_EQ(Calls, Tier != CompileTier::Instrumented && K < 2 ? 0u : 1u);
+        O.clearAnalyses();
+      }
+}
+
 TEST(EJitPreservedPointer, OppositeEndianPointerSlotRemainsLive) {
   const uint16_t One = 1;
   bool HostLittle = *reinterpret_cast<const uint8_t *>(&One) != 0;
