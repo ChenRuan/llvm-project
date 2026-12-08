@@ -3157,8 +3157,10 @@ static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers,
         auto R = CallerPool->compileOrGet(Indices[E], Dims, 2, nullptr,
                                           &Values[N], sizeof(Values[N]), 3);
 #if defined(EJIT_SRE_TASKPOOL_NO_RECLAIM) && defined(EJIT_SRE_SHARED_CODE_POINTERS)
-        // A cold peer can finish preparation while the writer releases the slot.
-        if (PrivateEntries != 0 && R.status == EJitCompileOrGetStatus::OffMode &&
+        // Shared members also prepare a cold peer outside the bucket lock.
+        // Publication/revalidation races must retry just like private members;
+        // abandoning this caller would strand its remaining identities.
+        if (R.status == EJitCompileOrGetStatus::OffMode &&
             R.readyButNotShareable && R.fastPathTerminal && !R.fnPtr &&
             !R.hasReadToken) {
           RetryFallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -3204,13 +3206,13 @@ static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers,
                           std::chrono::steady_clock::now() - Start)
                           .count();
   ::testing::Test::RecordProperty("ready_identities", Done.load());
-  if (PrivateEntries != 0)
-    ::testing::Test::RecordProperty("retry_fallbacks", RetryFallbacks.load());
+  ::testing::Test::RecordProperty("retry_fallbacks", RetryFallbacks.load());
   ::testing::Test::RecordProperty("elapsed_ms", Millis);
   ::testing::Test::RecordProperty("t1_compiles", Diag.tier1Compiles);
   ::testing::Test::RecordProperty("t2_publications", Diag.tier2Compiles);
   ::testing::Test::RecordProperty("attempt_highwater", Diag.attemptHighWater);
   ::testing::Test::RecordProperty("priority_serviced", Diag.ownerPgoServiced);
+  EXPECT_EQ(Diag.executePrepareFailed, 0u);
   ASSERT_EQ(Done.load(), Identities)
       << "active=" << Diag.pgoActiveFunctionCount
       << " waiting=" << Diag.admissionWaiting << " queued=" << Diag.queueDepth
