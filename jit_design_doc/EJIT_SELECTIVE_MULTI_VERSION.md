@@ -51,6 +51,12 @@ change their embedded policies. Apply the option consistently: a list entry is
 only pinned when its defining TU was compiled with the option, so an object
 built without it leaves its entries on the init-selected route.
 
+Clang includes the list in its `-MD`/`-MMD` and `-M`/`-MM` dependency output.
+Builds that consume those dependencies rebuild affected TUs when only the list
+contents change. Both joined and separate `-mllvm` value spellings are tracked,
+including paths with spaces. Builds without dependency tracking must still
+recompile the affected objects explicitly; no runtime file reader is involved.
+
 ## Registration and Linking
 
 Each TU emits its own private registration array into the existing
