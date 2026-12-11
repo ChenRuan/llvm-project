@@ -20,7 +20,7 @@ class ObjectLinkingLayer;
 namespace ejit {
 struct SpecializationContext;
 using VersionDigest = std::array<uint8_t, 32>;
-constexpr uint32_t VersionHashCapacity = 1000;
+constexpr uint32_t VersionHashCapacity = 2000;
 
 struct VersionMachineHashes {
   VersionDigest entryRaw{}, codeRaw{}, normalized{};

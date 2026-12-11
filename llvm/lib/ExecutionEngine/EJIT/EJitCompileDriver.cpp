@@ -47,6 +47,8 @@ using namespace llvm;
 using namespace llvm::ejit;
 
 namespace {
+constexpr uint32_t kCandidateBudgetLogLimit = 4;
+
 Error applyRequestBoundPointers(const EJitCompileRequest *Request,
                                 ArrayRef<uint32_t> BoundFormals,
                                 SpecializationContext &Ctx) {
@@ -482,6 +484,7 @@ EJitCompileDriver::representativeDriverMetadataForTest() const {
       Snapshot.pendingCandidateAttempts.push_back(Entry.second.request.attemptToken);
     }
   Snapshot.candidateBudgetDefers = candidateBudgetDefers_.loadAcquire();
+  Snapshot.candidateBudgetLogs = candidateBudgetLogs_;
   unlockRepGroups();
   return Snapshot;
 }
@@ -912,6 +915,13 @@ bool EJitCompileDriver::classifyRepresentativeRequest(const EJitCompileRequest &
       candidateBudgetDefers_.fetchAdd(1);
 #endif
   }
+  const bool BudgetFailure =
+      Route == CandidateAdmissionRoute::AotFallback &&
+      (CandidateReason == EJitRepresentativeDiagReason::GroupBudget ||
+       CandidateReason == EJitRepresentativeDiagReason::IdentityBudget ||
+       CandidateReason == EJitRepresentativeDiagReason::IRBudget);
+  bool LogFailure = true;
+  bool LastBudgetLog = false;
   uint64_t SupersededBorrow = 0;
   lockRepGroups();
   bool Current = sharedPool_.state() &&
@@ -920,6 +930,11 @@ bool EJitCompileDriver::classifyRepresentativeRequest(const EJitCompileRequest &
     Current = Req.versions[I] == sharedPool_.instanceVersionPublic(
         Req.dims[I].dimType, Req.dims[I].instanceId);
   if (Current) {
+    if (BudgetFailure) {
+      LogFailure = candidateBudgetLogs_ < kCandidateBudgetLogLimit;
+      if (LogFailure)
+        LastBudgetLog = ++candidateBudgetLogs_ == kCandidateBudgetLogLimit;
+    }
     auto Existing = candidateBindings_.find(LogicalKey);
     if (Existing != candidateBindings_.end() &&
         Existing->second.finalReadPending &&
@@ -943,18 +958,22 @@ bool EJitCompileDriver::classifyRepresentativeRequest(const EJitCompileRequest &
         CandidateBinding{Group, Req, NeedsFinalRead, false, 0, Route};
     candidateBindings_[LogicalKey].outcome = CandidateOutcome;
     candidateBindings_[LogicalKey].reason = CandidateReason;
+    candidateBindings_[LogicalKey].logAdmissionFailure = LogFailure;
   }
   const bool KeepBorrow =
       Current && (candidateBindings_[LogicalKey].finalReadPending ||
                   (Route == CandidateAdmissionRoute::Independent &&
                    Req.boundCount != 0));
   unlockRepGroups();
-  if (Current && Route == CandidateAdmissionRoute::AotFallback &&
-      (CandidateReason == EJitRepresentativeDiagReason::GroupBudget ||
-       CandidateReason == EJitRepresentativeDiagReason::IdentityBudget ||
-       CandidateReason == EJitRepresentativeDiagReason::IRBudget)) {
+  if (Current && BudgetFailure) {
     sharedPool_.rejectCandidateBudget(Req.attemptToken);
-    EJIT_DIAG_RAW("[REUSE_BUDGET] %s", CandidateDetail.c_str());
+    if (LogFailure)
+      EJIT_DIAG_RAW("[REUSE_BUDGET] %s", CandidateDetail.c_str());
+    if (LastBudgetLog)
+      EJIT_DIAG_RAW("[REUSE_BUDGET] further automatic budget logs suppressed "
+                    "for this runtime; inspect ejit_reuse_diag_print_summary "
+                    "and ejit_reuse_diag_print; same-identity retries stay "
+                    "on AOT until lifecycle change");
   }
   if (SupersededBorrow && SupersededBorrow != Req.attemptToken)
     sharedPool_.completeRequestBorrow(SupersededBorrow);
@@ -982,20 +1001,24 @@ bool EJitCompileDriver::classifyRepresentativeRequest(const EJitCompileRequest &
         Group, 0);
     if (R.level) {
       R.truncated |= EJitReuseDiagnosticStore::copyText(R.detail, CandidateDetail);
-      recordReuseDiagnostic(R);
+      if (LogFailure)
+        recordReuseDiagnostic(R);
+      else
+        reuseDiagnosticStore().record(R);
     }
   }
-  EJIT_DIAG(
-    "ejit_diag stage=%s outcome=%s reason=%s entry=%s func=%u generation=%u "
-      "attempt=%llu group=%llu key=0x%016lx current=%u no_emit=1 detail=%s",
-      ejitRepresentativeDiagStageToken(EJitRepresentativeDiagStage::Candidate),
-      ejitRepresentativeDiagOutcomeToken(CandidateOutcome),
-      ejitRepresentativeDiagReasonToken(CandidateReason), Ctx.fnName.c_str(), F,
-      Req.generation, static_cast<unsigned long long>(Req.attemptToken),
-      static_cast<unsigned long long>(Group), LogicalKey, Current,
-      CandidateDetail.empty() ? (CandidateEvent ? "classifier-error" :
-                                                    "candidate-ready")
-                              : CandidateDetail.c_str());
+  if (LogFailure)
+    EJIT_DIAG(
+        "ejit_diag stage=%s outcome=%s reason=%s entry=%s func=%u generation=%u "
+        "attempt=%llu group=%llu key=0x%016lx current=%u no_emit=1 detail=%s",
+        ejitRepresentativeDiagStageToken(EJitRepresentativeDiagStage::Candidate),
+        ejitRepresentativeDiagOutcomeToken(CandidateOutcome),
+        ejitRepresentativeDiagReasonToken(CandidateReason), Ctx.fnName.c_str(), F,
+        Req.generation, static_cast<unsigned long long>(Req.attemptToken),
+        static_cast<unsigned long long>(Group), LogicalKey, Current,
+        CandidateDetail.empty()
+            ? (CandidateEvent ? "classifier-error" : "candidate-ready")
+            : CandidateDetail.c_str());
   return Current;
 }
 
@@ -1341,6 +1364,7 @@ EJitCompileDriver::admitSamplingRequest(uint32_t funcIndex,
     const uint64_t LogicalKey = requestLogicalKey(funcIndex, dims, numDims);
     uint64_t RetainedToken = 0;
     bool AotFallback = false;
+    bool LogFailure = true;
     auto Outcome = EJitRepresentativeDiagOutcome::Failure;
     auto Reason = EJitRepresentativeDiagReason::Unclassified;
     lockRepGroups();
@@ -1350,6 +1374,7 @@ EJitCompileDriver::admitSamplingRequest(uint32_t funcIndex,
           Candidate->second.route == CandidateAdmissionRoute::AotFallback;
       Outcome = Candidate->second.outcome;
       Reason = Candidate->second.reason;
+      LogFailure = Candidate->second.logAdmissionFailure;
       if (AotFallback && Candidate->second.finalReadPending)
         RetainedToken = Candidate->second.request.attemptToken;
       // Budget rejections are remembered by the shared request identity, not
@@ -1363,11 +1388,12 @@ EJitCompileDriver::admitSamplingRequest(uint32_t funcIndex,
         sharedPool_.completeRequestBorrow(RetainedToken);
       if (attemptToken)
         sharedPool_.completeRequestBorrow(attemptToken);
-      EJIT_DIAG("ejit_diag stage=ADMISSION outcome=%s reason=%s "
-                "func=%u attempt=%llu",
-                ejitRepresentativeDiagOutcomeToken(Outcome),
-                ejitRepresentativeDiagReasonToken(Reason),
-                funcIndex, static_cast<unsigned long long>(attemptToken));
+      if (LogFailure)
+        EJIT_DIAG("ejit_diag stage=ADMISSION outcome=%s reason=%s "
+                  "func=%u attempt=%llu",
+                  ejitRepresentativeDiagOutcomeToken(Outcome),
+                  ejitRepresentativeDiagReasonToken(Reason), funcIndex,
+                  static_cast<unsigned long long>(attemptToken));
       return Admission::Deny;
     }
     return Admission::Independent;
