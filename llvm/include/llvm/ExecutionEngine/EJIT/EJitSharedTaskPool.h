@@ -78,9 +78,8 @@ struct EJitSharedDiagnostics {
   uint64_t queueFull;
   uint64_t compileFailed;
   uint64_t publishFailed;
-  uint64_t instanceDisabled;
-  uint64_t
-      instanceDisabledPreActivate; ///< instanceDisabled before first activate.
+  uint64_t instanceDisabled;            ///< Reserved; always 0.
+  uint64_t instanceDisabledPreActivate; ///< Reserved; always 0.
   uint64_t executePrepareFailed;
   uint32_t pgoActiveFunctionCount;
   uint32_t pgoMaxActiveFunctions;
@@ -1041,7 +1040,7 @@ public:
   /// instance-enabled check, and the cache lookup, then classifies the outcome:
   ///   * CacheHit           — returns fnPtr + bucketIndex + a held read token
   ///                          (caller releases via releaseRead), cacheHits++.
-  ///   * InstanceDisabled   — a disabled dim, instanceDisabled++.
+  ///   * InstanceDisabled   — a disabled dim, no shared counter writes.
   ///   * OffMode            — the pool is not Ready (clean fallback).
   ///   * OffMode + readyButNotShareable — Ready code this core may not read;
   ///                          NO enqueue / dedup.

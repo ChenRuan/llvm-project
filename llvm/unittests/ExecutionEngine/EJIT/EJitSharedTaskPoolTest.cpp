@@ -2546,6 +2546,28 @@ TEST_F(SharedTaskPoolTest, AbiMismatchRefused) {
 //===----------------------------------------------------------------------===//
 // Instance-disabled producers fall back and never enqueue.
 //===----------------------------------------------------------------------===//
+TEST_F(SharedTaskPoolTest, PreActivateFallbackLeavesSharedCountersUntouched) {
+  EJitSharedTaskPool owner;
+  bringUpOwner(owner);
+  EJitDimPair dims[] = {dim(0, 1), dim(1, 2)};
+  for (const auto &hit : {owner.tryCacheHit(50, dims, 2),
+                          owner.tryCacheHit1D(50, 0, 1),
+                          owner.tryCacheHit2D(50, 0, 1, 1, 2),
+                          owner.tryCacheHit3D(50, 0, 1, 1, 2, 2, 3),
+                          owner.tryCacheHit4D(50, 0, 1, 1, 2, 2, 3, 3, 4)}) {
+    EXPECT_EQ(hit.status, EJitCompileOrGetStatus::InstanceDisabled);
+    EXPECT_TRUE(hit.fastPathTerminal);
+    EXPECT_EQ(hit.fnPtr, nullptr);
+    EXPECT_FALSE(hit.hasReadToken);
+  }
+  EXPECT_EQ(state_->counters.instanceDisabled.loadRelaxed(), 0u);
+  EXPECT_EQ(state_->counters.instanceDisabledPreActivate.loadRelaxed(), 0u);
+  EJitSharedDiagnostics d;
+  owner.getDiagnostics(d);
+  EXPECT_EQ(d.queueDepth, 0u);
+  EXPECT_EQ(d.asyncEnqueues, 0u);
+}
+
 TEST_F(SharedTaskPoolTest, DisabledInstanceFallsBackNoEnqueue) {
   EJitSharedTaskPool owner;
   bringUpOwner(owner);
@@ -2558,7 +2580,10 @@ TEST_F(SharedTaskPoolTest, DisabledInstanceFallsBackNoEnqueue) {
   EJitSharedDiagnostics d;
   owner.getDiagnostics(d);
   EXPECT_EQ(d.queueDepth, 0u);
-  EXPECT_EQ(d.instanceDisabled, 1u);
+  EXPECT_EQ(d.instanceDisabled, 0u);
+  EXPECT_EQ(d.instanceDisabledPreActivate, 0u);
+  EXPECT_EQ(state_->counters.instanceDisabled.loadRelaxed(), 0u);
+  EXPECT_EQ(state_->counters.instanceDisabledPreActivate.loadRelaxed(), 0u);
 }
 
 //===----------------------------------------------------------------------===//
@@ -4147,7 +4172,7 @@ TEST_F(SharedTaskPoolTest, TryCacheHitDisabledInstanceReturnsDisabled) {
 
   EJitSharedDiagnostics after;
   owner.getDiagnostics(after);
-  EXPECT_EQ(after.instanceDisabled, before.instanceDisabled + 1);
+  EXPECT_EQ(state_->counters.instanceDisabled.loadRelaxed(), 0u);
   EXPECT_EQ(after.queueDepth, before.queueDepth); // no enqueue
   EXPECT_EQ(after.asyncEnqueues, before.asyncEnqueues);
 }
@@ -4302,7 +4327,7 @@ TEST_F(SharedTaskPoolTest, FixedDimDisabledInstanceReturnsDisabled) {
   EXPECT_FALSE(fast.hasReadToken);
   EJitSharedDiagnostics after;
   owner.getDiagnostics(after);
-  EXPECT_EQ(after.instanceDisabled, before.instanceDisabled + 1);
+  EXPECT_EQ(state_->counters.instanceDisabled.loadRelaxed(), 0u);
   EXPECT_EQ(after.queueDepth, before.queueDepth);
 }
 

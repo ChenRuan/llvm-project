@@ -1032,12 +1032,6 @@ bool EJitSharedTaskPool::setInstanceEnabled(uint32_t dimType,
     state_->version[dimType][instanceId].fetchAdd(1);
     cancelAttemptsForInstance(dimType, instanceId);
   }
-  // Latch on the first enable of ANY instance: this brackets the init→activate
-  // window during which instanceDisabled hits are tallied separately
-  // (instanceDisabledPreActivate) for diagnosing the pre-activate fallback
-  // storm. Once latched it stays 1 until the next (re)initialization.
-  if (enabled)
-    state_->anyInstanceActivated.storeRelease(1);
   return flipped;
 }
 
@@ -1066,8 +1060,6 @@ uint32_t EJitSharedTaskPool::setAllInstancesEnabled(uint32_t dimType,
   // was pure amplification.
   state_->dispatchEpoch.fetchAdd(1);
   icacheDrainAll();
-  if (enabled)
-    state_->anyInstanceActivated.storeRelease(1);
   return flippedCount;
 }
 
@@ -5227,7 +5219,6 @@ EJitSharedTaskPool::CompileOrGetResult EJitSharedTaskPool::tryCacheHitValidated(
   // reaches the cache, so a deactivated instance is never served stale code.
   for (uint32_t i = 0; i < numDims; ++i)
     if (!isInstanceEnabled(dims[i].dimType, dims[i].instanceId)) {
-      EJIT_STAT_INC_INSTANCE_DISABLED(state_);
       EJIT_DIAG_VERBOSE("shared taskpool disabled func=%u dim[%u]=(%u,%u)",
                         funcIndex, i, dims[i].dimType, dims[i].instanceId);
       R.status = EJitCompileOrGetStatus::InstanceDisabled;
@@ -5280,7 +5271,6 @@ EJitSharedTaskPool::tryCacheHit1D(uint32_t funcIndex, uint32_t dim0,
     return R;
   }
   if (!isInstanceEnabled(dim0, inst0)) {
-    EJIT_STAT_INC_INSTANCE_DISABLED(state_);
     R.status = EJitCompileOrGetStatus::InstanceDisabled;
     R.fastPathTerminal = true;
     return R;
@@ -5304,7 +5294,6 @@ EJitSharedTaskPool::tryCacheHit2D(uint32_t funcIndex, uint32_t dim0,
     return R;
   }
   if (!isInstanceEnabled(dim0, inst0) || !isInstanceEnabled(dim1, inst1)) {
-    EJIT_STAT_INC_INSTANCE_DISABLED(state_);
     R.status = EJitCompileOrGetStatus::InstanceDisabled;
     R.fastPathTerminal = true;
     return R;
@@ -5329,7 +5318,6 @@ EJitSharedTaskPool::tryCacheHit3D(uint32_t funcIndex, uint32_t dim0,
   }
   if (!isInstanceEnabled(dim0, inst0) || !isInstanceEnabled(dim1, inst1) ||
       !isInstanceEnabled(dim2, inst2)) {
-    EJIT_STAT_INC_INSTANCE_DISABLED(state_);
     R.status = EJitCompileOrGetStatus::InstanceDisabled;
     R.fastPathTerminal = true;
     return R;
@@ -5355,7 +5343,6 @@ EJitSharedTaskPool::tryCacheHit4D(uint32_t funcIndex, uint32_t dim0,
   }
   if (!isInstanceEnabled(dim0, inst0) || !isInstanceEnabled(dim1, inst1) ||
       !isInstanceEnabled(dim2, inst2) || !isInstanceEnabled(dim3, inst3)) {
-    EJIT_STAT_INC_INSTANCE_DISABLED(state_);
     R.status = EJitCompileOrGetStatus::InstanceDisabled;
     R.fastPathTerminal = true;
     return R;
@@ -6715,9 +6702,6 @@ void EJitSharedTaskPool::getDiagnostics(EJitSharedDiagnostics &out) const {
   out.queueFull = state_->counters.queueFull.loadRelaxed();
   out.compileFailed = state_->counters.compileFailed.loadRelaxed();
   out.publishFailed = state_->counters.publishFailed.loadRelaxed();
-  out.instanceDisabled = state_->counters.instanceDisabled.loadRelaxed();
-  out.instanceDisabledPreActivate =
-      state_->counters.instanceDisabledPreActivate.loadRelaxed();
   out.executePrepareFailed =
       state_->counters.executePrepareFailed.loadRelaxed();
   out.pgoActiveFunctionCount = state_->pgoActiveFunctionCount.loadAcquire();
