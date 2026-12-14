@@ -505,6 +505,52 @@ TEST(EJitAsan, GateScansOnSkipCadenceAndRotatesRanks) {
   EJitCoreId::resetForTest();
 }
 
+TEST(EJitAsan, GateWatchdogRotatesOffStalledFunction) {
+  // The stall watchdog fires only with a nonzero threshold.
+  if (EJIT_ASAN_WATCHDOG_CALLS == 0)
+    GTEST_SKIP() << "test assumes EJIT_ASAN_WATCHDOG_CALLS >= 1";
+  resetAsanBlob();
+  const uint32_t SlotA = ejitAsanClaimSlot("fn_a");
+  const uint32_t SlotB = ejitAsanClaimSlot("fn_b");
+  ejitAsanSetSlotBound(SlotA, 1);
+  ejitAsanSetSlotBound(SlotB, 1);
+  EJitCoreId::setCurrentForTest(0);
+  // Core 0 arms and scans fn_a; fn_a then stops being called entirely.
+  EXPECT_EQ(__ejit_asan_gate(SlotA), 0);
+  EXPECT_EQ(gEJitAsanHostCells[0].active, SlotA + 1u);
+  // Bounced calls accumulate on the host gate's reject path; one short of
+  // the threshold the schedule is still wedged on fn_a.
+  gEJitAsanHostCells[0].watchdog = EJIT_ASAN_WATCHDOG_CALLS - 2;
+  EXPECT_EQ(__ejit_asan_gate(SlotB), -1);
+  EXPECT_EQ(gEJitAsanHostCells[0].active, SlotA + 1u);
+  EXPECT_EQ(gEJitAsanHostCells[0].watchdog, EJIT_ASAN_WATCHDOG_CALLS - 1);
+  // The threshold-crossing bounce force-rotates to the next live slot and
+  // resets the watchdog; the bouncing call itself still serves nothing.
+  EXPECT_EQ(__ejit_asan_gate(SlotB), -1);
+  EXPECT_EQ(gEJitAsanHostCells[0].active, SlotB + 1u);
+  EXPECT_EQ(gEJitAsanHostCells[0].watchdog, 0u);
+  EXPECT_EQ(gEJitAsanHostCells[0].countdown, 0u); // Next fn_b call scans.
+  EJitCoreId::resetForTest();
+}
+
+TEST(EJitAsan, GateWatchdogResetOnScan) {
+  if (EJIT_ASAN_WATCHDOG_CALLS == 0 || EJIT_ASAN_SCAN_INTERVAL == 0)
+    GTEST_SKIP() << "test assumes nonzero watchdog and interval";
+  resetAsanBlob();
+  const uint32_t Slot = ejitAsanClaimSlot("fn");
+  ejitAsanSetSlotBound(Slot, 1);
+  EJitCoreId::setCurrentForTest(0);
+  EXPECT_EQ(__ejit_asan_gate(Slot), 0); // Arm + first scan.
+  // A scan is progress: the accumulated pressure restarts from zero, so a
+  // progressing schedule never trips the watchdog.
+  gEJitAsanHostCells[0].watchdog = EJIT_ASAN_WATCHDOG_CALLS - 1;
+  for (unsigned K = 0; K < EJIT_ASAN_SCAN_INTERVAL; ++K)
+    EXPECT_EQ(__ejit_asan_gate(Slot), -1);
+  EXPECT_EQ(__ejit_asan_gate(Slot), 0); // The next scan.
+  EXPECT_EQ(gEJitAsanHostCells[0].watchdog, 0u);
+  EJitCoreId::resetForTest();
+}
+
 TEST(EJitAsan, GateBoundsRankRotationByArmedSnapshot) {
   // The one-scan-short loop and the single-handoff assertions assume a
   // budget of at least three scans.
@@ -677,8 +723,10 @@ TEST(EJitAsan, EmitsDriftObservationStubForBoundField) {
     ASSERT_LT(EF.siteId, EJIT_ASAN_MAX_SITES);
     const EJitAsanSite &S = gEJitAsanState.sites[EF.siteId];
     EXPECT_EQ(S.published.loadRelaxed(), 1u);
-    EXPECT_STREQ(S.function, "probe");
-    EXPECT_STREQ(S.period, "cell");
+    // Slim sites join through the slot table.
+    ASSERT_LT(S.slot, EJIT_ASAN_MAX_SLOTS);
+    EXPECT_STREQ(gEJitAsanState.slots[S.slot].name, "probe");
+    EXPECT_STREQ(gEJitAsanState.slots[S.slot].periods[S.periodId], "cell");
     EXPECT_EQ(S.kind, kEJitAsanKindDrift);
     EXPECT_EQ(S.argNo, 1u);
     EXPECT_EQ(S.byteOffset, kBoundFieldOffset);
@@ -1847,6 +1895,12 @@ TEST(EJitAsan, FullScopeProbeWatchesAnnotatedFields) {
   EXPECT_NE(First.find("fullscope_folded=1"), std::string::npos);
   EXPECT_NE(First.find("fullscope_changed=0"), std::string::npos);
   EXPECT_NE(First.find(SamplesAfter(1)), std::string::npos);
+  // The worker's full-scope sweep position: one slice advances the cursor
+  // by the step budget, so 2 sites wrap PerDump times and the cursor
+  // returns to the table head.
+  EXPECT_NE(First.find("fullscope_sweeps=" + std::to_string(PerDump)),
+            std::string::npos);
+  EXPECT_NE(First.find("fullscope_cursor=0/2"), std::string::npos);
   EXPECT_NE(First.find("drift_uncovered=0"), std::string::npos);
   // Never-changed site: the full row prints at VERBOSE only.
   ejit_set_log_level(EJIT_LOG_VERBOSE);
@@ -1907,19 +1961,21 @@ TEST(EJitAsan, RotationStatusPrintsPerFunctionScanState) {
   EXPECT_NE(Out.find("[EJIT-ASAN] rotation slots=1/"), std::string::npos);
   EXPECT_NE(Out.find("drift_sites=0"), std::string::npos);
   // The per-function scan status prints at INFO: one line per claimed
-  // function with its aggregate scan count.
+  // function with its aggregate scan count, joined with the serving
+  // core's in-flight progress toward the handoff budget.
   EXPECT_NE(Out.find("[EJIT-ASAN] rotation slot=0(probe) bound=2 sites=0 "
-                    "scans=" + std::to_string(C0.scans)),
+                    "scans=" + std::to_string(C0.scans) +
+                    " inflight=" + std::to_string(C0.scans) + "/" +
+                    std::to_string(EJIT_ASAN_SCANS_PER_FUNCTION) + " core=0"),
             std::string::npos);
-  // The per-core line: skip progress, scan progress, sweep and volume.
+  // The per-core line: scan progress, sweep and volume. The skip countdown
+  // and watchdog are live per-core state the scan-time mirror cannot
+  // carry, so they are not printed at all.
   EXPECT_NE(Out.find("rotation core=0"), std::string::npos);
   EXPECT_NE(Out.find("slot=0(probe)"), std::string::npos);
   EXPECT_NE(Out.find("rank_next=1"), std::string::npos);
-  // The mirror updates at scan frequency, so the printed skip progress is
-  // the at-scan interval head, not the live countdown.
-  EXPECT_NE(Out.find("skip=" + std::to_string(EJIT_ASAN_SCAN_INTERVAL) + "/" +
-                     std::to_string(EJIT_ASAN_SCAN_INTERVAL)),
-            std::string::npos);
+  EXPECT_EQ(Out.find("skip="), std::string::npos);
+  EXPECT_EQ(Out.find("wd="), std::string::npos);
   EXPECT_NE(Out.find("scans=" + std::to_string(C0.scans) + "/" +
                      std::to_string(EJIT_ASAN_SCANS_PER_FUNCTION)),
             std::string::npos);
