@@ -2263,6 +2263,7 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
 
   // Build specialization context
   SpecializationContext ctx;
+  PgoCounterLayout CounterLayout;
   ctx.traditionalVersion = Policy == EJIT_VERSION_POLICY_TRADITIONAL;
   ctx.fnName = funcName;
   ctx.cacheKey = cacheKey;
@@ -2421,7 +2422,8 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
             periodConstIt->second.counterBase);
         if (Counters) {
           for (size_t I = 0; I < ctx.periodConstLoadSites.size(); ++I)
-            periodConstIt->second.sites[I].runtimeHits = Counters[I].loadAcquire();
+            periodConstIt->second.sites[I].runtimeHits =
+                Counters[I].loadAcquire() + periodConstIt->second.shards.sum(I);
           periodConstIt->second.counterBase = 0;
           ctx.periodConstLoadSites = periodConstIt->second.sites;
         }
@@ -2433,7 +2435,7 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
           std::vector<PgoCounterRef> refs;
           refs.reserve(it->second.size());
           for (const auto &c : it->second)
-            refs.push_back({c.pgoName.c_str(), c.profcAddr, c.profdAddr});
+            refs.push_back({c.pgoName.c_str(), c.profcAddr, c.profdAddr, c.shards});
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
           // Value-profile merge (EJIT_VALUE_PROFILE.md §5): snapshot every
           // core's retired payload half, aggregate per site, map verified
@@ -2527,6 +2529,7 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
       }
     } else {
       ctx.tier = CompileTier::Instrumented;
+      ctx.counterLayout = &CounterLayout;
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
       auto OldIdentity = tier1ProfileIdentities_.find(cacheKey);
       if (OldIdentity != tier1ProfileIdentities_.end() &&
@@ -2645,7 +2648,7 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
     auto Counters = tier1Counters_.find(cacheKey);
     if (Counters != tier1Counters_.end())
       for (const Tier1CounterInfo &C : Counters->second)
-        BundleRefs.push_back({C.pgoName.c_str(), C.profcAddr, C.profdAddr});
+        BundleRefs.push_back({C.pgoName.c_str(), C.profcAddr, C.profdAddr, C.shards});
     SmallVector<PgoValueFunction, 8> BundleFunctions;
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
     if (!BundleRefs.empty() &&
@@ -2833,12 +2836,25 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   if (ctx.tier == CompileTier::Instrumented) {
     auto &counters = tier1Counters_[cacheKey];
     counters.clear();
+    uintptr_t LaneBase = 0;
+    if (CounterLayout.lanes) {
+      auto Addr = jitEngine_->lookup(cacheKey, PgoCounterLayout::Symbol);
+      if (!Addr) {
+        consumeError(Addr.takeError());
+        EJIT_DIAG("Tier-1 counter lanes unavailable key=0x%016lx", cacheKey);
+        return nullptr;
+      }
+      LaneBase = reinterpret_cast<uintptr_t>(*Addr);
+      if (!LaneBase)
+        return nullptr;
+    }
     for (const std::string &name : jitEngine_->getLastCounterNames()) {
       auto profc = jitEngine_->lookup(cacheKey, "__profc_" + name);
       auto profd = jitEngine_->lookup(cacheKey, "__profd_" + name);
       if (profc && profd) {
         counters.push_back({name, reinterpret_cast<uintptr_t>(*profc),
-                            reinterpret_cast<uintptr_t>(*profd)});
+                            reinterpret_cast<uintptr_t>(*profd),
+                            CounterLayout.slice(LaneBase, "__profc_" + name)});
       } else {
         if (!profc)
           consumeError(profc.takeError());
@@ -2852,6 +2868,8 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
     Tier1PeriodConstState &PeriodConst = tier1PeriodConst_[cacheKey];
     PeriodConst.counterBase = 0;
+    PeriodConst.shards = CounterLayout.slice(
+        LaneBase, EJitStructFieldPass::PeriodConstCounterName);
     PeriodConst.sampleStart = 0;
     PeriodConst.sites.assign(jitEngine_->getLastPeriodConstLoadSites().begin(),
                           jitEngine_->getLastPeriodConstLoadSites().end());
@@ -2904,7 +2922,7 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
       std::vector<PgoCounterRef> refs;
       refs.reserve(counters.size());
       for (const auto &c : counters)
-        refs.push_back({c.pgoName.c_str(), c.profcAddr, c.profdAddr});
+        refs.push_back({c.pgoName.c_str(), c.profcAddr, c.profdAddr, c.shards});
       SmallVector<PgoValueFunction, 8> inv;
       if (ctx.samplingSessionId == 0 && readValueSiteInventory(refs, inv)) {
         for (const PgoValueFunction &pf : inv) {

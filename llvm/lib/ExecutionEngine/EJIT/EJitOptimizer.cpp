@@ -8,7 +8,10 @@
 #endif
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Analysis/CFG.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
+#include "llvm/ExecutionEngine/EJIT/EJitSharedPlatform.h"
 #include "llvm/ExecutionEngine/EJIT/EJitPreparedCode.h"
 #include "llvm/ExecutionEngine/EJIT/EJitStructFieldPass.h"
 #include "llvm/ExecutionEngine/EJIT/EJitPreservedFieldPass.h"
@@ -17,6 +20,9 @@
 #endif
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Passes/PassBuilder.h"
@@ -44,6 +50,7 @@
 #include "llvm/Transforms/Scalar/SCCP.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Transforms/Utils/Mem2Reg.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
@@ -56,6 +63,142 @@ using namespace llvm;
 using namespace llvm::ejit;
 
 #define DEBUG_TYPE "ejit-optimizer"
+
+namespace {
+// Only rewrite increments of the instrumentation arrays, after schema capture.
+// The T2 Use pipeline must see the original CFG, not the lane-selection CFG.
+struct LaneIncrement {
+  AtomicRMWInst *add;
+  uint32_t offset;
+};
+
+static void shardTier1Counters(Module &M, PgoCounterLayout &Layout) {
+  Layout = {};
+  if (M.getNamedValue(PgoCounterLayout::Symbol))
+    return;
+
+  constexpr uint32_t MaxWords = 2048; // at most 16 KiB per instrumented module
+  DenseMap<GlobalVariable *, uint32_t> Offsets;
+  uint32_t Words = 1; // exclusive writer flag
+  for (GlobalVariable &G : M.globals()) {
+    bool IsCounter = G.getName().starts_with("__profc_");
+#if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
+    IsCounter |= G.getName() == EJitStructFieldPass::PeriodConstCounterName;
+#endif
+    auto *Ty = dyn_cast<ArrayType>(G.getValueType());
+    if (!IsCounter || !Ty || !Ty->getElementType()->isIntegerTy(64) ||
+        !G.hasInitializer() || !G.getInitializer()->isNullValue() ||
+        !Ty->getNumElements() || Ty->getNumElements() > MaxWords / 2 - Words)
+      continue;
+    Offsets[&G] = Words;
+    Words += Ty->getNumElements();
+  }
+  if (Offsets.empty())
+    return;
+
+  GlobalVariable *Storage = nullptr;
+  auto &C = M.getContext();
+  auto *I64 = Type::getInt64Ty(C);
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.hasFnAttribute(Attribute::Naked))
+      continue;
+    SmallVector<LaneIncrement, 16> Adds;
+    SmallVector<ReturnInst *, 4> Returns;
+    bool Unsafe = false;
+    for (Instruction &I : instructions(F)) {
+      if (auto *Ret = dyn_cast<ReturnInst>(&I))
+        Returns.push_back(Ret);
+      if (auto *Call = dyn_cast<CallBase>(&I))
+        Unsafe |= Call->isMustTailCall() || Call->hasFnAttr(Attribute::ReturnsTwice);
+      Unsafe |= I.isEHPad();
+      auto *Add = dyn_cast<AtomicRMWInst>(&I);
+      if (!Add || !Add->use_empty() || Add->isVolatile() ||
+          Add->getOperation() != AtomicRMWInst::Add ||
+          Add->getOrdering() != AtomicOrdering::Monotonic ||
+          Add->getType() != I64)
+        continue;
+      int64_t Bytes = 0;
+      auto *GV = dyn_cast<GlobalVariable>(GetPointerBaseWithConstantOffset(
+          Add->getPointerOperand(), Bytes, M.getDataLayout()));
+      if (!GV || !Offsets.count(GV) || Bytes < 0 || Bytes % 8 ||
+          uint64_t(Bytes / 8) >= cast<ArrayType>(GV->getValueType())->getNumElements())
+        continue;
+      Adds.push_back({Add, Offsets.lookup(GV) + uint32_t(Bytes / 8)});
+    }
+    // A one-branch leaf often only executes one increment. Avoid paying
+    // the claim/release cost there, but keep even small hot loops eligible.
+    if (Unsafe || Returns.empty() || Adds.size() < 2)
+      continue;
+    if (Adds.size() < 4) {
+      SmallVector<std::pair<const BasicBlock *, const BasicBlock *>, 2> Edges;
+      FindFunctionBackedges(F, Edges);
+      if (Edges.empty())
+        continue;
+    }
+
+    if (!Storage) {
+      Layout.strideWords = alignTo(Words, 8u);
+      Layout.lanes = 8;
+      while (Layout.lanes * Layout.strideWords > MaxWords)
+        Layout.lanes /= 2;
+      for (auto &G : M.globals())
+        if (uint32_t Offset = Offsets.lookup(&G))
+          Layout.offsets.emplace_back(G.getName().str(), Offset);
+      auto *Ty = ArrayType::get(I64, Layout.strideWords * Layout.lanes);
+      Storage = new GlobalVariable(M, Ty, false, GlobalValue::ExternalLinkage,
+                                   ConstantAggregateZero::get(Ty),
+                                   PgoCounterLayout::Symbol);
+      Storage->setAlignment(Align(64));
+    }
+
+    IRBuilder<> B(&*F.getEntryBlock().getFirstInsertionPt());
+#ifdef EJIT_SRE_SHARED_TASKPOOL_PLATFORM
+    // Like the per-core L0, the SRE core hint lives at a fixed private VA.
+    // There is no runtime callback at a counter site or at function entry.
+    auto *Hint = ConstantExpr::getIntToPtr(
+        B.getInt64(reinterpret_cast<uintptr_t>(&EJitCoreId::profileCore)),
+        B.getPtrTy());
+    auto *Core = B.CreateLoad(B.getInt32Ty(), Hint);
+    Core->setAtomic(AtomicOrdering::Monotonic);
+#else
+    // The host simulator injects the core ID via thread-local storage.
+    auto *Reader = ConstantExpr::getIntToPtr(
+        B.getInt64(reinterpret_cast<uintptr_t>(&EJitCoreId::current)),
+        B.getPtrTy());
+    auto *Core = B.CreateCall(FunctionType::get(B.getInt32Ty(), false), Reader);
+#endif
+    Value *Lane = B.CreateAnd(Core, Layout.lanes - 1);
+    Value *Row = B.CreateInBoundsGEP(
+        I64, Storage, B.CreateMul(Lane, B.getInt32(Layout.strideWords)));
+    // One non-blocking attempt per invocation, not one RMW per edge. Nested
+    // calls, interrupts and aliasing core IDs take the original shared path.
+    auto *Claim = B.CreateAtomicCmpXchg(Row, B.getInt64(0), B.getInt64(1),
+                                       Align(8), AtomicOrdering::Acquire,
+                                       AtomicOrdering::Monotonic);
+    Claim->setWeak(true);
+    Value *Owned = B.CreateExtractValue(Claim, 1, "ejit.lane.owned");
+    auto *Weights = MDBuilder(C).createBranchWeights(1000, 1);
+    for (auto [Add, Offset] : Adds) {
+      Instruction *Fast, *Fallback;
+      SplitBlockAndInsertIfThenElse(Owned, Add, &Fast, &Fallback, Weights);
+      Add->moveBefore(*Fallback->getParent(), Fallback->getIterator());
+      IRBuilder<> IB(Fast);
+      Value *Ptr = IB.CreateInBoundsGEP(I64, Row, IB.getInt64(Offset));
+      // Only one writer. Relaxed loads/stores still permit a concurrent
+      // worker snapshot, but lower to ordinary LDR/STR on AArch64.
+      auto *Old = IB.CreateLoad(I64, Ptr);
+      Old->setAtomic(AtomicOrdering::Monotonic);
+      IB.CreateStore(IB.CreateAdd(Old, Add->getValOperand()), Ptr)
+          ->setAtomic(AtomicOrdering::Monotonic);
+    }
+    for (auto *Ret : Returns) {
+      auto *Release = SplitBlockAndInsertIfThen(Owned, Ret, false, Weights);
+      IRBuilder<> IB(Release);
+      IB.CreateStore(IB.getInt64(0), Row)->setAtomic(AtomicOrdering::Release);
+    }
+  }
+}
+} // namespace
 
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
 static std::vector<EJitPeriodConstLoadSite>
@@ -403,16 +546,22 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
           I.setMetadata(FrozenSiteMD, nullptr);
     ModulePassManager GenMPM;
     GenMPM.addPass(PGOInstrumentationGen(PGOInstrumentationType::FDO));
-    // Tier-1 machine code is SHARED and executed concurrently by multiple cores
-    // (shared taskpool). A plain __profc_* load/add/store would lose counts and
-    // let Tier-2 profile synthesis read a torn value. Lower with atomic counter
-    // updates (InstrProfOptions.Atomic) so each increment is an `atomicrmw add`
-    // (§5). Cost is confined to the temporary Tier-1 build; the final Baseline
-    // / Tier-2 (PGOUse) machine code carries no profiling instrumentation.
+    // Keep atomic lowering as the fallback for unsharded or contended sites.
     InstrProfOptions InstrProfOpts;
     InstrProfOpts.Atomic = true;
     GenMPM.addPass(InstrProfilingLoweringPass(InstrProfOpts));
     GenMPM.run(M, MAM_);
+#ifndef EJIT_SRE_PGO_VALUE_PROFILE
+    // Keep LLVM's original __profd_ inventory for Gen/Use matching, but
+    // do not call the no-op value collector on every indirect call/memop.
+    for (StringRef Name : {"__llvm_profile_instrument_target",
+                           "__llvm_profile_instrument_memop"})
+      if (auto *Hook = M.getFunction(Name); Hook && Hook->isDeclaration())
+        for (User *U : make_early_inc_range(Hook->users()))
+          if (auto *Call = dyn_cast<CallInst>(U);
+              Call && Call->getCalledFunction() == Hook && Call->use_empty())
+            Call->eraseFromParent();
+#endif
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
     // Scalar/loop-bound value sites (EJIT_VALUE_PROFILE.md §7.1): discover +
     // instrument AFTER the Gen/Lowering passes (so the CFG carries the same
@@ -435,6 +584,8 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
     }
 #endif
     captureCounterGlobals(M);
+    if (ctx.counterLayout && !ctx.candidateCapture)
+      shardTier1Counters(M, *ctx.counterLayout);
     // Complete the candidate only after extracting the schema produced by
     // this exact prefix. This is still IR-only work; the caller can skip ORC
     // emission when the result joins an existing representative group.

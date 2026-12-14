@@ -49,6 +49,14 @@ uint16_t loadU16(const void *p) {
 }
 } // namespace
 
+uint64_t PgoCounterShards::sum(uint32_t index) const {
+  uint64_t total = 0;
+  auto *words = reinterpret_cast<const uint64_t *>(first);
+  for (uint32_t lane = 0; lane < lanes; ++lane)
+    total += loadU64(words + lane * strideWords + index);
+  return total;
+}
+
 std::string ejit::synthesizeProfileBuffer(ArrayRef<PgoCounterRef> counters,
                                           ArrayRef<PgoValueSite> valueSites) {
   InstrProfWriter Writer;
@@ -97,7 +105,7 @@ std::string ejit::synthesizeProfileBuffer(ArrayRef<PgoCounterRef> counters,
     std::vector<uint64_t> Counts;
     Counts.reserve(NumCounters);
     for (uint32_t i = 0; i < NumCounters; ++i)
-      Counts.push_back(loadU64(&CounterArray[i]));
+      Counts.push_back(loadU64(&CounterArray[i]) + C.shards.sum(i));
     NamedInstrProfRecord Rec(C.pgoName, FuncHash, std::move(Counts));
     // Emit every official value kind in strict site-index order. IC and memop
     // sites carry the collected samples; unsupported kinds still get empty

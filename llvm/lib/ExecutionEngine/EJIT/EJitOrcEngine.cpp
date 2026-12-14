@@ -1183,6 +1183,10 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
         // lookup resolves (compileCold's Tier-1 counter capture, §5.2).
         {
           orc::SymbolFlagsMap symFlags;
+          const auto *Active = engine->P->activeCtx;
+          if (Active && Active->counterLayout && Active->counterLayout->lanes)
+            symFlags[engine->P->J->mangleAndIntern(PgoCounterLayout::Symbol)] =
+                JITSymbolFlags::Exported;
           for (const std::string &name :
                engine->P->lastOptimizer->getLastCounterNames()) {
             symFlags[engine->P->J->mangleAndIntern("__profc_" + name)] =

@@ -325,6 +325,95 @@ protected:
 // 1/ Real granted dispatches, the frozen boundary, and honest fallback.
 //===----------------------------------------------------------------------===//
 
+TEST_F(ObservedT1Test, SparseTurnsShareOneQuotaAndNeverRequeueSkippedCalls) {
+  TraceClockLog Clock;
+  PrepLog Prep;
+  PeerRangeCtx Range;
+  RecordedCompile Rec;
+  EJitSharedTaskPool Owner;
+  bringUpColdPeer(Owner, Clock, Prep, Range, 64, &mockRecordCompile, &Rec);
+  ASSERT_TRUE(Owner.setPgoSampleInterval(10));
+  EXPECT_FALSE(Owner.setPgoSampleInterval(0));
+  EXPECT_FALSE(Owner.setPgoSampleInterval(257));
+  EXPECT_EQ(Owner.pgoSampleInterval(), 10u);
+  publishTier1(Owner, 90);
+  auto *Slot = findReadySlot(90);
+  ASSERT_NE(Slot, nullptr);
+  const auto InitialTail = state_->enqueuePos.loadRelaxed();
+  unsigned Samples = 0;
+  for (unsigned I = 0; I < 631; ++I) {
+#ifdef EJIT_SRE_SHARED_CODE_POINTERS
+    EJitCoreId::setCurrentForTest(I % 3);
+#endif
+    auto Hit = Owner.compileOrGet(90, nullptr, 0, nullptr);
+    if (I % 10 == 0) {
+      ASSERT_EQ(Hit.status, EJitCompileOrGetStatus::CacheHit) << I;
+      ASSERT_NE(Hit.fnPtr, nullptr);
+      ++Samples;
+      release(Owner, Hit);
+    } else {
+      ASSERT_EQ(Hit.status, EJitCompileOrGetStatus::AlreadyPending) << I;
+      ASSERT_EQ(Hit.fnPtr, nullptr);
+      ASSERT_FALSE(Hit.hasReadToken);
+    }
+    ASSERT_EQ(Slot->t1DispatchCount.loadAcquire(), Samples);
+    if (I < 630) {
+      ASSERT_EQ(Slot->t1QuotaEnd.loadAcquire(), 0u);
+      ASSERT_EQ(state_->enqueuePos.loadRelaxed(), InitialTail);
+    }
+  }
+  EJitCoreId::setCurrentForTest(0);
+  EXPECT_EQ(Samples, 64u);
+  EXPECT_EQ(Clock.calls, 1u);
+  ASSERT_EQ(Owner.pendingCount(), 1u);
+  ASSERT_TRUE(Owner.pollOne());
+  auto *Request = Rec.find(kEJitTierPgoUse, 90);
+  ASSERT_NE(Request, nullptr);
+  EXPECT_EQ(Request->t1DispatchCount, 64u);
+  EXPECT_EQ(Request->t1DispatchLimit, 64u);
+  for (unsigned I = 0; I < 20; ++I) {
+    auto T2 = Owner.tryCacheHit0D(90);
+    ASSERT_EQ(T2.status, EJitCompileOrGetStatus::CacheHit);
+    release(Owner, T2);
+  }
+}
+
+TEST_F(ObservedT1Test, SparseLegacyVersionsAndLiveDenseOverride) {
+  EJitSharedTaskPool Owner;
+  EJitCoreId::setCurrentForTest(0);
+  Owner.bind(state_.get());
+  Owner.setCompiler(&mockCompile, nullptr);
+  Owner.setMode(EJitCompileMode::Async);
+  Owner.setPgoEnabled(true, 3, 4, 256);
+  ASSERT_EQ(Owner.init(), EJitSharedTaskPool::InitResult::BecameOwner);
+  for (unsigned F : {91u, 92u}) {
+    ASSERT_EQ(Owner.compileOrGet(F, nullptr, 0, nullptr).status,
+              EJitCompileOrGetStatus::EnqueuedPending);
+    ASSERT_TRUE(Owner.pollOne());
+    auto First = Owner.tryCacheHit0D(F);
+    ASSERT_EQ(First.status, EJitCompileOrGetStatus::CacheHit);
+    release(Owner, First);
+  }
+  for (unsigned I = 0; I < 255; ++I) {
+    auto Skip = Owner.tryCacheHit0D(91);
+    ASSERT_TRUE(Skip.fastPathTerminal);
+    ASSERT_EQ(Skip.fnPtr, nullptr);
+    ASSERT_FALSE(Skip.hasReadToken);
+  }
+  auto Next = Owner.tryCacheHit0D(91);
+  ASSERT_NE(Next.fnPtr, nullptr);
+  release(Owner, Next);
+  EXPECT_EQ(findReadySlot(91)->hitCount.loadAcquire(), 2u);
+  EXPECT_EQ(findReadySlot(92)->hitCount.loadAcquire(), 1u);
+  ASSERT_TRUE(Owner.setPgoSampleInterval(1));
+  for (unsigned F : {91u, 92u}) {
+    auto Dense = Owner.tryCacheHit0D(F);
+    ASSERT_NE(Dense.fnPtr, nullptr);
+    release(Owner, Dense);
+  }
+  EXPECT_EQ(Owner.pendingCount(), 1u);
+}
+
 TEST_F(ObservedT1Test, LastAllowedDispatchCountsAndFreezesExactlyOnce) {
   TraceClockLog Clock;
   EJitSharedTaskPool Owner;
@@ -610,6 +699,7 @@ TEST_F(ObservedT1Test, QueueFullAndDelayedRetryKeepFrozenObservation) {
   EJitSharedTaskPool Owner;
   bringUpObserved(Owner, Clock, /*threshold=*/2, &mockRecordCompile, &Rec);
   publishTier1(Owner, 93);
+  ASSERT_TRUE(Owner.setPgoSampleInterval(10));
 
   EJitSharedCacheSlot *Slot = findReadySlot(93);
   ASSERT_NE(Slot, nullptr);
@@ -617,6 +707,11 @@ TEST_F(ObservedT1Test, QueueFullAndDelayedRetryKeepFrozenObservation) {
   auto First = Owner.tryCacheHit0D(93);
   ASSERT_EQ(First.status, EJitCompileOrGetStatus::CacheHit);
   release(Owner, First);
+  for (unsigned I = 1; I < 10; ++I) {
+    auto Skip = Owner.tryCacheHit0D(93);
+    ASSERT_EQ(Skip.status, EJitCompileOrGetStatus::AlreadyPending);
+    ASSERT_FALSE(Skip.hasReadToken);
+  }
 
   // The final allowed dispatch runs while the ring looks full: the Tier-2
   // enqueue is lost, but the observation is frozen and nothing rewrites it.

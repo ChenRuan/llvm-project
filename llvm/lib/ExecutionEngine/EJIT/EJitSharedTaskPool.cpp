@@ -2724,6 +2724,11 @@ EJitSharedTaskPool::cacheLookupSeq(uint32_t funcIndex, const EJitDimPair *dims,
   uint64_t key = hashIdentity(funcIndex, dims, numDims);
   uint32_t bucket = static_cast<uint32_t>(key % kEJitSharedCacheBuckets);
   EJitSharedCacheBucket &B = state_->buckets[bucket];
+  // A core-private hint, never a cached code pointer or a quota. An alias,
+  // invalidation or publish still passes the complete slot/epoch checks.
+  static uint32_t SamplingSlots[kEJitL0Slots] = {};
+  auto &Hint = SamplingSlots[((key >> 32) ^ funcIndex) & (kEJitL0Slots - 1)];
+  const uint32_t Preferred = __atomic_load_n(&Hint, __ATOMIC_RELAXED);
   for (uint32_t attempt = 0; attempt < 4; ++attempt) {
     uint32_t seq0;
     if (!bucketSeqBegin(B, seq0)) { // publish in progress -> retry
@@ -2732,7 +2737,9 @@ EJitSharedTaskPool::cacheLookupSeq(uint32_t funcIndex, const EJitDimPair *dims,
     }
     uint32_t curGen = state_->generation.loadAcquire();
     SharedLookup hit;
-    for (uint32_t s = 0; s < kEJitSharedCacheSlots; ++s) {
+    for (uint32_t pos = 0; pos < kEJitSharedCacheSlots; ++pos) {
+      // Move the hinted slot to the front, visit every other slot once.
+      uint32_t s = pos == 0 ? Preferred : (pos <= Preferred ? pos - 1 : pos);
       EJitSharedCacheSlot &Slot = B.slots[s];
       if (Slot.identityHash != key)
         continue; // plain-load fast reject before the acquiring state load.
@@ -2753,6 +2760,11 @@ EJitSharedTaskPool::cacheLookupSeq(uint32_t funcIndex, const EJitDimPair *dims,
       if (!versionsOk)
         break; // identity matched but stale -> clean miss
       hit = resolveMatchedSlot(B, bucket, s);
+      if (hit.fnPtr && Slot.tier.loadRelaxed() == kEJitTierInstrumented) {
+        hit.sampling = true;
+        if (s != Preferred)
+          __atomic_store_n(&Hint, s, __ATOMIC_RELAXED);
+      }
       break;
     }
     // Validate that the scan + resolve observed a single stable publish epoch.
@@ -2773,6 +2785,27 @@ EJitSharedTaskPool::cacheLookupSeq(uint32_t funcIndex, const EJitDimPair *dims,
 }
 
 #endif // EJIT_SRE_TASKPOOL_NO_RECLAIM
+
+// An eligible T1 call either takes a sample or stays on AOT. The phase is
+// independent of the 64-grant quota, and must never gate a closed-quota retry.
+// Observed grants and NO_RECLAIM legacy commits already hold observationLock.
+// Only the legacy read-token path needs CAS across simultaneous readers.
+static bool takeSampleTurn(EJitSharedCacheSlot &Slot, uint32_t Interval,
+                           bool Exclusive) {
+  uint8_t Remaining = Slot.t1SkipRemaining.loadRelaxed();
+  for (;;) {
+    if (Interval <= 1 && !Remaining)
+      return true;
+    const bool Sample = !Remaining || Remaining >= Interval;
+    const uint8_t Next = Sample ? uint8_t(Interval - 1) : uint8_t(Remaining - 1);
+    if (Exclusive) {
+      Slot.t1SkipRemaining.storeRelaxed(Next);
+      return Sample;
+    }
+    if (Slot.t1SkipRemaining.compareExchange(Remaining, Next))
+      return Sample;
+  }
+}
 
 //===----------------------------------------------------------------------===//
 // Shared slot resolution: applied once a slot's identity + versions have
@@ -2873,6 +2906,13 @@ EJitSharedTaskPool::resolveMatchedSlot(EJitSharedCacheBucket &B,
           // Tier-1 while a large Tier-2 waits/compiles keeps every instrumented
           // function in that module doing atomic counter updates for no benefit.
           uint64_t observed = Slot.hitCount.loadRelaxed();
+          if (observed < threshold &&
+              !takeSampleTurn(Slot, state_->pgoSampleInterval.loadAcquire(),
+                              /*Exclusive=*/false)) {
+            bucketReadRelease(B);
+            R.pgoSamplingSkipped = true;
+            return R;
+          }
           while (observed < threshold &&
                  !Slot.hitCount.compareExchange(observed, observed + 1)) {
           }
@@ -3090,6 +3130,19 @@ void EJitSharedTaskPool::commitLegacyHit(SharedLookup &Hit) {
     // Charge only after the seqlock reader accepted its snapshot. The CAS is
     // still capped, so concurrent legacy readers cannot overshoot the quota.
     uint64_t observed = Slot.hitCount.loadRelaxed();
+    const uint32_t Interval = state_->pgoSampleInterval.loadAcquire();
+    if (FailedPeerPreparation && Interval > 1) {
+      unlockObservation();
+      return;
+    }
+    if (observed < threshold && Hit.fnPtr &&
+        !takeSampleTurn(Slot, Interval, /*Exclusive=*/true)) {
+      Hit.fnPtr = nullptr;
+      Hit.noTokenHit = false;
+      Hit.pgoSamplingSkipped = true;
+      unlockObservation();
+      return;
+    }
     while (observed < threshold &&
            !Slot.hitCount.compareExchange(observed, observed + 1)) {
     }
@@ -4141,6 +4194,7 @@ EJitSharedTaskPool::cachePublish(const EJitCompileRequest &req, void *fnPtr,
       ObserveT1 ? state_->tier2Threshold.loadAcquire() : 0u);
   target->representativeT1.storeRelaxed(ObserveT1 && RepresentativeT1);
   target->t1DispatchCount.storeRelaxed(0);
+  target->t1SkipRemaining.storeRelaxed(0);
   target->t1QuotaEnd.storeRelaxed(0);
   target->postPublishSeen.storeRelaxed(0);
   const uint32_t OwnerCore = state_->ownerCoreId.loadAcquire();
@@ -4205,6 +4259,7 @@ namespace {
 // setInstanceEnabled(true) flips 0->1 and bumps version on first activate.
 void initSharedStorage(EJitSharedTaskPoolState *st, uint32_t mode,
                        uint32_t pgoEnabled, uint32_t tier2Threshold,
+                       uint32_t pgoSampleInterval,
                        uint32_t pgoMaxConcurrentProfiles,
                        bool requestAttemptsEnabled,
                        bool representativeSharingEnabled,
@@ -4229,7 +4284,7 @@ void initSharedStorage(EJitSharedTaskPoolState *st, uint32_t mode,
   }
   st->pgoCompletedFunctions.storeRelaxed(0);
   st->pgoDeferredMisses.storeRelaxed(0);
-  st->anyInstanceActivated.storeRelaxed(0);
+  st->pgoSampleInterval.storeRelaxed(pgoSampleInterval);
   // dispatchEpoch is BUMPED, never reset. A per-core L0 entry filled under a
   // previous pool instance must not validate under this one, and the entries
   // outlive the shared blob (they live in core-private memory). Monotonic
@@ -4453,6 +4508,7 @@ void initSharedStorage(EJitSharedTaskPoolState *st, uint32_t mode,
       // cannot attribute a prior generation's dispatches or quota-end time to
       // a new attempt that reuses this slot address.
       Slot.t1DispatchLimit.storeRelaxed(0);
+      Slot.t1SkipRemaining.storeRelaxed(0);
       Slot.representativeT1.storeRelaxed(0);
       Slot.t1DispatchCount.storeRelaxed(0);
       Slot.t1QuotaEnd.storeRelaxed(0);
@@ -4462,6 +4518,10 @@ void initSharedStorage(EJitSharedTaskPoolState *st, uint32_t mode,
 } // namespace
 
 EJitSharedTaskPool::InitResult EJitSharedTaskPool::init() {
+#ifdef EJIT_SRE_SHARED_TASKPOOL_PLATFORM
+  __atomic_store_n(&EJitCoreId::profileCore, EJitCoreId::current(),
+                   __ATOMIC_RELAXED);
+#endif
   if (!state_) {
     EJIT_DIAG("shared taskpool init FAILED: no shared state bound");
     return InitResult::NoState;
@@ -4548,6 +4608,7 @@ EJitSharedTaskPool::InitResult EJitSharedTaskPool::init() {
       initSharedStorage(state_, static_cast<uint32_t>(configuredMode_),
                         pgoEnabled_.loadRelaxed(),
                         tier2Threshold_.loadRelaxed(),
+                        pgoSampleInterval_.loadRelaxed(),
                         pgoMaxConcurrentProfiles_.loadRelaxed(),
                         requestAttemptsEnabled_, representativeSharingEnabled_,
                         NextAttemptToken);
@@ -4894,6 +4955,10 @@ EJitSharedTaskPool::admitObservedT1DispatchLocked(const SharedLookup &Hit) {
       reinterpret_cast<void *>(Slot.fnPtr.loadAcquire()) != Hit.fnPtr)
     return T1DispatchOutcome::IdentityChanged;
   uint64_t Cur = Slot.t1DispatchCount.loadAcquire();
+  if (Cur < Limit &&
+      !takeSampleTurn(Slot, state_->pgoSampleInterval.loadAcquire(),
+                      /*Exclusive=*/true))
+    return T1DispatchOutcome::Skipped;
   for (;;) {
     if (Cur >= Limit)
       return T1DispatchOutcome::Exhausted;
@@ -4937,6 +5002,11 @@ EJitSharedTaskPool::classifyHit(SharedLookup Hit,
                                  const EJitBoundPtrDescriptor *boundPointers,
                                  uint32_t boundCount) {
   CompileOrGetResult R;
+  if (Hit.pgoSamplingSkipped) {
+    R.status = EJitCompileOrGetStatus::AlreadyPending;
+    R.fastPathTerminal = true;
+    return R;
+  }
   if (Hit.lookupContended &&
       state_->representativeSharingEnabled.loadAcquire()) {
     // Publication contention is not evidence of a missing specialization.
@@ -5020,6 +5090,8 @@ EJitSharedTaskPool::classifyHit(SharedLookup Hit,
     }
     if (ClosedQuota)
       Hit.slot->t1QuotaEnd.storeRelease(0);
+    // A rejected dispatch did not execute T1. Retry the sample immediately.
+    Hit.slot->t1SkipRemaining.storeRelaxed(0);
     return true;
   };
   // Peer admission is backpressured before the shared count CAS. With every
@@ -5073,6 +5145,13 @@ EJitSharedTaskPool::classifyHit(SharedLookup Hit,
 #endif
     };
     switch (Outcome) {
+    case T1DispatchOutcome::Skipped:
+      if (Hit.hasReadToken)
+        releaseRead(Hit.bucketIndex);
+      CancelDispatchReservation();
+      R.status = EJitCompileOrGetStatus::AlreadyPending;
+      R.fastPathTerminal = true;
+      return R;
     case T1DispatchOutcome::Exhausted:
       // Lost the final admission to a racing core (or the quota closed between
       // the resolve and this commit): grant no Tier-1 pointer, fall back to
@@ -5203,8 +5282,11 @@ EJitSharedTaskPool::CompileOrGetResult EJitSharedTaskPool::tryCacheHit(
 
 EJitSharedTaskPool::CompileOrGetResult EJitSharedTaskPool::tryCacheHitValidated(
     uint32_t funcIndex, const EJitDimPair *dims, uint32_t numDims,
-    const EJitBoundPtrDescriptor *boundPointers, uint32_t boundCount) {
+    const EJitBoundPtrDescriptor *boundPointers, uint32_t boundCount,
+    bool *samplingHit) {
   CompileOrGetResult R;
+  if (samplingHit)
+    *samplingHit = false;
 
   // Ready check (§5.2 step 0): a not-yet-Ready pool is a clean fallback and
   // never reads the queue/cache.
@@ -5236,6 +5318,8 @@ EJitSharedTaskPool::CompileOrGetResult EJitSharedTaskPool::tryCacheHitValidated(
   // classifyHit() owns the deferred Tier-2 claim (attaching this call's bound
   // descriptors) and, under the observed-dispatch contract, the admission
   // commit that decides whether this lookup may grant the Tier-1 pointer.
+  if (samplingHit)
+    *samplingHit = Hit.sampling;
   return classifyHit(Hit, boundPointers, boundCount);
 }
 

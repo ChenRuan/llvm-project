@@ -219,6 +219,17 @@ ejit_status_t ejit_init_pgo(const ejit_config_t *config) {
   return ejitInitImpl(config, /*forcePgo=*/true);
 }
 
+ejit_status_t ejit_pgo_set_sample_interval(uint32_t interval) {
+  if (!interval || interval > EJitSharedTaskPool::MaxSampleInterval)
+    return EJIT_ERR_INVALID_PARAM;
+  auto *pool = gEJIT ? gEJIT->sharedTaskPool() : nullptr;
+  if (!pool || !pool->setPgoSampleInterval(interval))
+    return EJIT_ERR_NOT_ACTIVE;
+  EJIT_DIAG("PGO sample interval=1/%u quota=%u", interval,
+            pool->tier2Threshold());
+  return EJIT_OK;
+}
+
 ejit_status_t ejit_init_representative(const ejit_config_t *config) {
   return ejitInitImpl(config, /*forcePgo=*/true, /*forceRepresentative=*/true);
 }
@@ -765,8 +776,9 @@ ejit_status_t EJitRuntimeDispatch::resolve(
       *outBucket = kEJitNoBucket;
     return EJIT_OK;
   }
+  bool samplingHit = false;
   auto r = tp->tryCacheHitValidated(funcIndex, dimsCast, numDims, boundPointers,
-                                    boundCount);
+                                    boundCount, &samplingHit);
   if (!r.fastPathTerminal)
     r = tp->compileOrGetValidated(funcIndex, dimsCast, numDims, nullptr,
                                   boundPointers, boundCount);
@@ -776,6 +788,10 @@ ejit_status_t EJitRuntimeDispatch::resolve(
     *outBucket = r.bucketIndex;
   EJIT_DIAG_VERBOSE("taskpool_compile_or_get func=%u status=%u fn=%p",
                     funcIndex, static_cast<unsigned>(r.status), r.fnPtr);
+  // Instrumented code must return through the quota gate on the next call.
+  // Avoid re-scanning the same bucket in icacheFill just to decline the fill.
+  if (samplingHit && r.fnPtr)
+    return taskpoolStatus(r.status);
   ejitIcacheFillOnSuccess(*tp, funcIndex, r.fnPtr, dimsCast, numDims, icTok);
   if (r.fnPtr)
     tp->l0Fill(funcIndex, r.fnPtr, dimsCast, numDims);
@@ -964,6 +980,8 @@ void ejit_taskpool_print_stats() {
   if (EJitSharedTaskPool *sp = gEJIT ? gEJIT->sharedTaskPool() : nullptr) {
     EJitSharedDiagnostics d;
     sp->getDiagnostics(d);
+    EJIT_DIAG_RAW("  pgo_sample_interval=%u quota=%u",
+                  sp->pgoSampleInterval(), sp->tier2Threshold());
     EJIT_DIAG_RAW("  admission waiting=%u resumed=%llu coalesced=%llu",
                   d.admissionWaiting,
                   static_cast<unsigned long long>(d.admissionResumed),
