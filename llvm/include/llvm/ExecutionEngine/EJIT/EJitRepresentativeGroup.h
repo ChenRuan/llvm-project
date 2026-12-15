@@ -317,6 +317,11 @@ public:
                                  const EJitFinalCodeIdentity &Identity,
                                  const EJitPreparedCodeEmitter &Emitter) const;
 
+  /// A frozen profile may outlive its last cell. Detach a retired comparison
+  /// target lazily on the next miss, without invalidating the profile.
+  bool forgetRetiredIdentity(const EJitGroupHandle &G,
+                             const EJitPreparedCodeEmitter &Emitter);
+
   /// Record the representative's own Tier-2 object as the generation's physical
   /// code (the first validated final identity). Later members reuse it only
   /// after their own exact compare. Returns false for a stale session or when

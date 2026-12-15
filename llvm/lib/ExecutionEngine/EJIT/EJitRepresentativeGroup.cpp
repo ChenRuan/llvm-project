@@ -499,6 +499,17 @@ EJitShareDecision EJitRepresentativeGroupRegistry::decideMember(
   return D;
 }
 
+bool EJitRepresentativeGroupRegistry::forgetRetiredIdentity(
+    const EJitGroupHandle &Handle, const EJitPreparedCodeEmitter &Emitter) {
+  GroupState *G = P->find(Handle.groupId, Handle.generation);
+  if (!G || !G->hasPhysical || Emitter.hasLinkedIdentity(G->physicalCodeId))
+    return false;
+  G->hasPhysical = false;
+  G->physicalCodeId = 0;
+  G->physicalFn = nullptr;
+  return true;
+}
+
 bool EJitRepresentativeGroupRegistry::noteRepresentativeCode(
     const EJitGroupHandle &Handle, const EJitRepresentativeSession &S,
     uint64_t CodeId, void *Fn, bool EmittedNew) {
@@ -531,21 +542,17 @@ bool EJitRepresentativeGroupRegistry::completeMember(const EJitWaiterToken &W,
   M->fn = Fn;
   M->shared = !EmittedNew;
   ++P->diag.waitersCompleted;
-  if (EmittedNew) {
-    if (!G->hasPhysical) {
-      G->hasPhysical = true;
-      G->physicalCodeId = CodeId;
-      G->physicalFn = Fn;
-      ++P->diag.physicalCodeObjects;
-    } else {
-      // A distinct final identity produced its own physical object; the group
-      // keeps both, it never merges them by digest.
-      ++P->diag.physicalCodeObjects;
-      ++P->diag.independentPhysicalObjects;
-    }
-  } else {
-    ++P->diag.sharedPhysicalReuses;
+  if (!G->hasPhysical) {
+    G->hasPhysical = true;
+    G->physicalCodeId = CodeId;
+    G->physicalFn = Fn;
+  } else if (EmittedNew) {
+    ++P->diag.independentPhysicalObjects;
   }
+  if (EmittedNew)
+    ++P->diag.physicalCodeObjects;
+  else
+    ++P->diag.sharedPhysicalReuses;
   return true;
 }
 

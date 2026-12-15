@@ -98,6 +98,16 @@ EJitReuseDiagnostic makeReuseDiagnostic(
   R.truncated |= EJitReuseDiagnosticStore::copyText(R.action, Action);
   return R;
 }
+const char *physicalLinkFailureReason(StringRef Detail) {
+  if (Detail.contains("identity tracking allocation failed"))
+    return "PHYSICAL_IDENTITY_ALLOC";
+  if (Detail.contains("limit=codeObjects"))
+    return "PHYSICAL_OBJECT_BUDGET";
+  if (Detail.contains("limit=codeId"))
+    return "PHYSICAL_ID_EXHAUSTED";
+  return Detail.contains("emitter target") ? "TARGET_MISMATCH" : "LINK_FAILED";
+}
+
 void logReuseFailure(const EJitCompileRequest &Req, StringRef Entry,
                      StringRef Reason, StringRef Detail, uint64_t Group,
                      uint64_t GroupGeneration,
@@ -1036,6 +1046,17 @@ EJitSharedTaskPool::SamplingAdmission EJitCompileDriver::samplingAdmissionThunk(
 
 bool EJitCompileDriver::representativeMaintenanceThunk(void *Ctx) {
   auto *Driver = static_cast<EJitCompileDriver *>(Ctx);
+  // The owner serializes this sweep with all three link/reuse paths. Snapshot
+  // before sweeping so a concurrent toggle requests another pass.
+  if (const auto *State = Driver->sharedPool_.state()) {
+    const uint32_t Epoch = State->periodWindowEpoch.loadAcquire();
+    if (Epoch != Driver->lastPeriodWindowEpoch_) {
+      Driver->lastPeriodWindowEpoch_ = Epoch;
+      if (Driver->jitEngine_ &&
+          Driver->jitEngine_->preparedEmitterStats().identityBytes)
+        Driver->jitEngine_->preparedEmitter()->retireStaleWindows(*State);
+    }
+  }
   return Driver->serviceRepresentativeTimeouts() || Driver->serviceRepresentativeWaiters();
 }
 
@@ -1853,12 +1874,10 @@ void *EJitCompileDriver::sharePhysicalTier2(
     // The representative emits the generation's first physical object. It is
     // linked through the SAME emitter every member reuses from, so the physical
     // object count is real and the stored identity is comparable.
-    auto Linked = Emitter->link(std::move(*Prepared), &Ctx);
+    auto Linked = Emitter->link(std::move(*Prepared), &Ctx, Request);
     if (!Linked) {
       const std::string ErrorText = toString(Linked.takeError());
-      logReuseFailure(*Request, FuncName,
-                      StringRef(ErrorText).contains("emitter target")
-                          ? "TARGET_MISMATCH" : "LINK_FAILED",
+      logReuseFailure(*Request, FuncName, physicalLinkFailureReason(ErrorText),
                       ErrorText, G.groupId, G.generation);
       EJIT_DIAG("representative group %llu gen %llu: representative Tier-2 link "
                 "failed (%s)",
@@ -1870,6 +1889,7 @@ void *EJitCompileDriver::sharePhysicalTier2(
     bool Noted = false;
     {
       lockRepGroups();
+      repGroups_->forgetRetiredIdentity(G, *Emitter);
       const auto Existing = repGroups_->snapshot(G);
       const auto *Live = repGroups_->currentRepresentative(G);
       if (Existing.hasPhysical)
@@ -1907,10 +1927,19 @@ void *EJitCompileDriver::sharePhysicalTier2(
   {
     lockRepGroups();
     Decision = repGroups_->decideMember(Waiter, (*Prepared)->identity(), *Emitter);
+    if (Decision.kind == EJitMemberShare::Emit &&
+        repGroups_->forgetRetiredIdentity(G, *Emitter))
+      Decision.reason = "prior identity retired at period change";
     PeerCode = repGroups_->snapshot(G).physicalCodeId;
     unlockRepGroups();
   }
   if (Decision.kind == EJitMemberShare::Reuse) {
+    if (Error E = Emitter->retainWindow(Decision.codeId, *Request)) {
+      const std::string Detail = toString(std::move(E));
+      logReuseFailure(*Request, FuncName, physicalLinkFailureReason(Detail),
+                      Detail, G.groupId, G.generation);
+      return nullptr;
+    }
     bool Settled = false;
     {
       lockRepGroups();
@@ -1978,11 +2007,11 @@ void *EJitCompileDriver::sharePhysicalTier2(
       }
     }
   }
-  auto Linked = Emitter->link(std::move(*Prepared), &Ctx);
+  auto Linked = Emitter->link(std::move(*Prepared), &Ctx, Request);
   if (!Linked) {
     const std::string ErrorText = toString(Linked.takeError());
-    logReuseFailure(*Request, FuncName, "LINK_FAILED", ErrorText,
-                    G.groupId, G.generation);
+    logReuseFailure(*Request, FuncName, physicalLinkFailureReason(ErrorText),
+                    ErrorText, G.groupId, G.generation);
     EJIT_DIAG("ejit_diag stage=%s outcome=FAILURE reason=%s group=%llu "
               "generation=%llu attempt=%llu key=0x%016lx detail=%s",
               ejitRepresentativeDiagStageToken(
@@ -2016,14 +2045,18 @@ void *EJitCompileDriver::sharePhysicalTier2(
             ejitRepresentativeDiagStageToken(
                 EJitRepresentativeDiagStage::FinalCompare),
             ejitRepresentativeDiagOutcomeToken(
-                EJitRepresentativeDiagOutcome::Independent),
+                Linked->reused ? EJitRepresentativeDiagOutcome::SharedReuse
+                               : EJitRepresentativeDiagOutcome::Independent),
             ejitRepresentativeDiagReasonToken(
-                EJitRepresentativeDiagReason::LateSplit),
+                Linked->reused ? EJitRepresentativeDiagReason::IdentityEqual
+                : PeerCode     ? EJitRepresentativeDiagReason::LateSplit
+                               : EJitRepresentativeDiagReason::NewGroup),
             static_cast<unsigned long long>(G.groupId),
             static_cast<unsigned long long>(G.generation),
             static_cast<unsigned long long>(Request->attemptToken), CacheKey,
             static_cast<unsigned long long>(Linked->codeId), Linked->fn,
-            Decision.reason.c_str());
+            Linked->reused ? "exact match in physical directory"
+                           : Decision.reason.c_str());
   return Linked->fn;
 }
 

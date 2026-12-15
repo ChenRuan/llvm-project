@@ -14,6 +14,7 @@
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOptimizer.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOrcEngine.h"
+#include "llvm/ExecutionEngine/EJIT/EJitSharedTaskPoolState.h"
 #include "llvm/ExecutionEngine/EJIT/EJitVersionHashes.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h"
@@ -21,7 +22,9 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/ProfileSummary.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/SourceMgr.h"
@@ -478,7 +481,6 @@ TEST(EJitCandidateDirectory, DefaultByteBudgetGrowsBeyond16MiBAndStopsAt24MiB) {
   constexpr uint64_t MiB = 1024 * 1024;
   EXPECT_EQ(EJitCandidateLimits{}.maxIdentityBytes, 24 * MiB);
   EXPECT_EQ(EJitCandidateLimits{}.maxGroups, 4096u);
-  EXPECT_EQ(EJitPreparedCodeLimits{}.maxIdentityBytes, 16 * MiB);
   auto TSM = parse("define i32 @f() { ret i32 7 }");
   EJitCandidateDirectory Directory;
   TSM.withModuleDo([&](Module &M) {
@@ -673,7 +675,7 @@ TEST(EJitCandidateDirectory, MultipleActualFrozenValuesAndUnchangedIdentity) {
   EXPECT_EQ(Same.groupId, A.groupId);
 }
 
-TEST(EJitFinalCodeIdentity, NormalizesOnlyDisplayNamesAndModulePaths) {
+TEST(EJitFinalCodeIdentity, NormalizesDisplayNamesAndModulePaths) {
   auto A = prepare(Simple);
   auto B = prepare(R"(
     source_filename = "/another/path/cell5.c"
@@ -684,6 +686,58 @@ TEST(EJitFinalCodeIdentity, NormalizesOnlyDisplayNamesAndModulePaths) {
     })");
   ASSERT_TRUE(A && B);
   EXPECT_TRUE(A->identity().equals(B->identity()));
+}
+
+static void setSliceSummary(Module &M, unsigned Cell,
+                            ProfileSummary::Kind Kind = ProfileSummary::PSK_Instr,
+                            bool Partial = false) {
+  // Each cell sampled 64 calls, with a different trip count in a loop that
+  // disappeared during final optimization.
+  uint64_t Total = 64 * (100 + Cell * 1344);
+  ProfileSummary PS(Kind, {{990000, Total - 64, 1}, {999999, 64, 2}},
+                    Total, Total - 64, 64, Total - 64, 2, 1, Partial);
+  M.setProfileSummary(PS.getMD(M.getContext()), Kind);
+}
+
+TEST(EJitFinalCodeIdentity, KeepsProfileAndModuleDifferencesOutsideSummary) {
+  auto Make = [](unsigned Cell, unsigned Weight, unsigned EntryCount,
+                 unsigned Flag, ProfileSummary::Kind Kind, bool Partial) {
+    auto TSM = parse(R"(
+      define i32 @f(i1 %cond) {
+        br i1 %cond, label %yes, label %no
+      yes:
+        ret i32 7
+      no:
+        ret i32 0
+      })");
+    TSM.withModuleDo([&](Module &M) {
+      setSliceSummary(M, Cell, Kind, Partial);
+      M.addModuleFlag(Module::Error, "example-policy", Flag);
+      Function *F = M.getFunction("f");
+      F->setEntryCount(EntryCount);
+      MDBuilder MDB(M.getContext());
+      F->getEntryBlock().getTerminator()->setMetadata(
+          LLVMContext::MD_prof, MDB.createBranchWeights(Weight, 1));
+    });
+    return cantFail(EJitPreparedCode::create(std::move(TSM), scope(), {}));
+  };
+  auto Kind = ProfileSummary::PSK_Instr;
+  auto A = Make(0, 8, 64, 1, Kind, false);
+  auto Same = [&](const std::unique_ptr<EJitPreparedCode> &B) {
+    return A->identity().equals(B->identity());
+  };
+  EXPECT_TRUE(Same(Make(1, 8, 64, 1, Kind, false)));
+  EXPECT_FALSE(Same(Make(1, 9, 64, 1, Kind, false)));
+  EXPECT_FALSE(Same(Make(1, 8, 65, 1, Kind, false)));
+  EXPECT_FALSE(Same(Make(1, 8, 64, 2, Kind, false)));
+  for (auto K : {ProfileSummary::PSK_Instr, ProfileSummary::PSK_CSInstr,
+                 ProfileSummary::PSK_Sample}) {
+    bool Partial = K == Kind;
+    auto B = Make(0, 8, 64, 1, K, Partial);
+    auto C = Make(1, 8, 64, 1, K, Partial);
+    EXPECT_FALSE(Same(B));
+    EXPECT_FALSE(B->identity().equals(C->identity()));
+  }
 }
 
 TEST(EJitFinalCodeIdentity, FinalPreservedRootsKeepCaptureAndExactIdentity) {
@@ -1383,6 +1437,44 @@ TEST_F(PreparedCodeNative, ExactHitSkipsClaimsTransformsAndCodegen) {
   EXPECT_EQ(reinterpret_cast<int (*)(int)>(B.fn)(35), 42);
 }
 
+TEST_F(PreparedCodeNative, SixCandidateGroupsCanShareFinalZeroAfterPGO) {
+  EJitCandidateDirectory Directory;
+  EJitPreparedCodeEmitter E(*J, 1);
+  PgoFunctionSchema Schema{"f", 1, 2, 1, 0, 0, 0};
+  void *First = nullptr;
+  for (unsigned Cell = 0; Cell < 6; ++Cell) {
+    auto TSM = module("define i32 @f() { ret i32 0 }");
+    TSM.withModuleDo([&](Module &M) {
+      setSliceSummary(M, Cell);
+      auto R = cantFail(Directory.classify(M, scope(), {}, {Schema}));
+      EXPECT_FALSE(R.existing);
+    });
+    // The prepared object owns the original until link(). A cloned module
+    // can still share uniqued metadata nodes with that original.
+    const Module *Original = TSM.getModuleUnlocked();
+    auto P = cantFail(EJitPreparedCode::create(std::move(TSM), scope(), {}));
+    std::unique_ptr<ProfileSummary> PS(
+        ProfileSummary::getFromMD(Original->getProfileSummary(false)));
+    ASSERT_TRUE(PS);
+    EXPECT_EQ(PS->getTotalCount(), 64u * (100 + Cell * 1344));
+    auto L = cantFail(E.link(std::move(P)));
+    if (!Cell)
+      First = L.fn;
+    EXPECT_EQ(L.reused, Cell != 0);
+    EXPECT_EQ(L.fn, First);
+    EXPECT_EQ(reinterpret_cast<int (*)()>(L.fn)(), 0);
+  }
+  EXPECT_EQ(Directory.groupCount(), 6u);
+  EXPECT_EQ(Objects, 1u);
+  auto Other = module("define i32 @f() { ret i32 7 }");
+  Other.withModuleDo([](Module &M) { setSliceSummary(M, 5); });
+  auto P = cantFail(EJitPreparedCode::create(std::move(Other), scope(), {}));
+  auto L = cantFail(E.link(std::move(P)));
+  EXPECT_FALSE(L.reused);
+  EXPECT_EQ(reinterpret_cast<int (*)()>(L.fn)(), 7);
+  EXPECT_EQ(Objects, 2u);
+}
+
 TEST_F(PreparedCodeNative, DuplicateOwnerEpochRejectsBeforeCaptureOrEmission) {
   resetVersionHashes();
   ASSERT_TRUE(configureVersionHashes(true));
@@ -1670,14 +1762,159 @@ TEST_F(PreparedCodeNative, CapacityFailureKeepsExistingCodeAndAcceptsHits) {
   L.maxCodeObjects = 1;
   EJitPreparedCodeEmitter E(*J, 1, L);
   auto A = cantFail(E.link(prepared(Simple)));
-  auto Rejected = E.link(prepared("define i32 @f(i32 %x) { ret i32 9 }"));
+  auto Other = prepared("define i32 @f(i32 %x) { ret i32 9 }");
+  const auto Requested = Other->identity().storageBytes();
+  const auto Used = E.stats().identityBytes;
+  auto Rejected = E.link(std::move(Other));
   ASSERT_FALSE(static_cast<bool>(Rejected));
-  consumeError(Rejected.takeError());
+  const std::string Detail = toString(Rejected.takeError());
+  EXPECT_NE(Detail.find("limit=codeObjects"), std::string::npos);
+  EXPECT_NE(Detail.find("codeObjects=1 maxCodeObjects=1"), std::string::npos);
+  EXPECT_NE(Detail.find("requestedBytes=" + std::to_string(Requested)),
+            std::string::npos);
+  EXPECT_EQ(E.stats().identityBytes, Used);
   auto B = cantFail(E.link(prepared(Simple)));
   EXPECT_EQ(A.codeId, B.codeId);
   EXPECT_EQ(E.stats().capacityRejected, 1u);
   EXPECT_EQ(Objects, 1u);
   EXPECT_EQ(reinterpret_cast<int (*)(int)>(A.fn)(2), 9);
+}
+
+TEST_F(PreparedCodeNative, FinalIdentityGrowsPast48MiBAndStillReuses) {
+  constexpr uint64_t MiB = 1024 * 1024;
+  EXPECT_EQ(EJitPreparedCodeLimits{}.maxIdentityBytes, 48 * MiB);
+  EXPECT_EQ(EJitPreparedCodeLimits{}.maxCodeObjects, 4096u);
+  EJitPreparedCodeEmitter E(*J, 1);
+  // Pad the scope, not the code, to account exactly 1 MiB per distinct
+  // identity without generating or linking 48 MiB of target instructions.
+  const auto Base = prepared(Simple)->identity().storageBytes();
+  ASSERT_LT(Base, MiB);
+  auto Make = [&](unsigned I) {
+    auto S = scope();
+    S.source[0] = I;
+    S.compilerPolicy.append(MiB - Base, 'x');
+    return prepared(Simple, {}, std::move(S));
+  };
+  const auto First = cantFail(E.link(Make(0)));
+  for (unsigned I = 1; I < 49; ++I) {
+    auto New = E.link(Make(I));
+    ASSERT_TRUE(static_cast<bool>(New)) << toString(New.takeError());
+    EXPECT_FALSE(New->reused);
+  }
+  ASSERT_EQ(E.stats().identityBytes, 49 * MiB);
+  const auto Hit = cantFail(E.link(Make(0)));
+  EXPECT_TRUE(Hit.reused);
+  EXPECT_EQ(Hit.codeId, First.codeId);
+  EXPECT_EQ(Hit.fn, First.fn);
+  EXPECT_EQ(Objects, 49u);
+  EXPECT_EQ(E.stats().capacityRejected, 0u);
+  EXPECT_EQ(E.stats().identityBytes, 49 * MiB);
+}
+
+static EJitCompileRequest identityWindow(unsigned Cell, unsigned Trp = 2) {
+  EJitCompileRequest R{};
+  R.generation = 1;
+  R.numDims = 2;
+  R.dims[0] = {0, Cell};
+  R.dims[1] = {1, Trp};
+  R.versions[0] = R.versions[1] = 1;
+  return R;
+}
+
+TEST_F(PreparedCodeNative, LastWindowRetiresIdentityNotCodeOrObjectBudget) {
+  auto State = std::make_unique<EJitSharedTaskPoolState>();
+  State->generation.storeRelease(1);
+  for (unsigned I = 0; I < 3; ++I)
+    State->version[0][I].storeRelease(1);
+  State->version[1][2].storeRelease(1);
+  EJitPreparedCodeLimits Limits;
+  Limits.maxCodeObjects = 2;
+  EJitPreparedCodeEmitter E(*J, 1, Limits);
+  auto Rep = identityWindow(0), Member = identityWindow(1);
+  auto Late = identityWindow(2);
+  auto Original = cantFail(E.link(prepared(Simple), nullptr, &Rep));
+  const auto Bytes = E.stats().identityBytes;
+  ASSERT_GT(Bytes, 0u);
+  // The group fast path never calls link(). A duplicate attempt is not a
+  // separate owner; changing the representative alone cannot remove this hit.
+  cantFail(E.retainWindow(Original.codeId, Member));
+  Member.attemptToken = 44;
+  cantFail(E.retainWindow(Original.codeId, Member));
+  State->version[0][0].storeRelease(3);
+  E.retireStaleWindows(*State);
+  EXPECT_EQ(E.stats().identityBytes, Bytes);
+  auto Hit = cantFail(E.link(prepared(Simple), nullptr, &Late));
+  EXPECT_EQ(Hit.codeId, Original.codeId);
+  EXPECT_TRUE(Hit.reused);
+  State->version[0][1].storeRelease(2);
+  E.retireStaleWindows(*State);
+  EXPECT_TRUE(E.linkedIdentityEquals(Original.codeId, prepared(Simple)->identity()));
+  State->version[1][2].storeRelease(3);
+  E.retireStaleWindows(*State);
+  E.retireStaleWindows(*State);
+  EXPECT_EQ(E.stats().identityBytes, 0u);
+  EXPECT_EQ(E.stats().codeObjects, 1u);
+  EXPECT_FALSE(E.linkedIdentityEquals(Original.codeId, prepared(Simple)->identity()));
+  EXPECT_FALSE(E.explainLinkedIdentity(Original.codeId, prepared(Simple)->identity()));
+  auto Stale = E.retainWindow(Original.codeId, Late);
+  ASSERT_TRUE(static_cast<bool>(Stale));
+  consumeError(std::move(Stale));
+  EXPECT_EQ(reinterpret_cast<int (*)(int)>(Original.fn)(35), 42);
+
+  Late.versions[1] = 3;
+  auto Next = cantFail(E.link(prepared(Simple), nullptr, &Late));
+  EXPECT_FALSE(Next.reused);
+  EXPECT_NE(Next.codeId, Original.codeId);
+  EXPECT_EQ(E.stats().identityBytes, Bytes);
+  State->generation.storeRelease(2);
+  E.retireStaleWindows(*State);
+  EXPECT_EQ(E.stats().identityBytes, 0u);
+  Late.generation = 2;
+  auto Full = E.link(prepared(Simple), nullptr, &Late);
+  ASSERT_FALSE(static_cast<bool>(Full));
+  EXPECT_NE(toString(Full.takeError()).find("limit=codeObjects"), std::string::npos);
+  EXPECT_EQ(Objects, 2u);
+  EXPECT_EQ(reinterpret_cast<int (*)(int)>(Next.fn)(35), 42);
+}
+
+TEST_F(PreparedCodeNative, ZeroDimWindowSurvivesOnlyItsOwnerGeneration) {
+  auto State = std::make_unique<EJitSharedTaskPoolState>();
+  State->generation.storeRelease(1);
+  EJitPreparedCodeEmitter E(*J, 1);
+  EJitCompileRequest Scalar{};
+  Scalar.generation = 1;
+  auto First = cantFail(E.link(prepared(Simple), nullptr, &Scalar));
+  State->version[0][0].storeRelease(3);
+  E.retireStaleWindows(*State);
+  EXPECT_EQ(cantFail(E.link(prepared(Simple), nullptr, &Scalar)).codeId, First.codeId);
+  State->generation.storeRelease(2);
+  E.retireStaleWindows(*State);
+  EXPECT_EQ(E.stats().identityBytes, 0u);
+}
+
+TEST_F(PreparedCodeNative, FailedWindowRegistrationCannotEmitOrAuthorizeReuse) {
+  auto Rep = identityWindow(0), Member = identityWindow(1);
+  EJitPreparedCodeEmitter E(*J, 1);
+  E.failNextWindowAllocationForTest();
+  auto Failed = E.link(prepared(Simple), nullptr, &Rep);
+  ASSERT_FALSE(static_cast<bool>(Failed));
+  EXPECT_NE(toString(Failed.takeError()).find("identity tracking allocation failed"),
+            std::string::npos);
+  EXPECT_EQ(Objects, 0u);
+  EXPECT_EQ(E.stats().identityBytes, 0u);
+  auto First = cantFail(E.link(prepared(Simple), nullptr, &Rep));
+  E.failNextWindowAllocationForTest();
+  auto Again = E.link(prepared(Simple), nullptr, &Member);
+  ASSERT_FALSE(static_cast<bool>(Again));
+  consumeError(Again.takeError());
+  E.failNextWindowAllocationForTest();
+  auto Err = E.retainWindow(First.codeId, Member);
+  ASSERT_TRUE(static_cast<bool>(Err));
+  consumeError(std::move(Err));
+  EXPECT_EQ(E.stats().reused, 0u);
+  EXPECT_EQ(Objects, 1u);
+  EXPECT_EQ(cantFail(E.link(prepared(Simple), nullptr, &Member)).codeId, First.codeId);
+  EXPECT_EQ(E.stats().reused, 1u);
 }
 
 TEST_F(PreparedCodeNative, TargetMismatchDoesNotCreateCode) {

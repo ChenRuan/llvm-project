@@ -465,6 +465,9 @@ void initRuntimeOnce() {
 
 class EJitRepresentativeRuntimeTest : public ::testing::Test {
 protected:
+  // Some filtered runs omit PlainInitKeepsRepresentativeSharingOff. Do not
+  // leave its predecessor's singleton attached for the cross-core suite.
+  static void TearDownTestSuite() { ejit_shutdown(); }
   void SetUp() override {
     initRuntimeOnce();
   }
@@ -2450,7 +2453,9 @@ TEST(EJitCrossCoreRuntime, FrozenProfileWaitersDoNotExpireUnderQueueDelay) {
   checkPeerExecutes64T1AndConsumesOwnerTier2(true, true, 2, true);
 }
 
-enum class PreparedDataCase { None, PrivateCounter, BoundAotCounter };
+enum class PreparedDataCase {
+  None, PrivateCounter, BoundAotCounter, FailFirstWindow
+};
 enum class PreservedAddressCase {
   Direct, Integer, PointerHelper, PointerChain, StaticScalar, StaticPointer,
   IndexedStaticPointer
@@ -2595,7 +2600,9 @@ void checkBoundPointerMemberSharing(
     }
   }
   uint32_t AotCounter = 0;
-  if (Data != PreparedDataCase::None) {
+  const bool FailFirstWindow = Data == PreparedDataCase::FailFirstWindow;
+  if (Data == PreparedDataCase::PrivateCounter ||
+      Data == PreparedDataCase::BoundAotCounter) {
     auto *F = M->getFunction(RepresentativeRuntime::entryName());
     IRBuilder<> B(&*F->getEntryBlock().getFirstInsertionPt());
     const bool Bind = Data == PreparedDataCase::BoundAotCounter;
@@ -2651,6 +2658,14 @@ void checkBoundPointerMemberSharing(
     Owner.registerSymbol("rep_pointer_cfg", &Pointer);
   if (Data == PreparedDataCase::BoundAotCounter)
     Owner.registerSymbol("rep_aot_counter", &AotCounter);
+  if (FailFirstWindow) {
+    // Install the one-shot fault before starting the real asynchronous owner.
+    EJitCoreId::setCurrentForTest(6);
+    ASSERT_TRUE(Owner.ensureJitEngine());
+    auto *Emitter = Owner.getJitEngine()->preparedEmitter();
+    ASSERT_NE(Emitter, nullptr);
+    Emitter->failNextWindowAllocationForTest();
+  }
   auto *OP = Owner.sharedTaskPool();
   auto *PP = Peer.sharedTaskPool();
   OP->setCodeSharingEnabled(true);
@@ -2769,7 +2784,10 @@ void checkBoundPointerMemberSharing(
   };
   ASSERT_TRUE(Drive());
   for (unsigned Cell = 1; Cell < 6; ++Cell) {
-    if (Data == PreparedDataCase::PrivateCounter || (Unequal && Cell == 5))
+    if (FailFirstWindow) {
+      EXPECT_NE(Final[Cell], Final[0]);
+      EXPECT_EQ(Final[Cell], Final[1]);
+    } else if (Data == PreparedDataCase::PrivateCounter || (Unequal && Cell == 5))
       EXPECT_NE(Final[Cell], Final[0]);
     else
       EXPECT_EQ(Final[Cell], Final[0]);
@@ -2794,7 +2812,10 @@ void checkBoundPointerMemberSharing(
     const auto Counts = Owner.pipelineStats();
     EXPECT_EQ(Counts.candidate, 6u);
     EXPECT_EQ(Counts.final, 6u);
-    EXPECT_EQ(Counts.ordinary, 1u); // Only the representative T1.
+    // The fault also routes the representative T2 through ordinary emission.
+    EXPECT_EQ(Counts.ordinary, FailFirstWindow ? 2u : 1u);
+    if (FailFirstWindow)
+      EXPECT_EQ(D.sharedPhysicalReuses, 4u);
     EXPECT_EQ(Counts.independentPrepared,
               Data == PreparedDataCase::PrivateCounter ? 6u : 0u);
     EXPECT_EQ(D.representativeDispatches, kQuota);
@@ -2844,6 +2865,27 @@ void checkBoundPointerMemberSharing(
     EXPECT_EQ(D.physicalCodeObjects, 2u);
     OP->getDiagnostics(Pool);
     EXPECT_EQ(Pool.tier2Compiles, 12u);
+    EXPECT_EQ(Pool.compileFailed, 0u);
+
+    // Return to the first candidate from the peer. Its frozen profile still
+    // exists, but no cell kept the first physical identity across the toggle.
+    // Never accept that old code by group ID alone. The first late member
+    // emits again; the other five reuse it after exact comparison.
+    ASSERT_TRUE(PP->setInstanceEnabled(RepresentativeRuntime::trpSlot(), 1, false));
+    StaticConfig[0] = 1;
+    ASSERT_TRUE(PP->setInstanceEnabled(RepresentativeRuntime::trpSlot(), 1, true));
+    ASSERT_TRUE(Drive());
+    EXPECT_NE(Final[0], Original[0]);
+    for (void *Fn : Final)
+      EXPECT_EQ(Fn, Final[0]);
+    ASSERT_TRUE(Owner.representativeSnapshot(D, S, Groups, B));
+    EXPECT_EQ(Groups, 2u);
+    EXPECT_EQ(D.representativeDispatches, 2u * kQuota);
+    EXPECT_EQ(D.physicalCodeObjects, 3u);
+    EXPECT_EQ(D.independentPhysicalObjects, 0u);
+    EXPECT_EQ(D.sharedPhysicalReuses, 15u);
+    OP->getDiagnostics(Pool);
+    EXPECT_EQ(Pool.tier2Compiles, 18u);
     EXPECT_EQ(Pool.compileFailed, 0u);
   }
 
@@ -2943,6 +2985,11 @@ TEST(EJitCrossCoreRuntime, BoundDescriptorMustMatchAnAnnotatedPointerFormal) {
 TEST(EJitCrossCoreRuntime, PrivateStateFallbackReusesFinalIRForAllSixMembers) {
   checkBoundPointerMemberSharing(false, false, false, false,
                                  PreparedDataCase::PrivateCounter);
+}
+
+TEST(EJitCrossCoreRuntime, WindowAllocationFailureKeeps64SamplesAndLateSharing) {
+  checkBoundPointerMemberSharing(false, false, false, false,
+                                 PreparedDataCase::FailFirstWindow);
 }
 
 TEST(EJitCrossCoreRuntime,

@@ -13,6 +13,8 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/ilist.h"
+#include "llvm/ExecutionEngine/EJIT/EJitSharedTaskPoolState.h"
 #include "llvm/ExecutionEngine/EJIT/EJitVersionCodeHash.h"
 #include "llvm/ExecutionEngine/EJIT/EJitVersionHashes.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
@@ -20,12 +22,15 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/IR/ProfileSummary.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include <algorithm>
 #include <limits>
+#include <new>
+#include <utility>
 
 using namespace llvm;
 using namespace llvm::ejit;
@@ -71,9 +76,41 @@ uint64_t defaultBucketHash(ArrayRef<uint8_t> Digest) {
   return Value;
 }
 
+enum class IdentityStage { Candidate, Final };
+
+// Counts from code eliminated by T2 (e.g. different loop trip counts) can
+// survive in the module summary. Ignore only those aggregate statistics for
+// final reuse. Keep the profile kind, schema sizes, !prof and other flags.
+void normalizeFinalProfileSummary(Module &M) {
+  Metadata *MD = M.getProfileSummary(/*IsCS=*/false);
+  if (!MD || M.getProfileSummary(/*IsCS=*/true))
+    return;
+  std::unique_ptr<ProfileSummary> PS(ProfileSummary::getFromMD(MD));
+  if (!PS || PS->getKind() != ProfileSummary::PSK_Instr ||
+      PS->isPartialProfile())
+    return;
+
+  NamedMDNode *Flags = M.getModuleFlagsMetadata();
+  for (unsigned I = 0; I < Flags->getNumOperands(); ++I) {
+    MDNode *Flag = Flags->getOperand(I);
+    if (cast<MDString>(Flag->getOperand(1))->getString() != "ProfileSummary")
+      continue;
+    ProfileSummary Shape(PS->getKind(), {}, 0, 0, 0, 0, PS->getNumCounts(),
+                         PS->getNumFunctions());
+    // CloneModule may share uniqued flag nodes with the module to be emitted.
+    // Replace the clone's reference, never an operand of the original node.
+    LLVMContext &C = M.getContext();
+    Metadata *Ops[] = {Flag->getOperand(0), Flag->getOperand(1), Shape.getMD(C)};
+    Flags->setOperand(I, MDNode::get(C, Ops));
+    return;
+  }
+}
+
 Error canonicalizeIdentityIR(const Module &M, std::string &Out,
-                             uint64_t MaxBytes) {
+                             uint64_t MaxBytes, IdentityStage Stage) {
   std::unique_ptr<Module> Comparison = CloneModule(M);
+  if (Stage == IdentityStage::Final)
+    normalizeFinalProfileSummary(*Comparison);
   StripDebugInfo(*Comparison);
   Comparison->setModuleIdentifier("");
   Comparison->setSourceFileName("");
@@ -659,7 +696,12 @@ Expected<std::unique_ptr<EJitPreparedCode>> EJitPreparedCode::create(
   if (!HasSource)
     return reject("missing source bitcode digest");
   auto Result = std::unique_ptr<EJitPreparedCode>(
-      new EJitPreparedCode(std::move(FinalModule)));
+      new (std::nothrow) EJitPreparedCode(std::move(FinalModule)));
+  if (!Result) {
+    if (IndependentModule)
+      *IndependentModule = std::move(FinalModule);
+    return exhausted("identity tracking allocation failed");
+  }
   auto &ID = Result->identity_;
   ID.scope_ = std::move(Scope);
   // Bound input metadata before copying it. Even duplicate or unused bindings
@@ -698,7 +740,8 @@ Expected<std::unique_ptr<EJitPreparedCode>> EJitPreparedCode::create(
     if (Root->hasLocalLinkage())
       Root->setLinkage(GlobalValue::ExternalLinkage);
     if (Error E = canonicalizeIdentityIR(
-            M, ID.ir_, std::min(Limits.maxModuleBytes, Remaining)))
+            M, ID.ir_, std::min(Limits.maxModuleBytes, Remaining),
+            IdentityStage::Final))
       return E;
     ID.digest_ = SHA256::hash(arrayRefFromStringRef(ID.ir_));
     return Error::success();
@@ -716,11 +759,44 @@ Expected<std::unique_ptr<EJitPreparedCode>> EJitPreparedCode::create(
 }
 
 struct EJitPreparedCodeEmitter::Impl {
-  struct Record {
+  // Copy only the invalidation key. Queue attempts, borrowed pointers and
+  // sampling sessions do not own the physical identity.
+  struct Window : ilist_node<Window> {
+    uint32_t generation, numDims;
+    EJitDimPair dims[kEJitMaxRequestDims];
+    uint32_t versions[kEJitMaxRequestDims];
+
+    explicit Window(const EJitCompileRequest &R)
+        : generation(R.generation), numDims(R.numDims) {
+      std::copy_n(R.dims, numDims, dims);
+      std::copy_n(R.versions, numDims, versions);
+    }
+    bool matches(const EJitCompileRequest &R) const {
+      if (generation != R.generation || numDims != R.numDims)
+        return false;
+      for (uint32_t I = 0; I < numDims; ++I)
+        if (dims[I].dimType != R.dims[I].dimType ||
+            dims[I].instanceId != R.dims[I].instanceId ||
+            versions[I] != R.versions[I])
+          return false;
+      return true;
+    }
+    bool current(const EJitSharedTaskPoolState &State) const {
+      if (generation != State.generation.loadAcquire())
+        return false;
+      for (uint32_t I = 0; I < numDims; ++I)
+        if (versions[I] != State.version[dims[I].dimType][dims[I].instanceId]
+                               .loadAcquire())
+          return false;
+      return true;
+    }
+  };
+  struct Record : ilist_node<Record> {
     EJitFinalCodeIdentity identity;
-    uint64_t bucket;
-    uint64_t codeId;
-    void *fn;
+    uint64_t bucket = 0, codeId = 0, hashSequence = 0;
+    void *fn = nullptr;
+    bool unscoped = false;
+    iplist<Window> windows;
   };
   orc::LLJIT &jit;
   uint64_t epoch;
@@ -730,10 +806,35 @@ struct EJitPreparedCodeEmitter::Impl {
   bool linking = false;
   bool ownsEpoch = false;
   Stats stats;
-  std::vector<Record> records;
-  // Owner-serialized. Entries exist only for captured physical objects; the
-  // store validates the sequence against the current capture after a reset.
-  DenseMap<uint64_t, uint64_t> physicalHashSequences;
+  iplist<Record> records;
+  Record *find(uint64_t CodeId) {
+    for (auto &R : records)
+      if (R.codeId == CodeId)
+        return &R;
+    return nullptr;
+  }
+  Error attach(Record &R, const EJitCompileRequest *Req, bool &FailAllocation) {
+    if (!Req) {
+      R.unscoped = true;
+      return Error::success();
+    }
+    if (Req->numDims > kEJitMaxRequestDims)
+      return reject("invalid identity window size");
+    for (uint32_t I = 0; I < Req->numDims; ++I)
+      if (Req->dims[I].dimType >= kEJitSharedDimTypes ||
+          Req->dims[I].instanceId >= kEJitSharedInstances)
+        return reject("invalid identity window dimension");
+    for (const Window &W : R.windows)
+      if (W.matches(*Req))
+        return Error::success();
+    auto *W = std::exchange(FailAllocation, false)
+                  ? nullptr
+                  : new (std::nothrow) Window(*Req);
+    if (!W)
+      return exhausted("identity tracking allocation failed");
+    R.windows.push_back(W);
+    return Error::success();
+  }
   Impl(orc::LLJIT &J, uint64_t Epoch, EJitPreparedCodeLimits Limits,
        BucketHash Hash)
       : jit(J), epoch(Epoch), limits(Limits),
@@ -747,9 +848,38 @@ EJitPreparedCodeEmitter::EJitPreparedCodeEmitter(orc::LLJIT &J,
     : P(std::make_unique<Impl>(J, OwnerEpoch, Limits, Hash)) {}
 EJitPreparedCodeEmitter::~EJitPreparedCodeEmitter() = default;
 
+bool EJitPreparedCodeEmitter::hasLinkedIdentity(uint64_t CodeId) const {
+  return P->find(CodeId) != nullptr;
+}
+
+Error EJitPreparedCodeEmitter::retainWindow(uint64_t CodeId,
+                                           const EJitCompileRequest &Window) {
+  if (auto *R = P->find(CodeId))
+    return P->attach(*R, &Window, FailNextWindowAllocation);
+  return reject("physical identity already retired");
+}
+
+void EJitPreparedCodeEmitter::retireStaleWindows(
+    const EJitSharedTaskPoolState &State) {
+  for (auto I = P->records.begin(); I != P->records.end();) {
+    auto &R = *I++;
+    for (auto W = R.windows.begin(); W != R.windows.end();) {
+      if (!W->current(State))
+        W = R.windows.erase(W);
+      else
+        ++W;
+    }
+    if (!R.unscoped && R.windows.empty()) {
+      P->stats.identityBytes -= R.identity.storageBytes();
+      P->records.erase(R);
+    }
+  }
+}
+
 Expected<EJitPreparedCodeEmitter::LinkedCode>
 EJitPreparedCodeEmitter::link(std::unique_ptr<EJitPreparedCode> Prepared,
-                              const SpecializationContext *HashCtx) {
+                              const SpecializationContext *HashCtx,
+                              const EJitCompileRequest *Window) {
   if (!Prepared || !P->epoch || P->linking)
     return reject("missing prepared module/owner epoch or reentrant emission");
   P->linking = true;
@@ -764,20 +894,38 @@ EJitPreparedCodeEmitter::link(std::unique_ptr<EJitPreparedCode> Prepared,
     return reject("prepared module does not match emitter target");
   }
   uint64_t Bucket = P->hash(ID.digest());
-  for (const auto &R : P->records)
+  for (auto &R : P->records)
     if (R.bucket == Bucket && R.identity.equals(ID)) {
+      if (Error E = P->attach(R, Window, FailNextWindowAllocation))
+        return std::move(E);
       ++P->stats.reused;
       if (HashCtx)
         recordVersionReuse(*Prepared, *HashCtx, R.codeId, R.fn);
       return LinkedCode{R.codeId, R.fn, true};
     }
-  uint64_t Bytes = ID.storageBytes();
-  if (P->records.size() >= P->limits.maxCodeObjects ||
-      Bytes > P->limits.maxIdentityBytes - P->stats.identityBytes ||
-      P->nextId == std::numeric_limits<uint64_t>::max()) {
+  const uint64_t Bytes = ID.storageBytes();
+  // Only new objects consume the budget. Keep the limiting resource and
+  // byte counts early enough for the bounded reuse diagnostic.
+  auto BudgetFull = [&](const char *Limit) {
     ++P->stats.capacityRejected;
-    return exhausted("physical code/identity budget exhausted");
-  }
+    return exhausted(
+        std::string("physical code/identity budget exhausted: limit=") + Limit +
+        " identityBytes=" + std::to_string(P->stats.identityBytes) +
+        " requestedBytes=" + std::to_string(Bytes) +
+        " codeObjects=" + std::to_string(P->stats.codeObjects) +
+        " maxCodeObjects=" + std::to_string(P->limits.maxCodeObjects));
+  };
+  if (P->stats.codeObjects >= P->limits.maxCodeObjects)
+    return BudgetFull("codeObjects");
+  if (P->nextId == std::numeric_limits<uint64_t>::max())
+    return BudgetFull("codeId");
+  // Reserve all directory nodes before creating a JD. Committing the record
+  // after a successful link takes no further directory allocations.
+  std::unique_ptr<Impl::Record> Pending(new (std::nothrow) Impl::Record);
+  if (!Pending)
+    return exhausted("identity tracking allocation failed");
+  if (Error E = P->attach(*Pending, Window, FailNextWindowAllocation))
+    return std::move(E);
   uint64_t CodeID = P->nextId++;
   // A physical JD has no logical cacheKey owner. Removing the first logical
   // member must never remove code still used by another member.
@@ -856,12 +1004,14 @@ EJitPreparedCodeEmitter::link(std::unique_ptr<EJitPreparedCode> Prepared,
   if (!Address->getValue())
     return Fail(reject("materialization returned a null entry"));
   void *Fn = Address->toPtr<void *>();
-  P->records.push_back({std::move(ID), Bucket, CodeID, Fn});
-  if (HashSequence) {
+  Pending->identity = std::move(ID);
+  Pending->bucket = Bucket;
+  Pending->codeId = CodeID;
+  Pending->fn = Fn;
+  Pending->hashSequence = HashSequence;
+  P->records.push_back(Pending.release());
+  if (HashSequence)
     discardPendingVersionIR(JD.getName());
-    // Also bounded by the physical-object budget checked above.
-    P->physicalHashSequences.try_emplace(CodeID, HashSequence);
-  }
   ++P->stats.codeObjects;
   P->stats.identityBytes += Bytes;
   return LinkedCode{CodeID, Fn, false};
@@ -870,7 +1020,8 @@ EJitPreparedCodeEmitter::link(std::unique_ptr<EJitPreparedCode> Prepared,
 void EJitPreparedCodeEmitter::recordVersionReuse(
     EJitPreparedCode &Prepared, const SpecializationContext &Ctx,
     uint64_t CodeId, void *Fn) {
-  const uint64_t Source = P->physicalHashSequences.lookup(CodeId);
+  const auto *R = P->find(CodeId);
+  const uint64_t Source = R ? R->hashSequence : 0;
   const std::string JD =
       "reuse_attempt_" + std::to_string(nextVersionCodeAttempt());
   const uint64_t Member = Prepared.module_.withModuleDo(
@@ -887,10 +1038,8 @@ EJitPreparedCodeEmitter::Stats EJitPreparedCodeEmitter::stats() const {
 
 bool EJitPreparedCodeEmitter::linkedIdentityEquals(
     uint64_t CodeId, const EJitFinalCodeIdentity &Other) const {
-  for (const Impl::Record &R : P->records)
-    if (R.codeId == CodeId)
-      return R.identity.equals(Other);
-  return false;
+  const auto *R = P->find(CodeId);
+  return R && R->identity.equals(Other);
 }
 
 std::optional<EJitIdentityDiagnostic>
@@ -1023,8 +1172,8 @@ EJitCandidateDirectory::classify(const Module &M, EJitCodeIdentityScope Scope,
   if (Error E = checkCandidateModule(M, Scope, Bindings))
     return std::move(E);
   std::string CanonicalIR;
-  if (Error E =
-          canonicalizeIdentityIR(M, CanonicalIR, P->limits.maxModuleBytes))
+  if (Error E = canonicalizeIdentityIR(M, CanonicalIR, P->limits.maxModuleBytes,
+                                       IdentityStage::Candidate))
     return std::move(E);
   return classifyCanonical(std::move(CanonicalIR), std::move(Scope), Bindings,
                            Schema, Diag);
@@ -1132,7 +1281,8 @@ void EJitCandidateCapture::capturePrefix(const Module &M) {
   if (Error E = canonicalizeIdentityIR(
           M, CanonicalIR,
           std::min(Directory.P->limits.maxModuleBytes,
-                   Directory.P->limits.maxIdentityBytes)))
+                   Directory.P->limits.maxIdentityBytes),
+          IdentityStage::Candidate))
     Failure = std::move(E);
 }
 void EJitCandidateCapture::complete(ArrayRef<PgoFunctionSchema> Schema) {

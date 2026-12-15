@@ -52,9 +52,6 @@ their candidate/admission diagnostics. The fourth also announces suppression.
 Later rejections still contribute to `ejit_reuse_diag_print_summary()` and the
 bounded recent-record capture printed by `ejit_reuse_diag_print()`. This is
 console throttling, not a successful compilation or a global admission stop.
-The separate final-code identity budget remains 16 MiB. Both identity budgets
-account retained data as it grows; neither reserves that entire size at init,
-and allocator/container overhead and temporary compiler allocations are extra.
 
 An exact rejected request stays on AOT without repeatedly entering the worker
 queue. The rejection includes function, dimensions, configuration generations
@@ -75,14 +72,38 @@ has priority and can evict a rejection if no other free slot remains; `evicted`
 makes this loss of suppression visible. The default 8192-slot table covers
 130 x 6 x 6 rejected identities without eviction. A budget rejection still
 means that member has no JIT version; it does not silently switch to independent
-compilation. The 24 MiB change increases only the candidate identity budget.
+compilation.
+
+## Final-code identity budget
+
+The final-code emitter has no aggregate 48 MiB cutoff. It retains exact
+canonical IR, scope and effective bindings on demand for each distinct
+physical T2 while any participating window is current. A digest alone never
+authorizes reuse. The per-identity input guard (48 MiB including metadata),
+1 MiB canonical IR limit and separate 24 MiB candidate directory are unchanged.
+
+An actual enable/disable transition wakes a sweep on the next owner poll.
+The owner checks the pool generation and every captured dimension version;
+repeated activation without a change does not retire a window. A single
+cell leaving cannot evict a shared identity still needed by another cell.
+After the last window leaves, comparison data is freed, not the machine code,
+diagnostic snapshots or frozen profile. A later member must establish an
+exact identity again and may need a new physical object even for the same
+configuration. Zero-dimensional identities last for the owner generation.
+
+The 4096 physical-object limit is cumulative until engine shutdown. At
+capacity exact hits still work. On a new object exceeding the limit, or
+failure to allocate directory tracking nodes, the driver can attempt ordinary
+independent compilation. FINAL reasons include `PHYSICAL_OBJECT_BUDGET`,
+`PHYSICAL_ID_EXHAUSTED` and `PHYSICAL_IDENTITY_ALLOC`. This is not a limit on
+peak compiler heap usage or a general recovery guarantee for allocator OOM.
 
 Version-hash diagnostic capture is separate and defaults to 2000 records in
 this branch. T1 and T2 both consume records. A full hash table skips additional
 capture without blocking compilation, sampling or representative reuse.
 
-This change uses shared-pool ABI 32. Rebuild/relink the EJIT package consistently
-on all participating cores and restart; do not mix it with an ABI-31 image.
+This branch uses shared-pool ABI 33. Rebuild/relink the EJIT package consistently
+on all participating cores and restart; do not mix different shared-pool ABIs.
 Clang, AOT wrappers, C initialization signatures and lipo roots are unchanged.
 
 ## Interpret physical and logical records

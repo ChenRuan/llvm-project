@@ -4974,6 +4974,21 @@ TEST_F(SharedTaskPoolTest, InlineCacheHighFuncIndex) {
   ejitIcacheClearAll();
 }
 
+TEST_F(SharedTaskPoolTest, WindowSweepOnlyOnRealSingleOrBulkTransitions) {
+  EJitSharedTaskPool Pool;
+  bringUpOwner(Pool);
+  const auto &Epoch = Pool.state()->periodWindowEpoch;
+  const uint32_t Before = Epoch.loadAcquire();
+  EXPECT_TRUE(Pool.setInstanceEnabled(0, 5, true));
+  EXPECT_FALSE(Pool.setInstanceEnabled(0, 5, true));
+  EXPECT_EQ(Epoch.loadAcquire(), Before + 1);
+  EXPECT_GT(Pool.setAllInstancesEnabled(0, true), 0u);
+  EXPECT_EQ(Pool.setAllInstancesEnabled(0, true), 0u);
+  EXPECT_EQ(Epoch.loadAcquire(), Before + 2);
+  EXPECT_GT(Pool.setAllInstancesEnabled(0, false), 0u);
+  EXPECT_EQ(Epoch.loadAcquire(), Before + 3);
+}
+
 // The core claim of the shared-table design: a period toggle EMPTIES the cell,
 // so the very next probe misses and re-resolves. No epoch is published, no core
 // has to notice anything -- the cell itself is gone.
