@@ -130,8 +130,10 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
   // 3. Retry unresolved fields after materializing roots, before InstCombine
   // can absorb a nonzero cell offset and lose the registration anchor. Do not
   // preempt legacy constant-index matches or change any live slot address.
-  for (auto &R : Roots)
+  for (auto &R : Roots) {
+    recordValueReplacement(R.LI, R.ConstVal, false, DL);
     R.LI->replaceAllUsesWith(R.ConstVal);
+  }
   for (LoadInst *LI : PendingFields) {
     Constant *C = Roots.empty() ? nullptr
                                 : tryReplacePeriodAbsoluteAddress(
@@ -155,6 +157,7 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
   // 4. Apply field replacements.
   bool changed = !Roots.empty();
   for (auto &R : replacements) {
+    recordValueReplacement(R.LI, R.ConstVal, false, DL);
     recordFrozenReplacement(R.LI, R.ConstVal, false, DL);
     R.LI->replaceAllUsesWith(R.ConstVal);
     R.LI->eraseFromParent();

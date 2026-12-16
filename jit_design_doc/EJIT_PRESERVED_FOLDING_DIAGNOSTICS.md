@@ -33,8 +33,11 @@ a reason to retain an authorized scalar load.
 
 The built-in `static` period is dimensionless. A scalar object registered with
 `ejit_group static` and the static-variable registry can supply an authorized
-field without a cell/TRP lifecycle argument. Indexed static registrations are
-not accepted by this exception. Other periods still require their matching
+field without a cell/TRP lifecycle argument. The frontend encodes a static
+structure pointer as `ejit_group_indexed`, `static`, count zero. That encoding
+is also accepted with a matching named indexed registration of the pointer
+slot. It selects only pointee element zero; it does not authorize a true static
+array or a nonzero indexed count. Other periods still require their matching
 lifecycle dependency.
 
 A registered static pointer can supply an authorized field in its first
@@ -75,7 +78,7 @@ Useful reasons include:
 
 | Reason | Next check |
 | --- | --- |
-| `missing-lifecycle-dependency` | Missing member period identity; only non-indexed built-in static is exempt. |
+| `missing-lifecycle-dependency` | Missing member period identity; built-in static scalars and count-zero static pointer roots are exempt. |
 | `gv-not-period-registered` | Global metadata/registration was not available to this pass. |
 | `witness-root-not-registered` | Runtime registration is missing or does not match its metadata. |
 | `missing-or-invalid-pointer-layout` | Inspect compiler-emitted field widths and element stride. |

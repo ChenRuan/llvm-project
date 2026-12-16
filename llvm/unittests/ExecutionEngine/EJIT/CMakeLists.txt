@@ -32,6 +32,8 @@ add_llvm_unittest(EJITTests
   EJitPgoTest.cpp
   EJitSreHostPlatformTest.cpp
   EJitVersionHashesTest.cpp
+  EJitFoldSnapshotTest.cpp
+  EJitFoldSnapshotDiagnosticsTest.cpp
   EJitVersionCodeHashTest.cpp
   EJitVpMergeTest.cpp
   EJitVpScalarSpecTest.cpp
@@ -40,6 +42,12 @@ add_llvm_unittest(EJITTests
   PARTIAL_SOURCES_INTENDED
   )
 
+# These test objects call bitcode, JITLink, transform and native target APIs
+# directly; a dependency of libLLVMEJIT.so is not a direct executable input.
+if(BUILD_SHARED_LIBS)
+  llvm_config(EJITTests BitReader BitWriter ipo JITLink ScalarOpts
+    TransformUtils Vectorize native nativecodegen)
+endif()
 if(EJIT_DUMP_SUPPORT)
   target_compile_definitions(EJITTests PRIVATE EJIT_DUMP_SUPPORT)
 endif()
@@ -230,6 +238,8 @@ add_llvm_unittest(EJitRepresentativeGroupTests
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitPreservedFieldPass.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitPreparedCode.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitVersionHashes.cpp
+  ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitFoldSnapshot.cpp
+  ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitFoldSnapshotDiagnostics.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitVersionCodeHash.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitProfileMerge.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitRuntimeState.cpp
@@ -324,6 +334,8 @@ add_llvm_unittest(EJITRepresentativeRuntimeTests
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitPreservedFieldPass.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitPreparedCode.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitVersionHashes.cpp
+  ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitFoldSnapshot.cpp
+  ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitFoldSnapshotDiagnostics.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitVersionCodeHash.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitProfileMerge.cpp
   ${LLVM_MAIN_SRC_DIR}/lib/ExecutionEngine/EJIT/EJitBranchProfile.cpp
@@ -342,6 +354,11 @@ add_llvm_unittest(EJITRepresentativeRuntimeTests
   PARTIAL_SOURCES_INTENDED
   )
 set(LLVM_LINK_COMPONENTS "${EJIT_REPRUNTIME_LINK_COMPONENTS_SAVED}")
+# The runtime and optimizer objects are compiled into this test executable.
+if(BUILD_SHARED_LIBS)
+  llvm_config(EJITRepresentativeRuntimeTests BitReader BitWriter InstCombine
+    ipo ScalarOpts TransformUtils Vectorize native nativecodegen)
+endif()
 add_dependencies(EJITRepresentativeRuntimeTests ejit_version_header)
 target_include_directories(EJITRepresentativeRuntimeTests PRIVATE
   ${LLVM_BINARY_DIR}/lib/ExecutionEngine/EJIT)

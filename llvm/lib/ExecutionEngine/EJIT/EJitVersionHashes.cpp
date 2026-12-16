@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ExecutionEngine/EJIT/EJitVersionHashes.h"
+#include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ExecutionEngine/EJIT/EJitAtomic.h"
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
@@ -22,6 +23,7 @@
 #include <mutex>
 #include <new>
 #include <set>
+#include <vector>
 
 using namespace llvm;
 using namespace llvm::ejit;
@@ -131,6 +133,7 @@ void llvm::ejit::resetVersionHashes() {
   S.stats = {};
   S.stats.enabled = Enabled;
   S.stats.generation = Generation;
+  resetFoldSnapshots();
 }
 
 VersionHashStats llvm::ejit::versionHashStats() {
@@ -188,12 +191,18 @@ uint64_t llvm::ejit::captureVersionIR(const Module &M,
   R.key = Ctx.cacheKey;
   R.tier = static_cast<uint32_t>(Ctx.tier);
   R.optLevel = static_cast<uint32_t>(Ctx.optLevel);
+  R.ownerGeneration = Ctx.diagnosticGeneration;
+  R.foldSnapshotEpoch = Ctx.foldSnapshot ? Ctx.foldSnapshot->epoch
+                                       : Ctx.diagnosticSnapshotEpoch;
+  copyLabel(R.source, sizeof(R.source), Ctx.diagnosticSource, R.truncated);
   copyLabel(R.name, sizeof(R.name), Ctx.fnName, R.truncated);
   copyLabel(R.dylib, sizeof(R.dylib), Dylib, R.truncated);
   R.dimCount = std::min<size_t>(4, Ctx.dimensions.size());
   R.truncated |= Ctx.dimensions.size() > 4;
   for (unsigned I = 0; I != R.dimCount; ++I) {
     R.dims[I] = Ctx.dimensions[I].cellIdx;
+    if (I < Ctx.diagnosticVersions.size())
+      R.versions[I] = Ctx.diagnosticVersions[I];
     copyLabel(R.periods[I], sizeof(R.periods[I]), Ctx.dimensions[I].periodName,
               R.truncated);
   }
@@ -247,6 +256,9 @@ uint64_t llvm::ejit::captureVersionIR(const Module &M,
       It->second.ready = true;
   }
   S.records[Index] = R;
+  if (Ctx.foldSnapshot &&
+      Ctx.foldSnapshot->hashGeneration == S.stats.generation)
+    retainFoldSnapshot(R.sequence, Ctx.foldSnapshot);
   return R.sequence;
 }
 
@@ -275,6 +287,11 @@ void llvm::ejit::discardPendingVersionIR(StringRef Dylib) {
   }
 }
 
+static uint64_t nextSuccessfulVersionSequence() {
+  static EJitAtomicU64 Next{1};
+  return Next.fetchAdd(1);
+}
+
 void llvm::ejit::completeVersionHash(uint64_t Sequence,
                                      const VersionMachineHashes &Code,
                                      VersionHashStage Stage) {
@@ -290,6 +307,10 @@ void llvm::ejit::completeVersionHash(uint64_t Sequence,
         S.records[Offset].sequence == Sequence) {
       auto &R = S.records[Offset];
       R.machine = Code;
+      if (!R.successSequence && Code.valid && Code.entryAddress &&
+          (Stage == VersionHashStage::Linked || Stage == VersionHashStage::Reused)) {
+        R.successSequence = nextSuccessfulVersionSequence();
+      }
       S.stats.failed += Stage == VersionHashStage::Failed &&
                         R.stage != VersionHashStage::Failed;
       R.stage = Stage;
@@ -344,6 +365,8 @@ void llvm::ejit::completeVersionHashReuse(uint64_t Sequence,
     return;
   Member.machine = Source.machine;
   Member.stage = VersionHashStage::Reused;
+  if (!Member.successSequence)
+    Member.successSequence = nextSuccessfulVersionSequence();
 }
 
 void llvm::ejit::printVersionHashes(const char *Name, uint32_t Start,
@@ -352,12 +375,14 @@ void llvm::ejit::printVersionHashes(const char *Name, uint32_t Start,
   EJIT_DIAG_RAW(
       "[VERSION_HASH] capture=%llu enabled=%u records=%u/%u full=%llu "
       "stale=%llu "
-      "failed=%llu storage_bytes=%llu worker-local; linked != published",
+      "failed=%llu storage_bytes=%llu start=%u limit=%u (0=all) "
+      "worker-local; linked != published",
       (unsigned long long)S.generation, unsigned(S.enabled), S.count,
       S.capacity, (unsigned long long)S.full, (unsigned long long)S.stale,
       (unsigned long long)S.failed,
-      (unsigned long long)(sizeof(VersionHashRecord) * S.capacity));
-  Limit = std::min(Limit ? Limit : 128u, 256u);
+      (unsigned long long)(sizeof(VersionHashRecord) * S.capacity), Start, Limit);
+  ejitDiagPrintThrottle();
+  Limit = Limit ? Limit : S.count;
   uint32_t Printed = 0, Next = Start;
   for (; Next < S.count && Printed < Limit; ++Next) {
     VersionHashRecord R;
@@ -376,26 +401,33 @@ void llvm::ejit::printVersionHashes(const char *Name, uint32_t Start,
         R.tier, R.optLevel, unsigned(R.stage), (unsigned long long)R.reusedFrom,
         unsigned(R.truncated), unsigned(R.irValid), unsigned(R.machine.valid),
         unsigned(R.machine.normalizedValid));
-    for (unsigned I = 0; I != R.dimCount; ++I)
+    ejitDiagPrintThrottle();
+    for (unsigned I = 0; I != R.dimCount; ++I) {
       EJIT_DIAG_RAW("[VERSION_HASH] seq=%llu dim=%s value=%u",
                     (unsigned long long)R.sequence, R.periods[I], R.dims[I]);
+      ejitDiagPrintThrottle();
+    }
     EJIT_DIAG_RAW("[VERSION_HASH] seq=%llu ir_raw=%s ir_norm=%s ir_bytes=%llu",
                   (unsigned long long)R.sequence, hexDigest(R.irRaw).c_str(),
                   hexDigest(R.irNormalized).c_str(),
                   (unsigned long long)R.irBytes);
+    ejitDiagPrintThrottle();
     EJIT_DIAG_RAW("[VERSION_HASH] seq=%llu ir_entry_norm=%s",
                   (unsigned long long)R.sequence,
                   hexDigest(R.irEntryNormalized).c_str());
+    ejitDiagPrintThrottle();
     EJIT_DIAG_RAW(
         "[VERSION_HASH] seq=%llu entry_raw=%s addr=0x%llx entry_bytes=%llu",
         (unsigned long long)R.sequence, hexDigest(R.machine.entryRaw).c_str(),
         (unsigned long long)R.machine.entryAddress,
         (unsigned long long)R.machine.entryBytes);
+    ejitDiagPrintThrottle();
     EJIT_DIAG_RAW(
         "[VERSION_HASH] seq=%llu exec_raw=%s entry_norm=%s exec_bytes=%llu",
         (unsigned long long)R.sequence, hexDigest(R.machine.codeRaw).c_str(),
         hexDigest(R.machine.normalized).c_str(),
         (unsigned long long)R.machine.codeBytes);
+    ejitDiagPrintThrottle();
     EJIT_DIAG_RAW(
         "[VERSION_HASH] seq=%llu stubs=%u got=%u relocs=%u "
         "raw_status=%s exec_status=%s norm_status=%s edge=%u offset=%lld",
@@ -405,6 +437,11 @@ void llvm::ejit::printVersionHashes(const char *Name, uint32_t Start,
         versionHashStatusName(VersionHashStatus(R.machine.execStatus)),
         versionHashStatusName(VersionHashStatus(R.machine.normStatus)),
         R.machine.edgeKind, (long long)R.machine.edgeOffset);
+    ejitDiagPrintThrottle();
+  }
+  if (versionHashStats().generation != S.generation) {
+    EJIT_DIAG_RAW("[VERSION_HASH] reset during page; restart at row 0");
+    return;
   }
   EJIT_DIAG_RAW("[VERSION_HASH] capture=%llu printed=%u next=%u done=%u "
                 "(continue only within same capture; call on compiler core)",
@@ -418,8 +455,21 @@ void llvm::ejit::printVersionHashSummary(const char *Name) {
     std::set<VersionDigest> ir, code;
     std::map<VersionDigest, std::set<VersionDigest>> byIR, byEntry;
   };
+  struct BodyVersion {
+    VersionDigest code;
+    uint32_t optLevel;
+    bool comparable;
+  };
+  using Member =
+      std::pair<uint64_t, std::vector<std::pair<std::string, uint8_t>>>;
+  struct FunctionBodies {
+    std::map<Member, BodyVersion> latest;
+    bool ambiguousIdentity = false;
+  };
+  std::map<std::string, FunctionBodies> Bodies;
   std::map<std::pair<std::string, uint32_t>, Summary> Groups;
   const auto S = versionHashStats();
+  unsigned Unnamed = 0, Truncated = 0;
   for (unsigned I = 0; I != S.count; ++I) {
     VersionHashRecord R;
     if (!getVersionHash(I, R, S.generation) ||
@@ -427,14 +477,37 @@ void llvm::ejit::printVersionHashSummary(const char *Name) {
       EJIT_DIAG_RAW("[VERSION_HASH_SUMMARY] reset during snapshot; rerun");
       return;
     }
+    // An unidentified reservation may be a retry of any selected member.
+    Unnamed += !*R.name;
     if (Name && *Name && StringRef(Name) != "*" && Name != StringRef(R.name))
       continue;
     auto &G = Groups[{R.name, R.tier}];
     ++G.records;
-    if (!R.irValid || R.truncated || !R.machine.valid ||
-        !R.machine.normalizedValid ||
-        (R.stage != VersionHashStage::Linked &&
-         R.stage != VersionHashStage::Reused))
+    const bool Comparable =
+        R.irValid && !R.truncated && R.machine.valid &&
+        R.machine.normalizedValid &&
+        (R.stage == VersionHashStage::Linked ||
+         R.stage == VersionHashStage::Reused);
+    Truncated += R.truncated;
+    if (*R.name) {
+      auto &Body = Bodies[R.name];
+      if (R.tier == static_cast<uint32_t>(CompileTier::PGOUse)) {
+        bool IdentityMayBeTruncated =
+            StringRef(R.name).size() == sizeof(R.name) - 1 || R.dimCount == 4;
+        Member Key{R.key, {}};
+        for (unsigned D = 0; D != R.dimCount; ++D) {
+          IdentityMayBeTruncated |=
+              StringRef(R.periods[D]).size() == sizeof(R.periods[D]) - 1;
+          Key.second.emplace_back(R.periods[D], R.dims[D]);
+        }
+        Body.ambiguousIdentity |= R.truncated && IdentityMayBeTruncated;
+        // A retry is not another member. Keep its newest failure/pending state
+        // too, rather than silently falling back to an older successful link.
+        Body.latest[std::move(Key)] =
+            {R.machine.normalized, R.optLevel, Comparable};
+      }
+    }
+    if (!Comparable)
       continue;
     ++G.complete;
     G.ir.insert(R.irNormalized);
@@ -442,11 +515,60 @@ void llvm::ejit::printVersionHashSummary(const char *Name) {
     G.byIR[R.irNormalized].insert(R.machine.normalized);
     G.byEntry[R.irEntryNormalized].insert(R.machine.normalized);
   }
+  if (versionHashStats().generation != S.generation) {
+    EJIT_DIAG_RAW("[VERSION_HASH_SUMMARY] reset during snapshot; rerun");
+    return;
+  }
+  unsigned AllEqual = 0, PartialEqual = 0, Different = 0, Single = 0, Unknown = 0;
+  std::vector<std::pair<std::string, unsigned>> AllEqualEntries;
+  for (const auto &Entry : Bodies) {
+    const auto &Body = Entry.second;
+    bool Incomplete = Unnamed || Body.ambiguousIdentity || Body.latest.empty();
+    std::set<VersionDigest> Code;
+    std::set<uint32_t> OptLevels;
+    for (const auto &Version : Body.latest) {
+      Incomplete |= !Version.second.comparable;
+      Code.insert(Version.second.code);
+      OptLevels.insert(Version.second.optLevel);
+    }
+    if (Incomplete || OptLevels.size() != 1)
+      ++Unknown;
+    else if (Body.latest.size() == 1)
+      ++Single;
+    else if (Code.size() == 1) {
+      ++AllEqual;
+      AllEqualEntries.emplace_back(Entry.first, unsigned(Body.latest.size()));
+    } else if (Code.size() < Body.latest.size())
+      ++PartialEqual;
+    else
+      ++Different;
+  }
+  EJIT_DIAG_RAW(
+      "[VERSION_HASH_OVERVIEW] T2 functions=%u body_candidates=%u/%u "
+      "all_equal=%u partial_equal=%u different=%u single=%u unknown=%u",
+      unsigned(Bodies.size()), AllEqual + PartialEqual, unsigned(Bodies.size()),
+      AllEqual, PartialEqual, Different, Single, Unknown);
+  ejitDiagPrintThrottle();
+  EJIT_DIAG_RAW(
+      "[VERSION_HASH_OVERVIEW] basis=normalized_entry_code "
+      "scope=latest_captured_T2_per_member unnamed_records=%u truncated_records=%u "
+      "observed-only; candidates != actual reuse",
+      Unnamed, Truncated);
+  ejitDiagPrintThrottle();
+  EJIT_DIAG_RAW("[VERSION_HASH_ALL_EQUAL] functions=%u evidence=body-match-only",
+                AllEqual);
+  ejitDiagPrintThrottle();
+  for (const auto &Entry : AllEqualEntries) {
+    EJIT_DIAG_RAW("[VERSION_HASH_ALL_EQUAL] entry=%s t2_members=%u body_groups=1",
+                  Entry.first.c_str(), Entry.second);
+    ejitDiagPrintThrottle();
+  }
   EJIT_DIAG_RAW(
       "[VERSION_HASH_SUMMARY] capture=%llu records=%u/%u full=%llu groups=%u "
       "comparison=diagnostic-only not semantic equivalence",
       (unsigned long long)S.generation, S.count, S.capacity,
       (unsigned long long)S.full, unsigned(Groups.size()));
+  ejitDiagPrintThrottle();
   for (const auto &Item : Groups) {
     const auto &G = Item.second;
     unsigned DifferentCode = 0, DifferentEntryCode = 0;

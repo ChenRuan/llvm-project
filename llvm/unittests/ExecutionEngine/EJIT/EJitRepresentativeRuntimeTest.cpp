@@ -31,6 +31,7 @@
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/ExecutionEngine/EJIT/EJit.h"
 #include "llvm/ExecutionEngine/EJIT/EJitCompileDriver.h"
+#include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
 #include "llvm/ExecutionEngine/EJIT/EJitFuncRegistry.h"
 #include "llvm/ExecutionEngine/EJIT/EJitLibcallStubs.h"
 #include "llvm/ExecutionEngine/EJIT/EJitModuleLoader.h"
@@ -42,6 +43,7 @@
 #include "llvm/ExecutionEngine/EJIT/EJitSharedTaskPool.h"
 #include "llvm/ExecutionEngine/EJIT/EJitTaskPoolTypes.h"
 #include "llvm/ExecutionEngine/EJIT/EJitVersionHashes.h"
+#include "llvm/ExecutionEngine/EJIT/EJitFoldSnapshot.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -2442,12 +2444,13 @@ TEST(EJitCrossCoreRuntime, FrozenProfileWaitersDoNotExpireUnderQueueDelay) {
 
 enum class PreparedDataCase { None, PrivateCounter, BoundAotCounter };
 enum class PreservedAddressCase {
-  Direct, Integer, PointerHelper, PointerChain, StaticScalar, StaticPointer
+  Direct, Integer, PointerHelper, PointerChain, StaticScalar, StaticPointer,
+  IndexedStaticPointer
 };
 
 // Both shapes read the same { guard, live } object. Only guard is authorized
 // to fold. Neither cell nor the dynamic business input may be specialized.
-void addStaticConfigGuard(Module &M, bool ViaPointer) {
+void addStaticConfigGuard(Module &M, bool ViaPointer, bool Indexed) {
   auto &Ctx = M.getContext();
   auto *F = M.getFunction(RepresentativeRuntime::entryName());
   auto *Ret = cast<ReturnInst>(F->back().getTerminator());
@@ -2461,6 +2464,10 @@ void addStaticConfigGuard(Module &M, bool ViaPointer) {
                                 "rep_static_cfg");
   auto *Group = MDNode::get(
       Ctx, {MDString::get(Ctx, "ejit_group"), MDString::get(Ctx, "static")});
+  if (Indexed)
+    Group = MDNode::get(
+        Ctx, {MDString::get(Ctx, "ejit_group_indexed"),
+              MDString::get(Ctx, "static"), ConstantAsMetadata::get(B.getInt32(0))});
   auto *Offset = ConstantAsMetadata::get(B.getInt64(0));
   auto *Field = MDNode::get(
       Ctx, {MDString::get(Ctx, "ejit_period_const_field"), Offset});
@@ -2506,7 +2513,10 @@ void checkBoundPointerMemberSharing(
   LLVMContext Ctx;
   auto M = buildEntryModule(Ctx, RepresentativeRuntime::entryName(), "cfg",
                             true, FoldBound);
-  const bool StaticPointer = AddressCase == PreservedAddressCase::StaticPointer;
+  const bool IndexedStaticPointer =
+      AddressCase == PreservedAddressCase::IndexedStaticPointer;
+  const bool StaticPointer =
+      IndexedStaticPointer || AddressCase == PreservedAddressCase::StaticPointer;
   const bool StaticGuard =
       StaticPointer || AddressCase == PreservedAddressCase::StaticScalar;
   alignas(64) std::array<uint32_t, 2> StaticConfig{{1, 11}};
@@ -2514,7 +2524,7 @@ void checkBoundPointerMemberSharing(
   void *StaticBinding = StaticPointer ? static_cast<void *>(&StaticRoot)
                                       : static_cast<void *>(StaticRoot);
   if (StaticGuard)
-    addStaticConfigGuard(*M, StaticPointer);
+    addStaticConfigGuard(*M, StaticPointer, IndexedStaticPointer);
   const bool PointerChain = AddressCase == PreservedAddressCase::PointerChain;
   void *Pointer = PointerChain ? static_cast<void *>(Pointers.data())
                               : static_cast<void *>(Values.data());
@@ -2604,7 +2614,11 @@ void checkBoundPointerMemberSharing(
       reinterpret_cast<const uint8_t *>(BC.data()), BC.size()));
   OwnerState.getRegistry().registerArray("cell", "cfg", Rows, kCells);
   if (StaticGuard) {
-    OwnerState.getRegistry().registerStaticVar("rep_static_cfg", StaticBinding);
+    if (IndexedStaticPointer)
+      OwnerState.getRegistry().registerArray("static", "rep_static_cfg",
+                                             StaticBinding, 0);
+    else
+      OwnerState.getRegistry().registerStaticVar("rep_static_cfg", StaticBinding);
     if (StaticPointer)
       ASSERT_TRUE(OwnerState.getRegistry().registerPointerPeriodBounds(
           "rep_static_cfg", StaticRoot, sizeof(StaticConfig)));
@@ -2900,6 +2914,12 @@ TEST(EJitCrossCoreRuntime, StaticPointerGuardSharesSixMembersAndRebinds) {
                                  PreservedAddressCase::StaticPointer);
 }
 
+TEST(EJitCrossCoreRuntime, IndexedStaticPointerGuardSharesSixMembersAndRebinds) {
+  checkBoundPointerMemberSharing(false, false, false, false,
+                                 PreparedDataCase::None, false, false,
+                                 PreservedAddressCase::IndexedStaticPointer);
+}
+
 TEST(EJitCrossCoreRuntime, UnannotatedBoundLoadsStayDynamicInSharedCode) {
   checkBoundPointerMemberSharing(false, false);
 }
@@ -2932,6 +2952,7 @@ TEST(EJitCrossCoreRuntime,
     const auto Stats = versionHashStats();
     EXPECT_EQ(Stats.count, 7u); // One representative T1 and six logical T2s.
     unsigned Physical = 0, Reused = 0;
+    bool ComparableT2 = true;
     for (unsigned I = 0; I != Stats.count; ++I) {
       VersionHashRecord R;
       ASSERT_TRUE(getVersionHash(I, R));
@@ -2939,6 +2960,7 @@ TEST(EJitCrossCoreRuntime,
       EXPECT_TRUE(R.machine.valid);
       if (R.tier != unsigned(CompileTier::PGOUse))
         continue;
+      ComparableT2 &= !R.truncated && R.machine.normalizedValid;
       Physical += R.stage == VersionHashStage::Linked;
       Reused += R.stage == VersionHashStage::Reused;
       if (R.stage == VersionHashStage::Reused) {
@@ -2948,6 +2970,22 @@ TEST(EJitCrossCoreRuntime,
     }
     EXPECT_EQ(Physical, Private ? 6u : 1u);
     EXPECT_EQ(Reused, Private ? 0u : 5u);
+#if defined(EJIT_DIAG_ENABLE) && GTEST_HAS_STREAM_REDIRECTION
+    if (!Private) {
+      const auto OldLevel = gEJitDiagLevel;
+      gEJitDiagLevel = EJIT_LOG_LVL_INFO;
+      testing::internal::CaptureStdout();
+      printVersionHashSummary(nullptr);
+      const auto Output = testing::internal::GetCapturedStdout();
+      gEJitDiagLevel = OldLevel;
+      const char *Expected = ComparableT2
+          ? "[VERSION_HASH_OVERVIEW] T2 functions=1 body_candidates=1/1 "
+            "all_equal=1 partial_equal=0 different=0 single=0 unknown=0\n"
+          : "[VERSION_HASH_OVERVIEW] T2 functions=1 body_candidates=0/1 "
+            "all_equal=0 partial_equal=0 different=0 single=0 unknown=1\n";
+      EXPECT_EQ(Output.find(Expected), 0u) << Output;
+    }
+#endif
   }
 }
 
@@ -2961,6 +2999,13 @@ static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers,
                                                    bool MixedPrivate = false) {
   CrossCoreReset Reset;
   initRuntimeOnce();
+  ASSERT_EQ(ejit_fold_snapshot_config(1, 0), 0);
+  resetVersionHashes();
+  auto ResetSnapshots = make_scope_exit([] {
+    configureFoldSnapshots(false);
+    configureVersionHashes(false);
+    resetVersionHashes();
+  });
   constexpr unsigned Entries = 130, Cells = 6, Trps = 6;
   constexpr unsigned Identities = Entries * Cells * Trps;
   const unsigned PrivateEntries = MixedPrivate ? 36 : 0;
@@ -3191,6 +3236,24 @@ static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers,
   ::testing::Test::RecordProperty("physical_t2_objects", D.physicalCodeObjects);
   EXPECT_EQ(D.representativeSessions, Entries + 1u);
   EXPECT_EQ(D.representativeDispatches, (Entries + 1u) * kQuota);
+  unsigned CapturedFinals = 0;
+  const auto Hashes = versionHashStats();
+  for (unsigned I = 0; I < Hashes.count; ++I) {
+    VersionHashRecord R;
+    ASSERT_TRUE(getVersionHash(I, R));
+    if (R.tier != unsigned(CompileTier::PGOUse) ||
+        (R.stage != VersionHashStage::Linked &&
+         R.stage != VersionHashStage::Reused))
+      continue;
+    auto Snapshot = getFoldSnapshot(R.sequence);
+    ASSERT_TRUE(Snapshot);
+    EXPECT_FALSE(Snapshot->fields.empty());
+    EXPECT_EQ(Snapshot->ownerGeneration, R.ownerGeneration);
+    EXPECT_EQ(Snapshot->source, R.source);
+    ++CapturedFinals;
+  }
+  EXPECT_EQ(CapturedFinals, Identities);
+  EXPECT_EQ(foldSnapshotStats().dropped, 0u);
   EXPECT_EQ(D.physicalCodeObjects, Entries + 1u - PrivateEntries);
   EXPECT_EQ(D.bundlePublications, Entries + 1u);
   EXPECT_EQ(OP->liveRequestAttemptCount(), 0u);

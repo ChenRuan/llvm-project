@@ -42,7 +42,8 @@ private:
   const char *preservedLoadReject_ = nullptr;
   void recordPreservedRejection();
   std::optional<uint8_t> preservedInstance(StringRef Period) const;
-  std::optional<uint8_t> preservedGlobalInstance(const GVPeriodInfo &Info) const;
+  std::optional<uint8_t> preservedGlobalInstance(
+      const GlobalVariable &GV, const GVPeriodInfo &Info) const;
   void initPreservedDimensions(Module &M);
   Constant *tryReplacePreservedLoad(LoadInst *LI, const DataLayout &DL);
   Constant *tryReplacePreservedLoadImpl(

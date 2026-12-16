@@ -41,6 +41,9 @@ retain their behavior. No new product Clang option is required.
 
 ```c
 ejit_print_version_hash_summary(NULL);
+/* Print all records captured at the start of this call. */
+ejit_print_version_hashes(NULL, 0, 0);
+/* Or print pages of 128 records. */
 ejit_print_version_hashes(NULL, 0, 128);
 /* Continue with the printed next index; use the same capture generation. */
 ejit_print_version_hashes(NULL, 128, 128);
@@ -49,9 +52,23 @@ ejit_print_version_hashes("entry_name", 0, 128);
 ```
 
 In a shell accepting function plus positional arguments, `NULL` is `0`.
-Limit defaults to 128 and is capped at 256 rows per call. Name may be null or
-`"*"` for all entries. Tier 1 and Tier 2 are reported separately. Core-local
-diagnostics must be called on the compiler core, not the business core.
+For a full dump use `ejit_print_version_hashes 0,0,0`; for a 128-record page
+use `ejit_print_version_hashes 0,0,128`. Pass all three arguments explicitly.
+Limit 0 prints all remaining matching records in the call's initial snapshot;
+a nonzero limit is the maximum number of matching records, with no 256-row cap.
+This replaces the old limit-0 default of 128 records.
+Name may be null or `"*"` for all entries. Start and the printed `next` are raw
+record indices, even with a name filter. Continue with the reported `next`
+until `done=1`, using the same capture generation.
+
+The limit counts version records, not functions or log lines: 128 records can
+represent only 64 functions when each has one T1 and one T2. Multiple dimensions
+and retries can add more records per function. There is no 64-function print cap;
+the capture store remains bounded at 16,384 records. Summary counts are separate.
+Detailed output now uses the existing SRE delay after each printed data line to
+reduce serial-buffer drops. A full dump can be long and slow; run it after warmup
+on the compiler core, not the business core. Records appended during printing
+are not included in this snapshot; a later call can continue from `next`.
 
 For ordinary-init or representative-init comparisons, enable collection on the
 compiler core **before compilation** with `ejit_version_hash_enable(1)`.
@@ -65,6 +82,65 @@ These functions are retained by `lipo.py`. They do not require assembly dump
 support and do not regenerate assembly through a second compiler pipeline.
 
 ## What is hashed
+
+### Read the first line
+
+`ejit_print_version_hash_summary(0)` now starts with a function-level T2 overview
+before the existing per-entry detail. Example numbers (not a measured result):
+
+```text
+[VERSION_HASH_OVERVIEW] T2 functions=130 body_candidates=110/130 all_equal=90 partial_equal=20 different=15 single=3 unknown=2
+```
+
+- `body_candidates`: functions with at least two matching T2 entry-code bodies;
+  equals `all_equal + partial_equal`, not a count of versions or actual reuses.
+- `all_equal`: all captured comparable T2 members of this function have the same
+  normalized entry-code hash, with at least two distinct members.
+- `partial_equal`: some members match, but this function has multiple bodies.
+- `different`: multiple comparable members and every body differs.
+- `single`: only one comparable T2 member; no cross-member comparison yet.
+- `unknown`: no T2, pending/failed/unsupported latest capture, truncated labels,
+  or mixed optimization levels. It is not counted as a match or a difference.
+
+The denominator is distinct recorded entry names selected by the name filter,
+not every registered product function. T1-only names count as `unknown`.
+The overview uses each member's latest captured T2 attempt (key plus dimension
+names/values), so retries and older captures do not inflate the member count.
+A newer failed or pending attempt does not borrow an older successful hash.
+An unnamed reserved row could be a retry of any member: while such a row is
+present, the overview reports named functions as `unknown`, even with a name
+filter. Retry the summary after captures settle. T1-only truncation or an old
+truncated dylib label does not invalidate a later complete, identified T2.
+Potentially truncated T2 function/dimension identity remains `unknown` until
+capture reset: a subsequent short label could be a different identity with the
+same prefix, not a successful retry.
+Truncated names can undercount real functions; the following line reports
+truncated and unnamed records, and the existing summary reports storage overflow.
+
+The basis is the normalized machine-code entry body from the actual link,
+not the printed IR body or complete module. A match is a sharing candidate,
+not semantic equivalence or confirmed physical reuse: helpers, bindings, private
+state and runtime eligibility can still prevent sharing. Captured is not active
+or published. The later detailed rows retain their historical-record counts.
+
+The overview is immediately followed by the complete `all_equal` function list,
+sorted by entry name, with one row per function (no 64-function limit):
+
+```text
+[VERSION_HASH_ALL_EQUAL] functions=2 evidence=body-match-only
+[VERSION_HASH_ALL_EQUAL] entry=Foo t2_members=36 body_groups=1
+[VERSION_HASH_ALL_EQUAL] entry=UpdateConfig t2_members=6 body_groups=1
+```
+
+These are illustrative names/counts. `t2_members` counts distinct latest
+captured members, not retries or T1 records. The list follows the name filter
+and excludes partial matches, different bodies, single members and unknowns
+(including unsupported normalized targets). An empty list prints
+`functions=0`. The list identifies fully matching observed T2 bodies, not
+already merged physical functions; it uses the same candidate-only evidence as
+the overview. Each output line uses the existing SRE print delay.
+
+### Hash fields
 
 | Field | Evidence |
 | --- | --- |
@@ -98,7 +174,11 @@ node contents and helper definitions can differ even when the entry text matches
 
 ## Bounds and correlation
 
-The worker-local arena holds 16,384 append-only rows, approximately 12 MiB.
+The worker-local arena holds 16,384 append-only rows, approximately 13.4 MiB
+with the current 64-bit record layout. The printer reports exact storage_bytes.
+Optional per-T2 folded-value snapshots have a separate, disabled-by-default
+budget; see [fold snapshots](EJIT_FOLD_SNAPSHOTS.md) for actual sharing and
+BASE/member field diagnostics.
 130 entries x 6 cells x 6 TRPs x 2 tiers requires 9,360 rows. Retries and later
 generations consume additional rows. Full storage increments `full` without
 overwriting earlier evidence; it never blocks compilation. IR and assembly
