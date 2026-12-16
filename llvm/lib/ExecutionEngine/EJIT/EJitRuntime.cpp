@@ -14,10 +14,13 @@
 #include "llvm/ExecutionEngine/EJIT/EJitRegistrationStore.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRegistryEntry.h" // ejit_reg_entry_t layout
 #include "llvm/ExecutionEngine/EJIT/EJitRuntimeState.h"
+#include "llvm/ExecutionEngine/EJIT/EJitReuseDiagnostics.h"
 #include "llvm/ExecutionEngine/EJIT/EJitTaskPoolTypes.h" // EJitDimPair layout
 // Build-time-generated: EJIT_GIT_COMMIT / EJIT_GIT_BRANCH (git HEAD of the
 // llvm-project source tree). Lives in the LLVMEJIT build directory.
 #include "EJitVersion.h"
+#include "llvm/ExecutionEngine/EJIT/EJitCompileDriver.h"
+#include "llvm/ExecutionEngine/EJIT/EJitRepresentativeGroup.h"
 #include "llvm/ExecutionEngine/EJIT/EJitSharedTaskPool.h"
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
 #include "llvm/ExecutionEngine/EJIT/EJitVpCollector.h"
@@ -29,6 +32,7 @@
 #endif
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <type_traits>
 
 using namespace llvm;
@@ -135,7 +139,11 @@ static_assert(std::is_standard_layout<ejit_config_t>::value,
 
 // Shared init implementation for ejit_init / ejit_init_pgo. \p forcePgo forces
 // the online-PGO auto-trigger on regardless of the (unversioned) config.
-static ejit_status_t ejitInitImpl(const ejit_config_t *config, bool forcePgo) {
+// \p forceRepresentative additionally forces the default-off representative-PGO
+// group opt-in; the group admission gate still rejects a configuration that
+// cannot satisfy the V1 policy (async + normal online PGO).
+static ejit_status_t ejitInitImpl(const ejit_config_t *config, bool forcePgo,
+                                  bool forceRepresentative = false) {
   if (gEJIT) {
     EJIT_DIAG("already initialized, returning OK");
     return EJIT_OK;
@@ -157,6 +165,10 @@ static ejit_status_t ejitInitImpl(const ejit_config_t *config, bool forcePgo) {
 #endif
   if (forcePgo)
     cfg.enablePgo = true;
+  if (forceRepresentative) {
+    cfg.enablePgo = true;
+    cfg.enableRepresentativeSharing = true;
+  }
 
   gEJIT = new (std::nothrow) EJit(cfg);
   if (!gEJIT) {
@@ -195,11 +207,19 @@ ejit_status_t ejit_init_pgo(const ejit_config_t *config) {
   return ejitInitImpl(config, /*forcePgo=*/true);
 }
 
+ejit_status_t ejit_init_representative(const ejit_config_t *config) {
+  return ejitInitImpl(config, /*forcePgo=*/true, /*forceRepresentative=*/true);
+}
+
 void ejit_shutdown(void) {
   EJIT_DIAG("shutting down");
   setDumpSharedState(nullptr);
+  const bool WasReuseOwner =
+      gEJIT && gEJIT->sharedTaskPool() && gEJIT->sharedTaskPool()->isOwner();
   delete gEJIT;
   gEJIT = nullptr;
+  if (WasReuseOwner)
+    (void)reuseDiagnosticStore().configure("*", EJitReuseDiagnosticStore::DefaultLevel);
   EJIT_DIAG("shutdown complete");
 }
 
@@ -207,6 +227,14 @@ void ejit_register_symbol(const char *name, void *addr) {
   EJIT_DIAG_VERBOSE("register_symbol name=%s addr=%p", name ? name : "<null>",
                     addr);
   if (gEJIT) {
+    if (gEJIT->registrationFrozen()) {
+      EJitRegistrationStore::instance().recordError(
+          EJIT_ERR_INVALID_PARAM, "runtime symbol registration rejected",
+          name ? name : "");
+      EJIT_DIAG("register_symbol FAIL name=%s: registration frozen",
+                name ? name : "<null>");
+      return;
+    }
     gEJIT->registerSymbol(name, addr);
   } else {
     // Constructor-phase call (before ejit_init): stage for later consumption.
@@ -1085,6 +1113,74 @@ void ejit_taskpool_print_compiled() {
 #endif
 }
 
+static bool reuseDiagOnOwner() {
+  return gEJIT && gEJIT->sharedTaskPool() && gEJIT->sharedTaskPool()->isOwner() &&
+         gEJIT->sharedTaskPool()->state() &&
+         EJitCoreId::current() ==
+             gEJIT->sharedTaskPool()->state()->ownerCoreId.loadAcquire();
+}
+
+ejit_status_t ejit_reuse_diag_config(const char *entry, uint32_t level) {
+  if (!reuseDiagOnOwner()) return EJIT_ERR_NOT_ACTIVE;
+  if (!entry || level > 2) return EJIT_ERR_INVALID_PARAM;
+  size_t Size = 0;
+  while (Size < 96 && entry[Size]) ++Size;
+  if (!EJitReuseDiagnosticStore::validFilter(StringRef(entry, Size)))
+    return EJIT_ERR_INVALID_PARAM;
+  return reuseDiagnosticStore().configure(StringRef(entry, Size), level)
+             ? EJIT_OK : EJIT_PENDING;
+}
+
+ejit_status_t ejit_reuse_diag_reset(void) {
+  if (!reuseDiagOnOwner()) return EJIT_ERR_NOT_ACTIVE;
+  return reuseDiagnosticStore().reset() ? EJIT_OK : EJIT_PENDING;
+}
+
+ejit_status_t ejit_reuse_diag_print(void) {
+  if (!reuseDiagOnOwner()) return EJIT_ERR_NOT_ACTIVE;
+  // The shell task need not have the compiler worker's large stack.
+  auto Storage = std::make_unique<EJitReuseDiagnosticStore::Snapshot>();
+  auto &S = *Storage;
+  if (!reuseDiagnosticStore().snapshot(S)) return EJIT_PENDING;
+  EJIT_DIAG_RAW("[REUSE_DIAG] retained=%u capacity=%u level=%u filter=%s "
+                "evicted=%llu dropped=%llu (bounded first differences, not full IR)",
+                S.count, EJitReuseDiagnosticStore::Capacity, S.level, S.filter,
+                (unsigned long long)S.evicted, (unsigned long long)S.dropped);
+  for (unsigned I = 0; I < S.count; ++I) printReuseDiagnostic(S.records[I]);
+  return EJIT_OK;
+}
+
+ejit_status_t ejit_reuse_diag_print_summary(void) {
+#ifdef EJIT_DIAG_ENABLE
+  if (!reuseDiagOnOwner())
+    return EJIT_ERR_NOT_ACTIVE;
+  if (!gEJIT->compileDriver()->representativeSharingActive() ||
+      gEJitDiagLevel < EJIT_LOG_LVL_INFO)
+    return EJIT_ERR_DISABLED;
+  auto Storage = std::make_unique<EJitReuseDiagnosticStore::ReasonSummary>();
+  const auto &S = *Storage;
+  if (!reuseDiagnosticStore().summarize(*Storage))
+    return EJIT_PENDING;
+  EJIT_DIAG_RAW("[REUSE_SUMMARY] filter=%s level=%u observations=%llu "
+                "reason_overflow=%llu dropped=%llu",
+                S.filter, S.level,
+                static_cast<unsigned long long>(S.observations),
+                static_cast<unsigned long long>(S.overflow),
+                static_cast<unsigned long long>(S.dropped));
+  ejitDiagPrintThrottle();
+  for (unsigned I = 0; I < S.count; ++I) {
+    const auto &R = S.reasons[I];
+    EJIT_DIAG_RAW("[REUSE_SUMMARY] stage=%s reason=%s action=%s events=%llu",
+                  R.stage, R.reason, R.action,
+                  static_cast<unsigned long long>(R.observations));
+    ejitDiagPrintThrottle();
+  }
+  return EJIT_OK;
+#else
+  return EJIT_ERR_DISABLED;
+#endif
+}
+
 void ejit_dump_func(const char *name) {
 #ifdef EJIT_DUMP_SUPPORT
   // gDumpSharedState is bound once in ejit_init (and cleared in ejit_shutdown);
@@ -1125,8 +1221,7 @@ uint32_t ejit_taskpool_get_worker_core() {
   return sp_state->ownerCoreId.loadAcquire();
 }
 
-void ejit_set_log_level(ejit_log_level_t level) {
-  int v = static_cast<int>(level);
+void ejit_set_log_level(ejit_log_level_t level) {  int v = static_cast<int>(level);
   if (v < EJIT_LOG_LVL_OFF)
     v = EJIT_LOG_LVL_OFF;
   if (v > EJIT_LOG_LVL_DEBUG)
@@ -1138,6 +1233,177 @@ void ejit_set_log_level(ejit_log_level_t level) {
 ejit_log_level_t ejit_get_log_level(void) {
   return static_cast<ejit_log_level_t>(gEJitDiagLevel);
 }
+
+#ifdef EJIT_SRE_TASKPOOL_TESTING
+static ejit_status_t copyRepresentativeProfile(uint32_t groupIndex, bool scalars, void *buffer,
+                                                size_t capacity, size_t *size) {
+  if (!size) return EJIT_ERR_INVALID_PARAM;
+  *size = 0;
+  if (!gEJIT || !gEJIT->compileDriver()) return EJIT_ERR_NOT_ACTIVE;
+  EJitGroupDiagnostics D;
+  EJitGroupSnapshot S;
+  EJitFrozenProfileBundle Bundle;
+  size_t Groups = 0;
+  if (!gEJIT->compileDriver()->representativeSnapshot(D, S, Groups, Bundle, groupIndex) ||
+      !Bundle) return EJIT_PENDING;
+  *size = scalars ? Bundle->scalarSites.size() * sizeof(PgoScalarSite)
+                  : Bundle->indexedProfile.size();
+  if (!buffer) return EJIT_OK;
+  if (capacity < *size) return EJIT_ERR_INVALID_PARAM;
+  const void *Data = scalars ? static_cast<const void *>(Bundle->scalarSites.data())
+                            : static_cast<const void *>(Bundle->indexedProfile.data());
+  if (*size) std::memcpy(buffer, Data, *size);
+  return EJIT_OK;
+}
+ejit_status_t ejit_representative_copy_profile(void *buffer, size_t capacity, size_t *size) {
+  return copyRepresentativeProfile(0, false, buffer, capacity, size);
+}
+ejit_status_t ejit_representative_copy_scalar_profile(void *buffer, size_t capacity, size_t *size) {
+  return copyRepresentativeProfile(0, true, buffer, capacity, size);
+}
+#endif
+
+#ifdef EJIT_SRE_TASKPOOL_TESTING
+ejit_status_t ejit_representative_test_fail_member_tier2(uint32_t count) {
+  if (gEJIT && gEJIT->compileDriver()) {
+    gEJIT->compileDriver()->failMemberTier2ForTest(count);
+    return EJIT_OK;
+  }
+  return EJIT_ERR_NOT_ACTIVE;
+}
+
+uint32_t ejit_representative_test_candidate_gate(uint32_t command) {
+  if (gEJIT && gEJIT->compileDriver())
+    return gEJIT->compileDriver()->candidateGateForTest(command);
+  return UINT32_MAX;
+}
+
+ejit_status_t ejit_representative_test_fail_next_tier2(void) {
+  if (!gEJIT || !gEJIT->compileDriver()) return EJIT_ERR_NOT_ACTIVE;
+  gEJIT->compileDriver()->failNextRepresentativeTier2ForTest();
+  return EJIT_OK;
+}
+
+ejit_status_t ejit_representative_test_timeout(uint64_t ticks, uint32_t maxReelections) {
+  if (!ticks || !gEJIT || !gEJIT->compileDriver()) return EJIT_ERR_INVALID_PARAM;
+  gEJIT->compileDriver()->setRepresentativeTimeoutForTest(ticks, maxReelections);
+  return EJIT_OK;
+}
+
+void *ejit_representative_test_pool(void) {
+  return gEJIT ? gEJIT->sharedTaskPool() : nullptr;
+}
+
+ejit_status_t ejit_representative_copy_group_profile(uint32_t groupIndex,
+    bool scalars, void *buffer, size_t capacity, size_t *size) {
+  return copyRepresentativeProfile(groupIndex, scalars, buffer, capacity, size);
+}
+#endif
+static ejit_status_t representativeGroupStats(uint32_t groupIndex, ejit_representative_stats_t *out) {
+  if (!out) {
+    EJIT_DIAG("representative_get_stats: null out pointer");
+    return EJIT_ERR_INVALID_PARAM;
+  }
+  *out = ejit_representative_stats_t{};
+  if (!gEJIT)
+    return EJIT_ERR_NOT_ACTIVE;
+  const EJitCompileDriver *Drv = gEJIT->compileDriver();
+  if (!Drv)
+    return EJIT_OK;
+  EJitGroupDiagnostics D;
+  EJitGroupSnapshot S;
+  EJitFrozenProfileBundle Bundle;
+  size_t Groups = 0;
+  if (!Drv->representativeSnapshot(D, S, Groups, Bundle, groupIndex))
+    return EJIT_OK; // opt-in not accepted: every field stays zero
+  out->active = 1;
+  out->groups = static_cast<uint32_t>(Groups);
+  out->representativesElected = static_cast<uint32_t>(D.representativeSessions);
+  out->representativeReElections =
+      static_cast<uint32_t>(D.representativeReElections);
+  out->rejectedAdmissions = static_cast<uint32_t>(D.rejectedAdmissions);
+  out->schemaRejections = static_cast<uint32_t>(D.schemaRejections);
+  out->staleSettlements = static_cast<uint32_t>(D.staleSettlements);
+  out->logicalRequests = D.logicalRequests;
+  out->representativeDispatches = D.representativeDispatches;
+  out->waitersJoined = D.waitersJoined;
+  out->waitersCompleted = D.waitersCompleted;
+  out->waitersCancelled = D.waitersCancelled;
+  out->bundlePublications = D.bundlePublications;
+  out->retainedBundleBytes = D.retainedBundleBytes;
+  out->physicalCodeObjects = D.physicalCodeObjects;
+  out->sharedPhysicalReuses = D.sharedPhysicalReuses;
+  out->independentPhysicalObjects = D.independentPhysicalObjects;
+  out->completeProfiles = D.completeProfiles;
+  out->approximateProfiles = D.approximateProfiles;
+  out->edgeOnlyProfiles = D.edgeOnlyProfiles;
+  out->valueDroppedProfiles = D.valueDroppedProfiles;
+  if (S.valid) {
+    out->representativeLive = S.hasRepresentative ? 1u : 0u;
+    out->bundlesPublished = S.hasBundle ? 1u : 0u;
+    out->waitersLive = S.waiters;
+    if (S.hasRepresentative) {
+      out->representativeAttemptToken = S.representative.attemptToken;
+      out->representativeSamplingSessionId = S.representative.samplingSessionId;
+      out->representativeLogicalKey = S.representative.logicalKey;
+      out->representativeDispatchCount = S.representative.dispatchCount;
+      out->representativeDispatchLimit = S.representative.dispatchLimit;
+      out->representativeQuotaEnd = S.representative.quotaEnd;
+    }
+    if (S.hasBundle) {
+      out->bundleGeneration = S.bundleGeneration;
+      out->bundleDispatchCount = S.bundleDispatchCount;
+      out->bundleDispatchLimit = S.bundleDispatchLimit;
+      out->bundleQuotaEnd = S.bundleQuotaEnd;
+    }
+  }
+  return EJIT_OK;
+}
+
+static_assert(sizeof(ejit_borrow_fence_t) == 4 * sizeof(uint32_t),
+              "borrow fence C ABI is four uint32 fields");
+
+ejit_status_t ejit_representative_deactivate_begin(const char *periodName,
+    uint32_t instanceId, ejit_borrow_fence_t *out) {
+  if (!periodName || !out || instanceId >= kEJitMaxInstances)
+    return EJIT_ERR_INVALID_PARAM;
+  if (!gEJIT || !gEJIT->compileDriver() ||
+      !gEJIT->compileDriver()->representativeSharingActive()) return EJIT_ERR_NOT_ACTIVE;
+  const uint32_t Dim = EJitLifecycleRegistry::instance().lookup(periodName);
+  if (Dim == kEJitInvalidDimType) return EJIT_ERR_INVALID_PARAM;
+  const auto Status = ejit_deactivate(periodName, instanceId);
+  if (Status != EJIT_OK) return Status;
+  auto *Pool = gEJIT->sharedTaskPool();
+  out->generation = Pool->state()->generation.loadAcquire();
+  out->dimType = Dim;
+  out->instanceId = instanceId;
+  out->version = Pool->instanceVersionPublic(Dim, instanceId);
+  return EJIT_OK;
+}
+
+ejit_status_t ejit_representative_borrow_status(const ejit_borrow_fence_t *scope) {
+  if (!scope) return EJIT_ERR_INVALID_PARAM;
+  if (!gEJIT || !gEJIT->compileDriver() ||
+      !gEJIT->compileDriver()->representativeSharingActive()) return EJIT_ERR_NOT_ACTIVE;
+  const auto Status = gEJIT->sharedTaskPool()->instanceBorrowStatus(scope->dimType,
+      scope->instanceId, scope->generation, scope->version);
+  switch (Status) {
+  case EJitSharedTaskPool::BorrowScopeStatus::Complete: return EJIT_OK;
+  case EJitSharedTaskPool::BorrowScopeStatus::Pending: return EJIT_PENDING;
+  case EJitSharedTaskPool::BorrowScopeStatus::Invalid: return EJIT_ERR_INVALID_PARAM;
+  }
+  return EJIT_ERR_NOT_ACTIVE;
+}
+
+ejit_status_t ejit_representative_get_stats(ejit_representative_stats_t *out) {
+  return representativeGroupStats(0, out);
+}
+#ifdef EJIT_SRE_TASKPOOL_TESTING
+ejit_status_t ejit_representative_get_group_stats(uint32_t groupIndex,
+                                                  ejit_representative_stats_t *out) {
+  return representativeGroupStats(groupIndex, out);
+}
+#endif
 
 void ejit_print_registry(void) {
   if (!gEJIT) {

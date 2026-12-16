@@ -8,6 +8,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
+#include "llvm/ExecutionEngine/EJIT/EJitPreparedCode.h"
 #include "llvm/ExecutionEngine/EJIT/EJitStructFieldPass.h"
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
 #include "llvm/ExecutionEngine/EJIT/EJitValueProfile.h"
@@ -76,11 +77,22 @@ static bool periodConstSitesCorrespond(const EJitPeriodConstLoadSite &L,
 }
 #endif
 
+namespace {
+#ifdef EJIT_EXPERIMENTAL_PRESERVED_DIMS
+constexpr bool DefaultPreservedDimensions = true;
+#else
+constexpr bool DefaultPreservedDimensions = false;
+#endif
+} // namespace
+
 EJitOptimizer::EJitOptimizer(PeriodArrayRegistry &reg, TargetMachine *TM)
-    : registry_(reg) {
-  // The function-simplification pipeline queries more than the analyses
-  // referenced directly by EJIT. Register the full LLVM analysis set and
-  // wire its proxies before constructing the per-tier pass managers.
+    : EJitOptimizer(reg, DefaultPreservedDimensions, TM) {}
+
+EJitOptimizer::EJitOptimizer(PeriodArrayRegistry &reg, bool PreserveDimensions,
+                             TargetMachine *TM)
+    : registry_(reg), preserveDimensions_(PreserveDimensions) {
+  // Register the full LLVM analysis set and its proxies before constructing
+  // the per-tier pass managers.
   PassBuilder PB(TM);
   PB.registerFunctionAnalyses(FAM_);
   PB.registerLoopAnalyses(LAM_);
@@ -138,16 +150,17 @@ EJitOptimizer::EJitOptimizer(PeriodArrayRegistry &reg, TargetMachine *TM)
 }
 
 void EJitOptimizer::clearAnalyses() {
+  MAM_.clear();
+  CGAM_.clear();
   FAM_.clear();
   LAM_.clear();
-  CGAM_.clear();
-  MAM_.clear();
 }
 
 // Only cache the entry's resolved runtime views. The pass must rediscover
 // arguments, calls, globals and local witnesses in each new IR snapshot.
 static SmallVector<EJitBoundPointerView, kEJitMaxBoundPointers>
-resolveBoundViews(const Module &M, const SpecializationContext &ctx) {
+resolveBoundViews(const Module &M, const SpecializationContext &ctx,
+                  bool PreserveDimensions) {
   auto Views = ctx.boundPointers;
   if (Views.empty())
     return Views;
@@ -167,6 +180,9 @@ resolveBoundViews(const Module &M, const SpecializationContext &ctx) {
         Periods.try_emplace(Index->getZExtValue(), Period->getString());
     }
   for (auto &View : Views) {
+    if (PreserveDimensions &&
+        View.periodInstance != std::numeric_limits<uint32_t>::max())
+      continue;
     StringRef Period = Periods.lookup(View.argIndex);
     for (const auto &Dim : ctx.dimensions)
       if (Dim.periodName == Period) {
@@ -188,6 +204,10 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
     // including unmarked modules and rejected-boundary fallback paths.
     clearAnalyses();
   });
+  if (ctx.candidateCapture) {
+    EJitStructFieldPass::tagFrozenSites(M);
+    ctx.candidateCapture->frozen.captured = true;
+  }
   EJIT_DIAG_VERBOSE("pipeline begin func=%s key=0x%016lx opt=%d dims=%zu "
                     "tier=%d module=%s",
                     ctx.fnName.c_str(), ctx.cacheKey,
@@ -237,9 +257,9 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
   }
 #endif
 
-  // Phase 1 - specialize (common to all tiers): turn the period index and
-  // every period_const field into a compile-time constant.
-  const auto BoundViews = resolveBoundViews(M, ctx);
+  // Phase 1 is common to Gen/Use. In preserved mode, period values exist
+  // only in the load evaluator; the real arguments remain in executable IR.
+  const auto BoundViews = resolveBoundViews(M, ctx, preserveDimensions_);
   applyBoundPointerFacts(M, ctx);
   preReplacePeriodIndices(M, ctx);
   runInstCombine(M);
@@ -297,6 +317,14 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
     // Gen/Use prefix (identical to Tier-2) so the CFG - and thus the PGO
     // hash - matches. No mainFPM_: Tier-1 is temporary, lightly optimized.
     runLightOptPipeline(M);
+    if (ctx.candidateCapture)
+      ctx.candidateCapture->capturePrefix(M);
+    // Provenance has been copied out; do not carry diagnostics into PGO schema
+    // or emitted code. Canonical identity also strips it defensively.
+    for (Function &F : M)
+      for (BasicBlock &BB : F)
+        for (Instruction &I : BB)
+          I.setMetadata(FrozenSiteMD, nullptr);
     ModulePassManager GenMPM;
     GenMPM.addPass(PGOInstrumentationGen(PGOInstrumentationType::FDO));
     // Tier-1 machine code is SHARED and executed concurrently by multiple cores
@@ -322,13 +350,66 @@ void EJitOptimizer::runPipeline(Module &M, const SpecializationContext &ctx) {
     if (EnableValueProfile) {
       for (Function &F : M.functions())
         if (!F.isDeclaration())
-          runValueProfileOnFunction(F, FAM_, EJitValueProfileMode::Instrument,
-                                    [this](StringRef name, uint32_t count) {
-                                      recordScalarSiteCount(name, count);
-                                    });
+          runValueProfileOnFunction(
+              F, FAM_, EJitValueProfileMode::Instrument,
+              [this](StringRef name, uint32_t count) {
+                recordScalarSiteCount(name, count);
+              },
+              ctx.samplingSessionId);
     }
 #endif
     captureCounterGlobals(M);
+    // Complete the candidate only after extracting the schema produced by
+    // this exact prefix. This is still IR-only work; the caller can skip ORC
+    // emission when the result joins an existing representative group.
+    if (ctx.candidateCapture) {
+      std::vector<PgoFunctionSchema> Schema;
+      for (StringRef PgoName : lastCounterNames_) {
+        std::string ProfcName = ("__profc_" + PgoName).str();
+        std::string ProfdName = ("__profd_" + PgoName).str();
+        auto *Profc = M.getGlobalVariable(ProfcName, true);
+        auto *Profd = M.getGlobalVariable(ProfdName, true);
+        auto *Counters = Profc ? dyn_cast<ArrayType>(Profc->getValueType())
+                               : nullptr;
+        auto *Data = Profd
+                         ? dyn_cast_or_null<ConstantStruct>(
+                               Profd->getInitializer())
+                         : nullptr;
+        if (!Counters || !Data || Data->getNumOperands() < 8) {
+          Schema.clear();
+          break;
+        }
+        auto *NameHash = dyn_cast<ConstantInt>(Data->getOperand(0));
+        auto *FuncHash = dyn_cast<ConstantInt>(Data->getOperand(1));
+        auto *ValueSites = dyn_cast<Constant>(Data->getOperand(7));
+        auto *IcSites = ValueSites
+                            ? dyn_cast_or_null<ConstantInt>(
+                                  ValueSites->getAggregateElement(0u))
+                            : nullptr;
+        auto *MemSites = ValueSites
+                             ? dyn_cast_or_null<ConstantInt>(
+                                   ValueSites->getAggregateElement(1u))
+                             : nullptr;
+        if (!NameHash || !FuncHash || !IcSites || !MemSites) {
+          Schema.clear();
+          break;
+        }
+        PgoFunctionSchema S;
+        S.pgoName = PgoName.str();
+        S.funcHash = FuncHash->getZExtValue();
+        S.pgoNameHash = NameHash->getZExtValue();
+        S.numCounters = static_cast<uint32_t>(Counters->getNumElements());
+        S.numIcSites = static_cast<uint32_t>(IcSites->getZExtValue());
+        S.numMemSites = static_cast<uint32_t>(MemSites->getZExtValue());
+        for (const EJitVpFunctionInfo &Info : lastVpFunctions_)
+          if (Info.pgoHash == S.pgoNameHash) {
+            S.numScalarSites = Info.numScalarSites;
+            break;
+          }
+        Schema.push_back(std::move(S));
+      }
+      ctx.candidateCapture->complete(Schema);
+    }
     EJIT_DIAG_VERBOSE(
         "pipeline done (Tier-1) func=%s key=0x%016lx counters=%zu",
         ctx.fnName.c_str(), ctx.cacheKey, lastCounterNames_.size());
@@ -838,6 +919,8 @@ void EJitOptimizer::applyBoundPointerFacts(Module &M,
 
 void EJitOptimizer::preReplacePeriodIndices(Module &M,
                                             const SpecializationContext &ctx) {
+  if (preserveDimensions_)
+    return;
   LLVM_DEBUG(dbgs() << "ejit-optimizer: preReplacePeriodIndices, "
                     << ctx.dimensions.size() << " dim(s)\n");
   for (Function &F : M.functions()) {
@@ -921,6 +1004,10 @@ void EJitOptimizer::runStructFieldPass(
   for (const auto &Dim : ctx.dimensions)
     LocalPeriods.push_back({Dim.periodName, Dim.cellIdx});
   EJitStructFieldPass structField(registry_, BoundPointers, ctx.fnName, LocalPeriods);
+  if (ctx.candidateCapture)
+    structField.frozenCapture = &ctx.candidateCapture->frozen;
+  if (preserveDimensions_)
+    structField.setPreservedDimensions(ctx);
   structField.initFromModule(M);
   for (Function &F : M.functions())
     if (!F.isDeclaration()) {
@@ -930,6 +1017,8 @@ void EJitOptimizer::runStructFieldPass(
       PreservedAnalyses PA = structField.run(F, FAM_);
       FAM_.invalidate(F, PA);
     }
+  if (preserveDimensions_)
+    clearAnalyses();
 }
 
 FunctionPassManager &
