@@ -1,5 +1,8 @@
 # Selective Multi-Version Compilation
 
+See the [EJIT 字段折叠规格与验收](EJIT_FOLDING_SPEC.md) for per-mode field
+folding expectations, runtime-only accesses, and board checks.
+
 ## Purpose
 
 Let a selected set of entry functions specialize per dimension combination
@@ -22,8 +25,8 @@ UpdateTrp
 ```
 
 Listed entries compile one specialized version per dimension combination and
-never join representative groups; unlisted entries preserve runtime dimension
-arguments and attempt exact final-T2 hash sharing.
+never join representative groups. Unlisted entries inherit the initialization
+mode below; only representative mode attempts exact final-T2 sharing.
 
 Whitespace, blank lines and full-line comments are allowed. Duplicate names are
 harmless. C names normally match the source name; C++ names use their mangled

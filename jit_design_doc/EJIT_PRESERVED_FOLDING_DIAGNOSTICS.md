@@ -39,14 +39,16 @@ field without a cell/TRP lifecycle argument. The frontend encodes a static
 structure pointer as `ejit_group_indexed`, `static`, count zero. That encoding
 is also accepted with a matching named indexed registration of the pointer
 slot. It selects only pointee element zero; it does not authorize a true static
-array or a nonzero indexed count. Other periods still require their matching
-lifecycle dependency.
+array or a nonzero indexed count. Selecting a member generally requires its
+lifecycle dependency. See the [root and field contract](EJIT_PRESERVED_ROOT_CONTRACT.md)
+for common roots and the ordinary-compatible missing-period cases.
 
 A registered static pointer can supply an authorized field in its first
 pointee element. Its pointer layout, complete access range, alias restrictions
-and registration shape must still validate. An unmarked root pointer load stays
-live; pointee field-offset metadata does not authorize replacing the root. An
-explicitly marked pointer-slot load can itself fold, including to null, without
+and registration shape must still validate. Pointee field-offset metadata alone
+does not authorize replacing a root. A validated, directly registered stable
+pointer slot can fold even without a per-load marker. An explicitly authorized
+pointer-slot load can itself fold, including to null, without
 reading the pointee. Pointer results use actual dimension facts, not a free-dim
 representative index. Integers through 128 bits and native integral pointers
 are now supported alongside float/double. Unregistered roots and unsupported or
@@ -71,8 +73,12 @@ deployment where logger state is core-private.
 Example format:
 
 ```text
-preserved-fold-summary func=entry marked=10 folded=7 init=ok missing-or-invalid-pointer-layout=2 missing-lifecycle-dependency=1
+preserved-fold-summary func=entry marked=10 folded=7 stable_pointers=1 init=ok missing-or-invalid-pointer-layout=2 missing-lifecycle-dependency=1
 ```
+
+Count `stable_pointers` separately from field folds. Baseline and T2 can also
+report `preserved-root-finalize` after the last field pass. See the
+[folding specification and board checks](EJIT_FOLDING_SPEC.md) for examples.
 
 Each summary describes one function in one invocation of the field pass, not
 the whole final pipeline. A later pass may remove a retained load through DCE.
