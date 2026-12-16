@@ -1030,6 +1030,7 @@ bool EJitSharedTaskPool::setInstanceEnabled(uint32_t dimType,
   // activating the same instance at startup stall the JIT permanently.
   if (flipped) {
     state_->version[dimType][instanceId].fetchAdd(1);
+    state_->periodWindowEpoch.fetchAdd(1);
     cancelAttemptsForInstance(dimType, instanceId);
   }
   return flipped;
@@ -1058,6 +1059,8 @@ uint32_t EJitSharedTaskPool::setAllInstancesEnabled(uint32_t dimType,
   }
   // ONE epoch bump and ONE drain: both are global, so doing them per instance
   // was pure amplification.
+  if (flippedCount)
+    state_->periodWindowEpoch.fetchAdd(1);
   state_->dispatchEpoch.fetchAdd(1);
   icacheDrainAll();
   return flippedCount;
@@ -4280,8 +4283,10 @@ void initSharedStorage(EJitSharedTaskPoolState *st, uint32_t mode,
   for (uint32_t i = 0; i < kEJitSharedMaxConcurrentProfiles; ++i) {
     st->pgoActiveFunctions[i].storeRelaxed(0);
     st->pgoActiveAttemptTokens[i].storeRelaxed(0);
-    st->reservedPgoProgress[i].storeRelaxed(0);
   }
+  st->periodWindowEpoch.storeRelaxed(0);
+  for (auto &Word : st->reservedPgoProgress)
+    Word.storeRelaxed(0);
   st->pgoCompletedFunctions.storeRelaxed(0);
   st->pgoDeferredMisses.storeRelaxed(0);
   st->pgoSampleInterval.storeRelaxed(pgoSampleInterval);

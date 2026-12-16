@@ -29,6 +29,8 @@ namespace orc {
 class LLJIT;
 }
 namespace ejit {
+struct EJitCompileRequest;
+struct EJitSharedTaskPoolState;
 struct SpecializationContext;
 
 /// All effective bindings, including backend-synthesized libcalls. The caller
@@ -184,7 +186,8 @@ private:
 struct EJitPreparedCodeLimits {
   uint64_t maxModuleBytes = 1024 * 1024;
   uint64_t maxDefinedDataBytes = 1024 * 1024;
-  uint64_t maxIdentityBytes = 16 * 1024 * 1024;
+  // Input bound for ONE identity, not a cumulative directory budget.
+  uint64_t maxIdentityBytes = 48 * 1024 * 1024;
   uint32_t maxCodeObjects = 4096;
   uint32_t maxIRNodes = 262144;
 };
@@ -238,9 +241,8 @@ private:
   EJitFinalCodeIdentity identity_;
 };
 
-/// Experimental owner-only backend boundary. NOT wired to runtime requests,
-/// PGO admission, cache publication or wrapper filling yet. Those must use the
-/// logical-request/profile/borrow protocol before enabling product sharing.
+/// Owner-only backend boundary. Logical admission, PGO, publication and
+/// wrapper filling remain the responsibility of the driver and shared pool.
 ///
 /// LLJIT must outlive this object and all users of its code. Successful
 /// physical JITDylibs remain owned by LLJIT until shutdown, never by a logical
@@ -254,9 +256,9 @@ public:
     bool reused = false;
   };
   struct Stats {
-    uint64_t codeObjects = 0;
+    uint64_t codeObjects = 0; // lifetime: LLJIT retains the physical code
     uint64_t reused = 0;
-    uint64_t identityBytes = 0;
+    uint64_t identityBytes = 0; // live comparison material only
     uint64_t failed = 0;
     uint64_t capacityRejected = 0;
   };
@@ -275,7 +277,17 @@ public:
   /// On SRE it may still be RW/NX. The existing codeReady/flush/range and peer
   /// preparation path must succeed before any logical cache/icache publication.
   Expected<LinkedCode> link(std::unique_ptr<EJitPreparedCode> Prepared,
-                            const SpecializationContext *HashCtx = nullptr);
+                            const SpecializationContext *HashCtx = nullptr,
+                            const EJitCompileRequest *Window = nullptr);
+  /// Owner only. Direct group hits bypass link() and must attach their
+  /// own window too. Unscoped links remain comparable until shutdown.
+  Error retainWindow(uint64_t CodeId, const EJitCompileRequest &Window);
+  /// Forget only comparison material, never published code or sample state.
+  void retireStaleWindows(const EJitSharedTaskPoolState &State);
+  bool hasLinkedIdentity(uint64_t CodeId) const;
+#ifdef EJIT_SRE_TASKPOOL_TESTING
+  void failNextWindowAllocationForTest() { FailNextWindowAllocation = true; }
+#endif
   /// Owner-only diagnostic after a settled reuse decision. No object is
   /// emitted.
   void recordVersionReuse(EJitPreparedCode &Prepared,
@@ -299,6 +311,7 @@ public:
                         uint32_t ExcerptBytes = 0) const;
 
 private:
+  bool FailNextWindowAllocation = false;
   struct Impl;
   std::unique_ptr<Impl> P;
 };

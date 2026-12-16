@@ -728,8 +728,10 @@ struct alignas(kEJitSharedCacheLine) EJitSharedTaskPoolState {
   EJitAtomicU32 pgoActiveFunctionCount;
   EJitAtomicU32 pgoActiveFunctions[kEJitSharedMaxConcurrentProfiles];
   EJitAtomicU64 pgoActiveAttemptTokens[kEJitSharedMaxConcurrentProfiles];
-  /// Reserved v18 storage. Progress is read from live T1 hit counts on demand.
-  EJitAtomicU32 reservedPgoProgress[kEJitSharedMaxConcurrentProfiles];
+  /// One formerly reserved word. Changes only after a real period transition,
+  /// not on every code publication like dispatchEpoch.
+  EJitAtomicU32 periodWindowEpoch;
+  EJitAtomicU32 reservedPgoProgress[kEJitSharedMaxConcurrentProfiles - 1];
   EJitAtomicU64 pgoCompletedFunctions;
   EJitAtomicU64 pgoDeferredMisses;
   EJitAtomicU32 pgoSampleInterval; ///< Shared across producers, 1 = dense.

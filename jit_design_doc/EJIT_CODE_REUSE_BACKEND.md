@@ -60,15 +60,19 @@ The emitter is serialized by one compile owner. Its nonzero owner epoch must be
 unique within its LLJIT; physical IDs are monotonic within that epoch. Physical
 JITDylibs are not keyed or destroyed by a logical cell's cache key. Successful
 code stays owned by LLJIT until shutdown, including after the directory object
-is destroyed. LLJIT must outlive all callers of the code. No logical reference
-count, publication waiter or reclaim policy is implemented here.
+is destroyed. LLJIT must outlive all callers of the code. Window tracking
+controls only the lifetime of exact comparison data. It does not change
+the code allocator, add execution-time reference counts or reclaim code.
 
-Default experimental limits are 128 physical objects, 16 MiB total retained
-identity material, 1 MiB canonical IR per module, 1 MiB defined constant data
+Default experimental limits are 4096 lifetime physical objects, 48 MiB input
+per identity, 1 MiB canonical IR per module, 1 MiB defined constant data
 per module, and 262144 function/block/instruction/global nodes. These are not
 yet product CMake settings. They limit this component, not complete LLVM peak
 memory, profile bundles, requests, retries or code-pool reservations. The
 remaining PR230 resource budgets must be enforced by their own owners.
+Live final identities have no cumulative byte cap. The owner releases the
+canonical IR and bindings after the last participating window becomes stale.
+An unscoped backend-only link is retained until emitter teardown.
 
 Creation/emission failures are recoverable LLVM errors. Unsupported sharing
 uses `operation_not_supported`; exhausted identity/data/code budgets use

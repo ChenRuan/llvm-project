@@ -348,6 +348,7 @@ private:
   EJitAtomicU32 failMemberT2_{0};
 #endif
   static bool representativeMaintenanceThunk(void *Ctx);
+  uint32_t lastPeriodWindowEpoch_ = 0; // compile owner only
   bool serviceRepresentativeTimeouts();
   bool serviceRepresentativeWaiters();
   void completeCandidateBorrow(uint64_t LogicalKey, const EJitCompileRequest *Request = nullptr);
