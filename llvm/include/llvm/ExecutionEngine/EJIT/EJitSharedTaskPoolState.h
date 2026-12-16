@@ -70,7 +70,7 @@
 #define EJIT_SRE_SHARED_DUMP_NAME_BYTES 128u
 #endif
 #ifndef EJIT_SRE_REQUEST_ATTEMPT_CAPACITY
-#define EJIT_SRE_REQUEST_ATTEMPT_CAPACITY 256u
+#define EJIT_SRE_REQUEST_ATTEMPT_CAPACITY 8192u
 #endif
 #ifndef EJIT_SRE_REQUEST_HISTORY_CAPACITY
 #define EJIT_SRE_REQUEST_HISTORY_CAPACITY 64u
@@ -200,6 +200,8 @@ enum EJitRequestAttemptFlag : uint32_t {
   EJitAttemptCancelRequested = 1u << 5,
   EJitAttemptWaitingProfile = 1u << 6,
   EJitAttemptHoldsAdmission = 1u << 7,
+  EJitAttemptRepresentativeT1 = 1u << 8,
+  EJitAttemptWaitingAdmission = 1u << 9,
 };
 
 enum class EJitRequestAttemptReason : uint32_t {
@@ -227,6 +229,8 @@ struct EJitSharedRequestAttempt {
   uint32_t versions[kEJitSharedMaxDims];
   uint32_t boundCount;
   EJitBoundPtrDescriptor boundPointers[kEJitMaxBoundPointers];
+  uint32_t nextForFunction; ///< attemptLock; slot index + 1, zero ends chain
+  uintptr_t fallbackPtr;
 };
 
 /// Bounded diagnostic tombstone. It never occupies a live-attempt slot.
@@ -400,6 +404,10 @@ struct EJitSharedCacheSlot {
   /// that has not been reused after publish. The ABI field is always present;
   /// it is meaningful only when EJIT_STATS_ENABLE updates it.
   EJitAtomicU8 postPublishSeen;
+  /// Set only if this exact Tier-1 attempt bound a representative session.
+  /// Independent attempts still observe their own quota, but do not need
+  /// a reply from the representative owner.
+  EJitAtomicU8 representativeT1;
 
   /// Observed real Tier-1 dispatch boundary (v21, experimental sharing
   /// contract). These fields belong to the exact attempt that published this
@@ -740,6 +748,17 @@ struct alignas(kEJitSharedCacheLine) EJitSharedTaskPoolState {
   alignas(kEJitSharedCacheLine) EJitAtomicU32 requestAttemptsEnabled;
   EJitAtomicU32 attemptLock;
   EJitAtomicU32 attemptLiveCount;
+  EJitAtomicU32 attemptHighWater;
+  EJitAtomicU32 attemptFreeCursor;
+  EJitAtomicU64 attemptRejectedFull;
+  EJitAtomicU64 attemptRejectedBusy;
+  EJitAtomicU64 attemptRejectedStale;
+  EJitAtomicU64 attemptRejectedToken;
+  EJitAtomicU64 attemptResumed;
+  EJitAtomicU64 attemptCoalesced;
+  EJitAtomicU64 admissionResumed;
+  EJitAtomicU32 admissionWaiting;
+  uint32_t attemptFunctionHeads[kEJitSharedMaxFuncIndex]; ///< attemptLock
   EJitAtomicU32 attemptHistoryWrite;
   EJitAtomicU32 attemptHistoryCount;
   /// Monotonic and deliberately preserved across owner re-initialization.

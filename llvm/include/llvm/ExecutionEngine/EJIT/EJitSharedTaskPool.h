@@ -64,6 +64,11 @@ struct EJitSharedDiagnostics {
   uint32_t queueDepth;      ///< approximate in-ring requests
   uint32_t pendingCount;    ///< in-flight dedup slots
   uint32_t cacheReadyCount; ///< Ready cache slots
+  uint32_t attemptLiveCount, attemptCapacity, attemptHighWater;
+  uint64_t attemptRejectedFull, attemptRejectedBusy, attemptRejectedStale;
+  uint64_t attemptRejectedToken, attemptResumed;
+  uint32_t admissionWaiting;
+  uint64_t attemptCoalesced, admissionResumed;
   uint64_t cacheHits;
   uint64_t asyncEnqueues;
   uint64_t asyncCompiles;
@@ -82,6 +87,8 @@ struct EJitSharedDiagnostics {
   uint64_t tier1Compiles;
   uint64_t tier2Compiles;
   uint64_t profileMergeFails;
+  uint32_t ownerPgoReady;
+  uint64_t ownerPgoServiced;
 };
 
 //===----------------------------------------------------------------------===//
@@ -347,6 +354,7 @@ public:
     /// private Tier-1. No sampling admission is granted.
     WakeTier2,
     Classify, ///< worker prefix/schema work, without sampling admission.
+    Independent, ///< ordinary PGO admission, with no candidate waiter lease.
   };
   using SamplingAdmissionCallback = SamplingAdmission (*)(
       void *ctx, uint32_t funcIndex, const EJitDimPair *dims, uint32_t numDims,
@@ -379,12 +387,7 @@ public:
     representativeWakeFn_ = fn;
     representativeWakeCtx_ = ctx;
   }
-  /// Fired from the ONE committed-return point (classifyHit) for a REAL granted
-  /// Tier-1 dispatch, after the admission CAS/freeze and before the pointer is
-  /// handed back. This is the production bookkeeping hook for a representative
-  /// group quota: a denied or abandoned lookup never reaches it, so a group can
-  /// never count a dispatch it did not grant. Unset by default (legacy pools do
-  /// no extra work per dispatch).
+  /// A snapshot of the committed Tier-1 quota for an exact published attempt.
   struct DispatchObservation {
     uint32_t funcIndex = 0;
     /// Exact publish identity the dispatch was attributed to.
@@ -413,9 +416,14 @@ public:
     dispatchObserverFn_ = fn;
     dispatchObserverCtx_ = ctx;
   }
-  /// Peer-side representative callbacks use fixed-layout owner mailboxes.
-  /// The elected worker executes owner-private callbacks and returns only POD
-  /// decisions/observations to the requester.
+  /// Owner compile path only: carry a successful session binding to publish.
+  bool markRequestAttemptRepresentativeT1(const EJitCompileRequest &Req);
+  enum class DispatchSnapshot : uint8_t { Missing, Busy, Observed };
+  DispatchSnapshot readRepresentativeDispatch(const EJitCompileRequest &Req,
+                                              DispatchObservation &Out);
+  void enqueueObservedRepresentativeTier2(const DispatchObservation &Obs);
+  /// Legacy explicit callback transport. Normal representative admission and
+  /// sampling use the asynchronous queue and shared slot, not these replies.
   bool requestRepresentativeCandidate(const EJitCompileRequest &req,
                                        bool &classified);
   SamplingAdmission requestRepresentativeAdmission(
@@ -914,6 +922,7 @@ public:
 
 #ifdef EJIT_SRE_TASKPOOL_TESTING
   void failNextTier2QueuePushForTest() { failTier2QueuePush_.storeRelease(1); }
+  void failNextOwnerPgoQueueForTest() { failOwnerPgoPush_.storeRelease(1); }
   void setPgoAdmissionTestHook(TestHookFn fn, void *ctx) {
     pgoAdmissionTestHook_ = fn;
     pgoAdmissionTestHookCtx_ = ctx;
@@ -1056,7 +1065,8 @@ public:
   /// carried by real queue entries; no separate test-only state machine exists.
   bool cancelRequestAttempt(
       uint64_t token,
-      EJitRequestAttemptReason reason = EJitRequestAttemptReason::Cancelled);
+      EJitRequestAttemptReason reason = EJitRequestAttemptReason::Cancelled,
+      uint64_t expectedDispatchCount = UINT64_MAX);
   /// If busy is supplied, try the attempt lock once and set it on contention.
   /// Observation callbacks must use this nonblocking form.
   bool requestAttemptStatus(uint64_t token, RequestAttemptSnapshot &out,
@@ -1065,6 +1075,10 @@ public:
   bool completeRequestBorrow(uint64_t token);
   /// Keep only the source borrow after successful no-code prefix classification.
   void finishCandidateClassification(uint64_t token);
+  /// Owner-only: reuse a retained member's borrow for its final Tier-2 read.
+  /// InvalidParam means the original lease is gone; normal admission may retry.
+  EJitCompileOrGetStatus
+  resumeRepresentativeWaiter(const EJitCompileRequest &retained);
   enum class BorrowScopeStatus { Invalid, Pending, Complete };
   BorrowScopeStatus instanceBorrowStatus(uint32_t dimType, uint32_t instanceId,
                                          uint32_t generation, uint32_t version) const;
@@ -1270,6 +1284,22 @@ public:
 
   //--- diagnostics ------------------------------------------------------------
   void getDiagnostics(EJitSharedDiagnostics &out) const;
+
+  struct PgoProgress {
+    bool active = false;
+    bool busy = false;
+    bool liveAttempt = false;
+    bool hasTier1 = false;
+    uint32_t funcIndex = 0;
+    uint32_t flags = 0;
+    uint32_t readers = 0;
+    uint64_t attemptToken = 0;
+    uint64_t functionClaim = 0;
+    uint64_t samples = 0;
+    uint64_t limit = 0;
+  };
+  // Bounded, nonblocking snapshot of one sampling admission; no shared ABI.
+  PgoProgress getPgoProgress(uint32_t admissionIndex) const;
   uint32_t sharedInitState() const;
   /// In-flight dedup count (used by the taskpool C ABI pending_count).
   uint32_t pendingCount() const;
@@ -1349,6 +1379,7 @@ private:
     uint32_t bucketIndex = 0;
     bool hasReadToken = false;
     bool readyButNotShareable = false;
+    bool lookupContended = false;
     /// The instrumented Tier-1 has collected its configured number of root
     /// samples and Tier-2 is queued/compiling. Keep the Tier-1 allocation and
     /// counters alive for profile synthesis, but route calls back to AOT until
@@ -1384,6 +1415,7 @@ private:
     /// attribute a dispatch when the slot no longer carries it (NO_RECLAIM can
     /// legally republish between the resolve and the commit).
     bool t1Observation = false;
+    bool representativeT1 = false;
     uint64_t t1SlotAttemptToken = 0;
     uint32_t t1SlotGeneration = 0;
     /// Captured from the slot while the bucket snapshot was valid: the frozen
@@ -1447,7 +1479,7 @@ private:
   void
   enqueueTier2FromLookup(const SharedLookup &lookup,
                          const EJitBoundPtrDescriptor *boundPointers = nullptr,
-                         uint32_t boundCount = 0);
+                         uint32_t boundCount = 0, bool OwnerPriority = false);
   /// Cold non-owner first-touch execute-permission preparation for a matched
   /// slot, with the bucket read lock HELD on entry (this function releases it).
   /// Snapshots the slot, drops the lock for the per-core platform seal, then
@@ -1489,7 +1521,7 @@ private:
   /// the diagnostic progress quarter. Never fabricates a count for a rejected
   /// lookup: only the committed-return path calls this.
   ///
-  /// Exclusion: the identity re-check, the CAS, the owner reply and the freeze
+  /// Exclusion: the identity re-check, the CAS, the token pin and the freeze
   /// run as one critical section against cachePublish()/cancelRequestAttempt().
   /// Both token and NO_RECLAIM builds use the separate leaf bucket
   /// observationLock (ABI v24); the token build also holds its read token, while
@@ -1604,6 +1636,7 @@ private:
   // queue/dedup helpers
   EJitCompileOrGetStatus enqueueRepresentativeWake(EJitCompileRequest &req);
   bool queuePush(const EJitCompileRequest &req);
+  bool queueOwnerPgo(const EJitCompileRequest &req);
   bool queuePop(EJitCompileRequest &out);
   /// Claim the in-flight slot for \p funcIndex with \p claim: CAS 0->claim.
   /// The claim is the exact attempt token when request attempts are enabled,
@@ -1630,7 +1663,11 @@ private:
   void cancelRepresentativeCommands();
 
   uint64_t beginRequestAttempt(const EJitCompileRequest &req,
-                               bool samplingPending);
+                               bool samplingPending,
+                               bool enqueuePeerCandidate = false,
+                               bool *coalesced = nullptr);
+  bool parkRequestAdmission(uint64_t token);
+  bool serviceDeferredAdmission();
   bool markRequestAttemptQueued(uint64_t token);
   bool beginRequestAttemptCompile(uint64_t token);
   void endRequestAttemptCompile(uint64_t token, bool finalRead);
@@ -1721,6 +1758,7 @@ private:
   // layout across LLVMEJIT and test translation units. The test-only APIs and
   // behavior remain guarded by EJIT_SRE_TASKPOOL_TESTING.
   EJitAtomicU32 failTier2QueuePush_{0};
+  EJitAtomicU32 failOwnerPgoPush_{0};
   TestHookFn pgoAdmissionTestHook_ = nullptr;
   void *pgoAdmissionTestHookCtx_ = nullptr;
   TestHookFn representativeReleasePauseHook_ = nullptr;
@@ -1749,9 +1787,17 @@ private:
   };
   std::vector<PendingBatchCompile> pendingBatchCompiles_;
   std::vector<PendingPublish> pendingPublishes_;
-  /// Armed when Tier-2 links into the near RW/NX pool. Consumed only after the
-  /// owner worker observes the shared compile queue empty.
+  // Only the worker accesses requests here. Every item owns one of the at
+  // most 16 sampling admissions, so priority work cannot grow with members.
+  std::vector<EJitCompileRequest> ownerPgoReady_;
+  EJitAtomicU32 ownerPgoReadyCount_{0};
+  EJitAtomicU64 ownerPgoServiced_{0};
+  /// Representative T2 publishes before members; legacy PGO drains only the
+  /// queue prefix present at link time, not an indefinitely growing queue.
   bool autoTier2PublishPending_ = false;
+  uint32_t autoTier2PublishRetryDelay_ = 0;
+  uint32_t autoTier2PublishBoundary_ = 0;
+  uint32_t admissionScanCursor_ = 0;
   // Inline-cache safety gate: true while the cache is safe to use (no releaser
   // wired - the production default). v2 does no HP-scan retire, so a wired
   // releaser (code may be freed) + the cache = UAF; the gate then auto-disables

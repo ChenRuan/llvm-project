@@ -84,7 +84,9 @@ public:
       candidateGate_.storeRelease(0);
     return candidateGate_.loadAcquire();
   }
-  void failNextRepresentativeTier2ForTest() { failRepresentativeT2_.storeRelease(1); }
+  void failNextRepresentativeTier2ForTest(uint32_t Stage = 1) {
+    failRepresentativeT2_.storeRelease(Stage);
+  }
   void setRepresentativeTimeoutForTest(uint64_t Ticks, uint32_t MaxReelections) {
     repMaxReelections_.storeRelease(MaxReelections);
     repTimeoutTicks_.storeRelease(Ticks);
@@ -144,6 +146,9 @@ public:
   EJitModuleLoader &getLoader() { return loader_; }
   const Config &getConfig() { return config_; }
   EJitOrcEngine *getJitEngine() { return jitEngine_.get(); }
+  /// Best-effort counters mirrored at completed worker steps. Does not borrow
+  /// the engine, which may be destroyed during an owner handoff.
+  EJitPipelineStats pipelineStats() const;
 
   void setJitEngine(std::unique_ptr<EJitOrcEngine> engine);
 
@@ -185,6 +190,11 @@ private:
   EJitModuleLoader &loader_;
 
   std::unique_ptr<EJitOrcEngine> jitEngine_;
+  EJitAtomicU64 candidatePipelines_{0};
+  EJitAtomicU64 finalPipelines_{0};
+  EJitAtomicU64 ordinaryPipelines_{0};
+  EJitAtomicU64 independentPreparedLoads_{0};
+  void capturePipelineStats();
   /// Durable record of every user symbol, replayed into whichever engine this
   /// driver ends up building (see ensureJitEngine).
   std::vector<std::pair<std::string, void *>> userSymbols_;
@@ -213,9 +223,7 @@ private:
   samplingAdmissionThunk(void *ctx, uint32_t funcIndex,
                          const EJitDimPair *dims, uint32_t numDims,
                          uint32_t boundCount, uint64_t attemptToken);
-  /// Pool hook: ONE real granted Tier-1 dispatch. Routes the exact publish
-  /// identity into the group registry so the group quota is owned by the real
-  /// runtime dispatch, never by a test-side call.
+  /// Owner-only reconciliation of the exact published Tier-1 high-water mark.
   static bool dispatchObserverThunk(
       void *ctx, const EJitSharedTaskPool::DispatchObservation &Obs);
   /// Pool hook: build the Tier-2 request of a represented member that owns no
@@ -251,7 +259,8 @@ private:
                            const SpecializationContext &Ctx,
                            const EJitGroupHandle &G,
                            const EJitRepresentativeSession &RepSession,
-                           bool HaveRepSession);
+                           bool HaveRepSession,
+                           orc::ThreadSafeModule &IndependentModule);
   /// The pool's admission decision for a request of this identity: Grant (own
   /// the ordinary sampling admission - the representative or a non-grouped
   /// identity), Deny (a represented member with no published bundle: stay on
@@ -353,8 +362,10 @@ private:
     uint64_t requestAttemptToken = 0;
     uint32_t requestGeneration = 0;
     uint64_t logicalKey = 0;
+    uint64_t candidateGroupKey = 0;
     uint64_t lastProgressAt = 0;
     EJitCompileRequest requestIdentity{};
+    bool tier2Published = false;
   };
   std::vector<RepTier1Binding> repTier1Bindings_;
   /// Every waiter token this driver registered, so a coalesced/retried request
@@ -376,7 +387,6 @@ private:
     bool finalReadPending = true;
     bool finalFailed = false;
     uint32_t finalFailures = 0;
-    uint64_t finalReadyAt = 0;
     CandidateAdmissionRoute route = CandidateAdmissionRoute::Group;
     bool needsReclassification = false;
     EJitRepresentativeDiagOutcome outcome = EJitRepresentativeDiagOutcome::Pending;
@@ -384,6 +394,8 @@ private:
   };
   std::unique_ptr<EJitCandidateDirectory> candidateDirectory_;
   std::unordered_map<uint64_t, CandidateBinding> candidateBindings_;
+  uint64_t representativeWaiterCursor_ = 0;
+  bool representativePublishedLocked(const EJitGroupHandle &Group) const;
 #ifdef EJIT_SRE_TASKPOOL_TESTING
   EJitAtomicU64 candidateBudgetDefers_{0};
 #endif

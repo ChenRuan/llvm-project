@@ -3,17 +3,18 @@
 #include "llvm/ExecutionEngine/EJIT/EJitCompileDriver.h"
 #include "EJitCodePoolCounters.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ExecutionEngine/EJIT/EJitAtomic.h"
 #include "llvm/ExecutionEngine/EJIT/EJitCommon.h"
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
-#include <cassert>
 #include "llvm/ExecutionEngine/EJIT/EJitOptimizer.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOrcEngine.h"
 #include "llvm/ExecutionEngine/EJIT/EJitProfileMerge.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRepresentativeGroup.h"
-#include "llvm/ExecutionEngine/EJIT/EJitRuntime.h"
 #include "llvm/ExecutionEngine/EJIT/EJitReuseDiagnostics.h"
+#include "llvm/ExecutionEngine/EJIT/EJitRuntime.h"
+#include <cassert>
 #ifdef EJIT_SRE_CODE_POOL
 #include "llvm/ExecutionEngine/EJIT/EJitSrePlatform.h"
 #endif
@@ -44,6 +45,34 @@ using namespace llvm;
 using namespace llvm::ejit;
 
 namespace {
+Error applyRequestBoundPointers(const EJitCompileRequest *Request,
+                                ArrayRef<uint32_t> BoundFormals,
+                                SpecializationContext &Ctx) {
+  if (!Request || !Request->boundCount)
+    return Error::success();
+  if (!validateBoundPtrDescriptors(Request->boundPointers, Request->boundCount))
+    return make_error<StringError>("invalid bound-pointer descriptors",
+                                    inconvertibleErrorCode());
+  for (uint32_t I = 0; I < Request->boundCount; ++I) {
+    const auto &B = Request->boundPointers[I];
+    // Avoid libc++ range searches that can introduce wmemchr on SRE.
+    bool Matched = false;
+    for (uint32_t Arg : BoundFormals)
+      if (Arg == B.argIndex) {
+        Matched = true;
+        break;
+      }
+    if (!Matched)
+      return make_error<StringError>(
+          "bound argIndex=" + std::to_string(B.argIndex) +
+              " has no matching EJIT_BOUND_PTR pointer formal",
+          inconvertibleErrorCode());
+    Ctx.boundPointers.push_back(
+        {static_cast<const uint8_t *>(B.rawPtr), B.size, B.argIndex});
+  }
+  return Error::success();
+}
+
 EJitReuseDiagnostic makeReuseDiagnostic(
     const EJitCompileRequest &Req, StringRef Entry, StringRef Stage,
     StringRef Reason, StringRef Action, uint64_t Group, uint64_t GroupGeneration) {
@@ -67,9 +96,10 @@ EJitReuseDiagnostic makeReuseDiagnostic(
 }
 void logReuseFailure(const EJitCompileRequest &Req, StringRef Entry,
                      StringRef Reason, StringRef Detail, uint64_t Group,
-                     uint64_t GroupGeneration) {
-  auto R = makeReuseDiagnostic(Req, Entry, "FINAL", Reason, "ORDINARY_ROUTE",
-                               Group, GroupGeneration);
+                     uint64_t GroupGeneration,
+                     StringRef Action = "ORDINARY_ROUTE") {
+  auto R = makeReuseDiagnostic(Req, Entry, "FINAL", Reason, Action, Group,
+                               GroupGeneration);
   if (!R.level) return;
   R.truncated |= EJitReuseDiagnosticStore::copyText(R.detail, Detail);
   if (R.level >= 2) {
@@ -744,11 +774,13 @@ void EJitCompileDriver::retireDriverGenerationMetadataLocked(
       ++It;
       continue;
     }
-    if (WasPending && It->first != RetiredRepresentativeLogicalKey) {
+    // Ending a bound borrow forbids maintenance from reacquiring its raw
+    // address. A fresh business request must supply the next descriptor.
+    if (WasPending && !It->second.request.boundCount &&
+        It->first != RetiredRepresentativeLogicalKey) {
       It->second.needsReclassification = true;
       It->second.finalFailed = false;
       It->second.finalFailures = 0;
-      It->second.finalReadyAt = 0;
       ++It;
       continue;
     }
@@ -815,6 +847,14 @@ bool EJitCompileDriver::classifyRepresentativeRequest(const EJitCompileRequest &
     for (unsigned J = 0; J < Req.numDims; ++J)
       if (Meta.dimTypes[I] == Req.dims[J].dimType)
         Ctx.dimensions.push_back({Meta.periodNames[I], static_cast<uint8_t>(Req.dims[J].instanceId)});
+  if (auto Err = applyRequestBoundPointers(&Req, Meta.boundPointerArgIndices, Ctx)) {
+    const std::string Reason = toString(std::move(Err));
+    EJIT_DIAG("ejit_diag stage=CANDIDATE outcome=FAILURE reason=INVALID_INPUT "
+              "func=%u attempt=%llu detail=%s", F,
+              static_cast<unsigned long long>(Req.attemptToken),
+              Reason.c_str());
+    return false;
+  }
   EJitCodeIdentityScope Scope;
   Scope.source = SHA256::hash(ArrayRef<uint8_t>(
       reinterpret_cast<const uint8_t *>(BC->data()), BC->size()));
@@ -825,8 +865,9 @@ bool EJitCompileDriver::classifyRepresentativeRequest(const EJitCompileRequest &
   // effective bindings referenced by the module. Registration count is not an
   // identity component: unrelated symbols must not split a candidate group.
   Scope.bindingGeneration = 1;
-  // Bound-pointer identity needs descriptor-aware admission. Until that path
-  // is classified exactly, keep those requests on independent compilation.
+  // Bound descriptors drive the same authorized folding as final compilation.
+  // Their raw addresses are not a separate veto: remaining pointer identity
+  // and specialized values are compared through canonical IR and bindings.
   uint64_t Group = UINT64_MAX;
   bool ExistingCandidate = false;
   uint64_t CandidatePeerGroup = 0;
@@ -838,34 +879,26 @@ bool EJitCompileDriver::classifyRepresentativeRequest(const EJitCompileRequest &
   std::string CandidateDetail;
   bool CandidateEvent = false;
   CandidateAdmissionRoute Route = CandidateAdmissionRoute::Group;
-  if (Req.boundCount == 0 && Meta.boundPointerArgIndices.empty()) {
-    auto Candidate = jitEngine_->classifyCandidate(*BC, Ctx, *candidateDirectory_, Scope);
-    if (Candidate) {
-      Group = Candidate->groupId;
-      ExistingCandidate = Candidate->existing;
-      CandidatePeerGroup = Candidate->relatedGroupId;
-      CandidateDifference = std::move(Candidate->diagnostic);
-    } else {
-      CandidateDetail = toString(Candidate.takeError());
-      CandidateReason = diagReasonForCandidateError(CandidateDetail);
-      CandidateOutcome = diagOutcomeForCandidateError(CandidateReason);
-      CandidateEvent = true;
-      Route = CandidateOutcome == EJitRepresentativeDiagOutcome::Independent
-                  ? CandidateAdmissionRoute::Independent
-                  : CandidateAdmissionRoute::AotFallback;
-#ifdef EJIT_SRE_TASKPOOL_TESTING
-      if (CandidateOutcome == EJitRepresentativeDiagOutcome::Deferred)
-        candidateBudgetDefers_.fetchAdd(1);
-#endif
-    }
+  auto Candidate =
+      jitEngine_->classifyCandidate(*BC, Ctx, *candidateDirectory_, Scope);
+  capturePipelineStats();
+  if (Candidate) {
+    Group = Candidate->groupId;
+    ExistingCandidate = Candidate->existing;
+    CandidatePeerGroup = Candidate->relatedGroupId;
+    CandidateDifference = std::move(Candidate->diagnostic);
   } else {
-    // Bound-pointer requests remain on the conservative independent route;
-    // this is an intentional policy result, not a classifier failure.
-    CandidateReason = EJitRepresentativeDiagReason::Binding;
-    CandidateOutcome = EJitRepresentativeDiagOutcome::Independent;
-    CandidateDetail = "bound-pointer identity uses independent fallback";
+    CandidateDetail = toString(Candidate.takeError());
+    CandidateReason = diagReasonForCandidateError(CandidateDetail);
+    CandidateOutcome = diagOutcomeForCandidateError(CandidateReason);
     CandidateEvent = true;
-    Route = CandidateAdmissionRoute::Independent;
+    Route = CandidateOutcome == EJitRepresentativeDiagOutcome::Independent
+                ? CandidateAdmissionRoute::Independent
+                : CandidateAdmissionRoute::AotFallback;
+#ifdef EJIT_SRE_TASKPOOL_TESTING
+    if (CandidateOutcome == EJitRepresentativeDiagOutcome::Deferred)
+      candidateBudgetDefers_.fetchAdd(1);
+#endif
   }
   uint64_t SupersededBorrow = 0;
   lockRepGroups();
@@ -895,11 +928,14 @@ bool EJitCompileDriver::classifyRepresentativeRequest(const EJitCompileRequest &
         (Route == CandidateAdmissionRoute::Group && Group != UINT64_MAX &&
          !repFailedGroups_[Group]);
     candidateBindings_[LogicalKey] =
-        CandidateBinding{Group, Req, NeedsFinalRead, false, 0, 0, Route};
+        CandidateBinding{Group, Req, NeedsFinalRead, false, 0, Route};
     candidateBindings_[LogicalKey].outcome = CandidateOutcome;
     candidateBindings_[LogicalKey].reason = CandidateReason;
   }
-  const bool KeepBorrow = Current && candidateBindings_[LogicalKey].finalReadPending;
+  const bool KeepBorrow =
+      Current && (candidateBindings_[LogicalKey].finalReadPending ||
+                  (Route == CandidateAdmissionRoute::Independent &&
+                   Req.boundCount != 0));
   unlockRepGroups();
   if (SupersededBorrow && SupersededBorrow != Req.attemptToken)
     sharedPool_.completeRequestBorrow(SupersededBorrow);
@@ -1013,26 +1049,49 @@ void EJitCompileDriver::completeCandidateBorrowForAttempt(
     sharedPool_.completeRequestBorrow(Token);
 }
 
+bool EJitCompileDriver::representativePublishedLocked(
+    const EJitGroupHandle &Group) const {
+  for (const auto &B : repTier1Bindings_)
+    if (B.group.groupId == Group.groupId &&
+        B.group.generation == Group.generation && B.tier2Published)
+      return true;
+  return false;
+}
+
 bool EJitCompileDriver::serviceRepresentativeWaiters() {
   if (!repGroups_) return false;
   CandidateBinding Work;
   uint64_t Key = 0;
   bool Found = false;
+  bool HasFinalBundle = false;
   lockRepGroups();
-  for (auto &C : candidateBindings_) {
+  auto It = candidateBindings_.find(representativeWaiterCursor_);
+  if (It == candidateBindings_.end())
+    It = candidateBindings_.begin();
+  const size_t Budget = std::min<size_t>(64, candidateBindings_.size());
+  for (size_t I = 0; I < Budget; ++I) {
+    auto &C = *It++;
+    if (It == candidateBindings_.end())
+      It = candidateBindings_.begin();
+    representativeWaiterCursor_ = It->first;
     if ((!C.second.finalReadPending && !C.second.needsReclassification) ||
         C.second.groupId == UINT64_MAX ||
         repFailedGroups_[C.second.groupId] || repRetiringGroups_[C.second.groupId]) continue;
     auto G = repGroupHandles_.find(C.second.groupId);
     if (G == repGroupHandles_.end()) continue;
+    const auto *Representative = repGroups_->currentRepresentative(G->second);
+    // The representative owns sampling admission and its own T2 retry path.
+    // A frozen profile alone does not make its code callable by members.
+    if (Representative && Representative->logicalKey == C.first)
+      continue;
     const bool HasBundle = repGroups_->bundleFor(G->second) != nullptr;
     // A cancelled/cold representative need not call again to unblock waiters.
     // Elect one existing legal member; only actual business calls sample it.
-    if (C.second.needsReclassification || HasBundle ||
-        !repGroups_->currentRepresentative(G->second)) {
-      if (HasBundle && !C.second.finalReadyAt)
-        C.second.finalReadyAt = ejit_taskpool_trace_now();
+    if (C.second.needsReclassification ||
+        (HasBundle && representativePublishedLocked(G->second)) ||
+        !Representative) {
       Work = C.second;
+      HasFinalBundle = HasBundle;
       Key = C.first;
       Found = true;
       break;
@@ -1049,22 +1108,31 @@ bool EJitCompileDriver::serviceRepresentativeWaiters() {
     completeCandidateBorrow(Key, &R);
     return true;
   }
-  const uint64_t Now = ejit_taskpool_trace_now();
-  if (Work.finalReadyAt && Now >= Work.finalReadyAt &&
-      Now - Work.finalReadyAt >= repTimeoutTicks_.loadAcquire()) {
-    lockRepGroups();
-    auto C = candidateBindings_.find(Key);
-    if (C != candidateBindings_.end() && C->second.request.attemptToken == R.attemptToken)
-      C->second.finalFailed = true;
-    unlockRepGroups();
-    completeCandidateBorrow(Key, &R);
-    EJIT_DIAG("member final wait timed out key=0x%016lx; source lease ended", Key);
-    return false; // queued stale work still drains and observes finalFailed
+  // Queue residence is not a failed source read. Retain a valid member borrow
+  // until actual completion, bounded transform failure, or lifecycle cancel.
+  // Only a representative with no sampling progress uses the idle timeout.
+  // This is owner scheduling after group publication/re-election, never
+  // execution: waiters have no private T1 and a representative's closed T1
+  // routes AOT.
+  auto Result = sharedPool_.tryCacheHit(stripReqTier(R.funcIndex), R.dims,
+                                      R.numDims);
+  if (!Result.fastPathTerminal) {
+    // A frozen bundle resumes the existing final-read lease. With no bundle,
+    // normal admission must still elect a replacement representative.
+    const auto Resumed = HasFinalBundle && Work.finalReadPending &&
+                                 !Work.needsReclassification
+                             ? sharedPool_.resumeRepresentativeWaiter(R)
+                             : EJitCompileOrGetStatus::InvalidParam;
+    if (Resumed == EJitCompileOrGetStatus::InvalidParam && R.boundCount) {
+      // A cancelled/missing bound lease cannot be replaced using an old raw
+      // pointer. End metadata ownership; the next producer supplies a new one.
+      completeCandidateBorrow(Key, &R);
+      return false;
+    }
+    if (Resumed == EJitCompileOrGetStatus::InvalidParam)
+      Result = sharedPool_.compileOrGet(stripReqTier(R.funcIndex), R.dims,
+                                       R.numDims, nullptr);
   }
-  // This is owner scheduling after group publication/re-election, never execution:
-  // waiters have no private T1 and a representative's closed T1 routes AOT.
-  auto Result = sharedPool_.compileOrGet(stripReqTier(R.funcIndex), R.dims,
-                                         R.numDims, nullptr);
   if (Result.hasReadToken) sharedPool_.releaseRead(Result.bucketIndex);
   if (Result.status == EJitCompileOrGetStatus::CacheHit)
     completeCandidateBorrow(Key, &R);
@@ -1079,32 +1147,72 @@ bool EJitCompileDriver::serviceRepresentativeTimeouts() {
   const uint64_t Timeout = repTimeoutTicks_.loadAcquire();
   RepTier1Binding Expired;
   uint64_t Key = 0;
+  uint64_t ExpiredCount = 0;
+  SmallVector<std::pair<uint64_t, RepTier1Binding>, 8> Active;
   SmallVector<uint64_t, 8> RetiredBorrows;
   lockRepGroups();
-  for (const auto &H : repGroupHandles_) {
-    if (repGroups_->bundleFor(H.second) ||
-        repGroups_->snapshot(H.second).hasPhysical || repRetiringGroups_[H.first] ||
-        repFailedGroups_[H.first]) continue;
-    const auto *Live = repGroups_->currentRepresentative(H.second);
-    if (!Live || Live->dispatchCount >= Live->dispatchLimit) continue;
-    for (const auto &B : repTier1Bindings_)
-      if (B.group.groupId == H.second.groupId &&
-          B.group.generation == H.second.generation && B.requestAttemptToken &&
-          B.lastProgressAt && Now >= B.lastProgressAt &&
-          Now - B.lastProgressAt >= Timeout) {
-        Expired = B;
-        Key = H.first;
-        break;
-      }
-    if (Key) break;
+  // Completed groups remain retained for reuse. Scan bindings once rather
+  // than searching all bindings again for every retained group each tick.
+  for (const auto &B : repTier1Bindings_) {
+    if (!B.requestAttemptToken || !B.lastProgressAt || B.tier2Published)
+      continue;
+    const auto H = repGroupHandles_.find(B.candidateGroupKey);
+    if (H == repGroupHandles_.end() ||
+        H->second.groupId != B.group.groupId ||
+        H->second.generation != B.group.generation ||
+        repRetiringGroups_[H->first] || repFailedGroups_[H->first])
+      continue;
+    const auto *Live = repGroups_->currentRepresentative(H->second);
+    if (Live && Live->attemptToken == B.session.attemptToken &&
+        Live->samplingSessionId == B.session.samplingSessionId)
+      Active.emplace_back(H->first, B);
   }
-  if (Key) repRetiringGroups_[Key] = true;
   unlockRepGroups();
+
+  for (const auto &Entry : Active) {
+    const auto &B = Entry.second;
+    EJitSharedTaskPool::DispatchObservation Obs;
+    const auto Snapshot =
+        sharedPool_.readRepresentativeDispatch(B.requestIdentity, Obs);
+    if (Snapshot == EJitSharedTaskPool::DispatchSnapshot::Busy)
+      continue;
+    // Coalesced waiters do not invoke admission again. Retire a cancelled
+    // representative from worker maintenance so its group can elect anew.
+    if (Snapshot == EJitSharedTaskPool::DispatchSnapshot::Missing)
+      refreshRepresentativeGroup(Entry.first);
+    if (Snapshot == EJitSharedTaskPool::DispatchSnapshot::Observed && Obs.count) {
+      const bool Reconciled = dispatchObserverThunk(this, Obs);
+      if (Obs.closedQuota) {
+        if (Reconciled)
+          sharedPool_.enqueueObservedRepresentativeTier2(Obs);
+        continue;
+      }
+    }
+    if (Key || Now < B.lastProgressAt || Now - B.lastProgressAt < Timeout)
+      continue;
+    lockRepGroups();
+    auto H = repGroupHandles_.find(Entry.first);
+    if (H != repGroupHandles_.end() &&
+        H->second.generation == B.group.generation &&
+        !repRetiringGroups_[Entry.first] && !repFailedGroups_[Entry.first]) {
+      for (const auto &Current : repTier1Bindings_)
+        if (Current.requestAttemptToken == B.requestAttemptToken &&
+            Current.lastProgressAt == B.lastProgressAt) {
+          Expired = B;
+          ExpiredCount = Obs.count;
+          Key = Entry.first;
+          repRetiringGroups_[Key] = true;
+          break;
+        }
+    }
+    unlockRepGroups();
+  }
   if (!Key) return false;
   // Pool cancellation owns admission/borrow settlement and token drain. It
   // must run outside the group lock, and no new election may pass meanwhile.
   const bool Cancelled = sharedPool_.cancelRequestAttempt(
-      Expired.requestAttemptToken, EJitRequestAttemptReason::Cancelled);
+      Expired.requestAttemptToken, EJitRequestAttemptReason::Cancelled,
+      ExpiredCount);
   lockRepGroups();
   auto H = repGroupHandles_.find(Key);
   if (Cancelled && H != repGroupHandles_.end()) {
@@ -1153,9 +1261,12 @@ void EJitCompileDriver::refreshRepresentativeGroup(uint64_t GroupKey) {
   unlockRepGroups();
   if (!Found || !Binding.requestAttemptToken) return;
   EJitSharedTaskPool::RequestAttemptSnapshot Status;
-  if (!sharedPool_.requestAttemptStatus(Binding.requestAttemptToken, Status))
-    return;
-  const bool Cancelled = (Status.flags & EJitAttemptCancelRequested) ||
+  const bool FoundAttempt =
+      sharedPool_.requestAttemptStatus(Binding.requestAttemptToken, Status);
+  // Tokens are never reused. A missing live record and tombstone also means
+  // this old binding ended, even after the bounded history has rotated.
+  const bool Cancelled = !FoundAttempt ||
+      (Status.flags & EJitAttemptCancelRequested) ||
       (Status.retained && Status.terminalReason != EJitRequestAttemptReason::None &&
        Status.terminalReason != EJitRequestAttemptReason::Published);
   if (!Cancelled) return;
@@ -1239,7 +1350,7 @@ EJitCompileDriver::admitSamplingRequest(uint32_t funcIndex,
                 funcIndex, static_cast<unsigned long long>(attemptToken));
       return Admission::Deny;
     }
-    return Admission::Grant;
+    return Admission::Independent;
   }
   refreshRepresentativeGroup(GroupKey);
   lockRepGroups();
@@ -1325,7 +1436,8 @@ EJitCompileDriver::admitSamplingRequest(uint32_t funcIndex,
     // the bundle exists; before that it stays on its AOT fallback. Returning
     // WakeTier2 when the bundle is live is what turns a member with no sampling
     // session of its own into a consumer of the shared profile.
-    const bool Published = repGroups_->bundleFor(G) != nullptr;
+    const bool Published =
+        repGroups_->bundleFor(G) != nullptr && representativePublishedLocked(G);
     unlockRepGroups();
     return Published ? EJitSharedTaskPool::SamplingAdmission::WakeTier2
                      : EJitSharedTaskPool::SamplingAdmission::Deny;
@@ -1380,7 +1492,7 @@ bool EJitCompileDriver::representativeWakeThunk(void *ctx, uint32_t funcIndex,
   }
   const EJitGroupHandle G = It->second;
   EJitFrozenProfileBundle Bundle = drv->repGroups_->bundleFor(G);
-  if (!Bundle) {
+  if (!Bundle || !drv->representativePublishedLocked(G)) {
     drv->unlockRepGroups();
     return false; // publication barrier: the member stays on AOT
   }
@@ -1430,6 +1542,8 @@ bool EJitCompileDriver::bindRepresentativeTier1(
   if (!repGroups_ || !Request || Request->attemptToken == 0)
     return false;
   const uint32_t FuncIdx = stripReqTier(Request->funcIndex);
+  const uint64_t GroupKey =
+      candidateGroupKey(FuncIdx, Request->dims, Request->numDims);
   const EJitGroupHandle G =
       repGroupFor(FuncIdx, Request->dims, Request->numDims);
   if (!G.valid())
@@ -1475,6 +1589,7 @@ bool EJitCompileDriver::bindRepresentativeTier1(
   Binding->requestGeneration = Request->generation;
   Binding->requestIdentity = *Request;
   Binding->logicalKey = LogicalKey;
+  Binding->candidateGroupKey = GroupKey;
   Binding->lastProgressAt = ejit_taskpool_trace_now();
   if (OutSession)
     *OutSession = &Binding->session;
@@ -1491,28 +1606,15 @@ bool EJitCompileDriver::bindRepresentativeTier1(
 bool EJitCompileDriver::dispatchObserverThunk(
     void *ctx, const EJitSharedTaskPool::DispatchObservation &Obs) {
   auto *drv = static_cast<EJitCompileDriver *>(ctx);
-  if (!drv->sharedPool_.isOwner()) {
-    const bool Delivered = drv->sharedPool_.submitRepresentativeDispatch(Obs);
-    if (!Delivered)
-      EJIT_DIAG("representative dispatch observation could not reach owner "
-                "worker: attempt=%llu generation=%u",
-                static_cast<unsigned long long>(Obs.attemptToken),
-                Obs.generation);
-    return Delivered;
-  }
-  if (!drv->repGroups_)
+  if (!drv->sharedPool_.isOwner() || !drv->repGroups_)
     return false;
   EJitSharedTaskPool::RequestAttemptSnapshot Attempt;
-  // This callback can run with the bucket observation lock held. A writer
-  // may already own attemptLock and be waiting for that observation to end.
-  // Let the caller roll back the admission rather than wait for the writer.
-  bool Busy = false;
-  const bool Found =
-      drv->sharedPool_.requestAttemptStatus(Obs.attemptToken, Attempt, &Busy);
-  if (Busy)
-    return false;
+  // The worker reads the slot and releases its exclusion before touching the
+  // attempt table. No business dispatch is waiting for this reconciliation.
+  const bool Found = drv->sharedPool_.requestAttemptStatus(Obs.attemptToken, Attempt);
   if (!Found || !Attempt.live || Attempt.retained ||
       (Attempt.flags & EJitAttemptCancelRequested) ||
+      !(Attempt.flags & EJitAttemptRepresentativeT1) ||
       Attempt.generation != Obs.generation) {
     // A dispatch observation is a lease on the exact pool attempt, not just
     // on a group generation. A cancelled/retained attempt must be rejected
@@ -1525,6 +1627,7 @@ bool EJitCompileDriver::dispatchObserverThunk(
     return false;
   }
   bool Accepted = false;
+  bool Closed = false;
   drv->lockRepGroups();
   // Exact-attempt routing: the observation carries the publish identity of the
   // slot the dispatch was granted from, so a retired attempt's late dispatch
@@ -1540,11 +1643,8 @@ bool EJitCompileDriver::dispatchObserverThunk(
     if (!Live || Live->attemptToken != Binding.session.attemptToken ||
         Live->samplingSessionId != Binding.session.samplingSessionId)
       break; // exact pool request belonged to a retired group session
-    // The pool's slot counter is the shared source of truth. Observations may
-    // be delayed, duplicated, or arrive out of order, so reconcile the owner
-    // registry to the monotonic cumulative count instead of treating delivery
-    // as one count. A later high-water mark repairs a missing mailbox event;
-    // an old/duplicate count is a no-op and can never charge a new generation.
+    // The pool's slot is authoritative. Account for all newly granted calls
+    // in a single worker visit; duplicate snapshots never add quota.
     if (Obs.limit != Live->dispatchLimit || Obs.count == 0 ||
         Obs.count > Obs.limit) {
       EJIT_DIAG("representative dispatch rejected count=%llu limit=%llu "
@@ -1592,11 +1692,18 @@ bool EJitCompileDriver::dispatchObserverThunk(
                 static_cast<unsigned long long>(Live->dispatchCount),
                 static_cast<unsigned long long>(Obs.attemptToken),
                  Obs.generation);
-    else
+    else {
       Accepted = true;
+      Closed = Advanced && Obs.closedQuota;
+    }
     break;
   }
   drv->unlockRepGroups();
+  if (Closed)
+    EJIT_DIAG("PGO sampling complete func=%u: observed %llu/%llu; routing AOT "
+              "until Tier-2 publish",
+              Obs.funcIndex, static_cast<unsigned long long>(Obs.count),
+              static_cast<unsigned long long>(Obs.limit));
   return Accepted;
 }
 
@@ -1604,7 +1711,8 @@ void *EJitCompileDriver::sharePhysicalTier2(
     const EJitCompileRequest *Request, uint64_t CacheKey,
     const std::string &FuncName, StringRef Bitcode,
     const SpecializationContext &Ctx, const EJitGroupHandle &G,
-    const EJitRepresentativeSession &RepSession, bool HaveRepSession) {
+    const EJitRepresentativeSession &RepSession, bool HaveRepSession,
+    orc::ThreadSafeModule &IndependentModule) {
   if (!repGroups_ || !jitEngine_ || !Request)
     return nullptr;
   EJitPreparedCodeEmitter *Emitter = jitEngine_->preparedEmitter();
@@ -1670,20 +1778,24 @@ void *EJitCompileDriver::sharePhysicalTier2(
   // module, so a later compare can never qualify code the pipeline did not
   // produce.
   jitEngine_->setActiveContext(&Ctx);
-  auto Prepared =
-      jitEngine_->prepareFinalCode(Bitcode, CacheKey, FuncName, Scope);
+  auto Prepared = jitEngine_->prepareFinalCode(Bitcode, CacheKey, FuncName,
+                                               Scope, &IndependentModule);
   jitEngine_->setActiveContext(nullptr);
   if (!Prepared) {
     const std::string ErrorText = toString(Prepared.takeError());
     logReuseFailure(*Request, FuncName,
                     StringRef(ErrorText).contains("target mismatch")
-                        ? "TARGET_MISMATCH" : "PREPARE_REJECTED",
-                    ErrorText, G.groupId, G.generation);
+                        ? "TARGET_MISMATCH"
+                        : "PREPARE_REJECTED",
+                    ErrorText, G.groupId, G.generation,
+                    IndependentModule ? "EMIT_PREPARED" : "ORDINARY_ROUTE");
     EJIT_DIAG("representative group %llu gen %llu: key=0x%016lx final-code "
-              "preparation rejected (%s), ordinary route",
+              "preparation rejected (%s), %s",
               static_cast<unsigned long long>(G.groupId),
               static_cast<unsigned long long>(G.generation), CacheKey,
-              ErrorText.c_str());
+              ErrorText.c_str(),
+              IndependentModule ? "independent emission, pipeline reused"
+                                : "ordinary route");
     return nullptr;
   }
 
@@ -1708,8 +1820,16 @@ void *EJitCompileDriver::sharePhysicalTier2(
     bool Noted = false;
     {
       lockRepGroups();
-      Noted = repGroups_->noteRepresentativeCode(
-          G, RepSession, Linked->codeId, Linked->fn, !Linked->reused);
+      const auto Existing = repGroups_->snapshot(G);
+      const auto *Live = repGroups_->currentRepresentative(G);
+      if (Existing.hasPhysical)
+        Noted = Live && Live->attemptToken == RepSession.attemptToken &&
+                Live->samplingSessionId == RepSession.samplingSessionId &&
+                Existing.physicalCodeId == Linked->codeId &&
+                Existing.physicalFn == Linked->fn;
+      else
+        Noted = repGroups_->noteRepresentativeCode(
+            G, RepSession, Linked->codeId, Linked->fn, !Linked->reused);
       unlockRepGroups();
     }
     if (!Noted) {
@@ -1942,6 +2062,7 @@ bool EJitCompileDriver::ensureJitEngine() {
 }
 
 void EJitCompileDriver::releaseJitEngine() {
+  capturePipelineStats();
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
   // This runs on the outgoing owner. No peer cancellation callback touches
   // these maps; settle their shared sessions here before owner-private state
@@ -1969,6 +2090,22 @@ void EJitCompileDriver::releaseJitEngine() {
   jitEngine_.reset();
 }
 
+void EJitCompileDriver::capturePipelineStats() {
+  if (!jitEngine_)
+    return;
+  const auto S = jitEngine_->pipelineStats();
+  candidatePipelines_.storeRelease(S.candidate);
+  finalPipelines_.storeRelease(S.final);
+  ordinaryPipelines_.storeRelease(S.ordinary);
+  independentPreparedLoads_.storeRelease(S.independentPrepared);
+}
+
+EJitPipelineStats EJitCompileDriver::pipelineStats() const {
+  return {candidatePipelines_.loadAcquire(), finalPipelines_.loadAcquire(),
+          ordinaryPipelines_.loadAcquire(),
+          independentPreparedLoads_.loadAcquire()};
+}
+
 void EJitCompileDriver::registerSymbol(const std::string &name, void *addr) {
   userSymbols_.emplace_back(name, addr);
   if (jitEngine_)
@@ -1978,6 +2115,7 @@ void EJitCompileDriver::registerSymbol(const std::string &name, void *addr) {
 void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
                                      bool storeLru,
                                      const EJitCompileRequest *request) {
+  auto CapturePipelines = make_scope_exit([&] { capturePipelineStats(); });
 #ifdef EJIT_SRE_TASKPOOL_TESTING
   if (repGroups_ && tier == kEJitTierPgoUse) {
     EJitSharedTaskPool::RequestAttemptSnapshot Status;
@@ -2058,28 +2196,11 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   ctx.optLevel = config_.optLevel;
   for (unsigned i = 0; i < dimCount; ++i)
     ctx.dimensions.push_back({periodNames[i], dims[i]});
-  if (request && request->boundCount) {
-    for (uint32_t I = 0; I < request->boundCount; ++I) {
-      const EJitBoundPtrDescriptor &B = request->boundPointers[I];
-      // Keep this lookup as an explicit loop. libc++ may lower generic
-      // uint32_t range searches to wmemchr, which is unavailable on the
-      // freestanding SRE target.
-      bool HasMatchingBoundFormal = false;
-      for (uint32_t ArgIndex : meta.boundPointerArgIndices) {
-        if (ArgIndex == B.argIndex) {
-          HasMatchingBoundFormal = true;
-          break;
-        }
-      }
-      if (!HasMatchingBoundFormal) {
-        EJIT_DIAG("compile FAIL key=0x%016lx func=%s: bound argIndex=%u "
-                  "has no matching EJIT_BOUND_PTR pointer formal",
-                  cacheKey, funcName.c_str(), B.argIndex);
-        return nullptr;
-      }
-      ctx.boundPointers.push_back(
-          {static_cast<const uint8_t *>(B.rawPtr), B.size, B.argIndex});
-    }
+  if (auto Err = applyRequestBoundPointers(request, meta.boundPointerArgIndices, ctx)) {
+    const std::string Reason = toString(std::move(Err));
+    EJIT_DIAG("compile FAIL key=0x%016lx func=%s: %s", cacheKey,
+              funcName.c_str(), Reason.c_str());
+    return nullptr;
   }
 
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
@@ -2142,6 +2263,20 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
             request->generation == PgoIdentity->second.generation;
         lockRepGroups();
         GroupBundle = repGroups_->bundleFor(PgoGroup);
+        if (GroupBundle && IsRepresentativeTier2) {
+          const auto *Live = repGroups_->currentRepresentative(PgoGroup);
+          for (const auto &B : repTier1Bindings_)
+            if (Live && B.requestAttemptToken == request->attemptToken &&
+                B.requestGeneration == request->generation &&
+                B.group.groupId == PgoGroup.groupId &&
+                B.group.generation == PgoGroup.generation &&
+                Live->attemptToken == B.session.attemptToken &&
+                Live->samplingSessionId == B.session.samplingSessionId) {
+              RepSessionForPhysical = *Live;
+              HaveRepSessionForPhysical = true;
+              break;
+            }
+        }
         unlockRepGroups();
         if (!GroupBundle && !IsRepresentativeTier2) {
           // A plain member reached Tier-2 before the group published anything.
@@ -2360,6 +2495,8 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
         const EJitRepresentativeSession *RepSession = nullptr;
         if (bindRepresentativeTier1(request, cacheKey, &RepSession) &&
             RepSession) {
+          if (!sharedPool_.markRequestAttemptRepresentativeT1(*request))
+            return nullptr;
           Identity.representativeAttemptToken = request->attemptToken;
           Identity.generation = request->generation;
           Identity.groupId = repGroupFor(stripReqTier(request->funcIndex),
@@ -2548,12 +2685,25 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
   // The representative's own Tier-2 emits that first object through the same
   // emitter. Nothing here runs unless the opt-in created the registry and this
   // request really belongs to a published generation.
+  orc::ThreadSafeModule IndependentModule;
   if (repGroups_ && ctx.tier == CompileTier::PGOUse && PgoGroup.valid() &&
       GroupBundle) {
-    void *SharedFn =
-        sharePhysicalTier2(request, cacheKey, funcName, bitcode, ctx, PgoGroup,
-                           RepSessionForPhysical, HaveRepSessionForPhysical);
+#ifdef EJIT_SRE_TASKPOOL_TESTING
+    uint32_t BeforeLink = 2;
+    if (HaveRepSessionForPhysical &&
+        failRepresentativeT2_.compareExchange(BeforeLink, 0))
+      return nullptr;
+#endif
+    void *SharedFn = sharePhysicalTier2(
+        request, cacheKey, funcName, bitcode, ctx, PgoGroup,
+        RepSessionForPhysical, HaveRepSessionForPhysical, IndependentModule);
     if (SharedFn) {
+#ifdef EJIT_SRE_TASKPOOL_TESTING
+      uint32_t AfterLink = 3;
+      if (HaveRepSessionForPhysical &&
+          failRepresentativeT2_.compareExchange(AfterLink, 0))
+        return nullptr;
+#endif
       tier1Counters_.erase(cacheKey); // profile consumed (as the ordinary route)
       EJIT_DIAG("compile OK (group physical Tier-2) key=0x%016lx func=%s → "
                 "pfn=%p",
@@ -2564,11 +2714,17 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
 
   jitEngine_->setActiveContext(&ctx);
 
-  if (auto Err = jitEngine_->loadBitcodeModule(bitcode, cacheKey, funcName)) {
+  const bool ReuseOptimizedIR = static_cast<bool>(IndependentModule);
+  Error LoadError =
+      ReuseOptimizedIR
+          ? jitEngine_->loadOptimizedModule(std::move(IndependentModule),
+                                            cacheKey, funcName)
+          : jitEngine_->loadBitcodeModule(bitcode, cacheKey, funcName);
+  if (LoadError) {
     jitEngine_->setActiveContext(nullptr);
     EJIT_DIAG("compile FAIL key=0x%016lx func=%s: load bitcode module failed",
               cacheKey, funcName.c_str());
-    consumeError(std::move(Err));
+    consumeError(std::move(LoadError));
     return nullptr;
   }
 
@@ -2833,11 +2989,16 @@ void EJitCompileDriver::notifyTaskpoolPgoLifecycleDrop(
 
 void EJitCompileDriver::notifyTaskpoolPublished(const EJitCompileRequest &req,
                                                 bool published) {
-  if (repGroups_ && published && decodeReqTier(req.funcIndex) == kEJitTierInstrumented) {
+  if (repGroups_ && published) {
     lockRepGroups();
     for (auto &B : repTier1Bindings_)
-      if (B.requestAttemptToken == req.attemptToken && B.requestGeneration == req.generation)
-        B.lastProgressAt = ejit_taskpool_trace_now();
+      if (B.requestAttemptToken == req.attemptToken &&
+          B.requestGeneration == req.generation) {
+        if (decodeReqTier(req.funcIndex) == kEJitTierInstrumented)
+          B.lastProgressAt = ejit_taskpool_trace_now();
+        else if (decodeReqTier(req.funcIndex) == kEJitTierPgoUse)
+          B.tier2Published = true;
+      }
     unlockRepGroups();
   }
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)

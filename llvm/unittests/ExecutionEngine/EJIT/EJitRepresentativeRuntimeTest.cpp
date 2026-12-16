@@ -16,7 +16,7 @@
 //     real ORC/JITLink/optimizer path compiles Tier-1 and Tier-2;
 //   * the group lifecycle (candidate grouping, representative election, waiter
 //     join, quota, exactly-once publication) is driven by the production pool
-//     hooks - `setSamplingAdmissionCallback` and `setDispatchObserver` - and
+//     admission hook and worker reconciliation of the shared dispatch quota,
 //     never by a test-side call to recordRepresentativeDispatch;
 //   * the 64 granted Tier-1 dispatches are consumed through the real entry, and
 //     the ONE physical Tier-2 pointer is resolved from the real shared cache.
@@ -26,18 +26,21 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/ExecutionEngine/EJIT/EJit.h"
 #include "llvm/ExecutionEngine/EJIT/EJitCompileDriver.h"
+#include "llvm/ExecutionEngine/EJIT/EJitFuncRegistry.h"
 #include "llvm/ExecutionEngine/EJIT/EJitLibcallStubs.h"
 #include "llvm/ExecutionEngine/EJIT/EJitModuleLoader.h"
+#include "llvm/ExecutionEngine/EJIT/EJitOrcEngine.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRepresentativeGroup.h"
+#include "llvm/ExecutionEngine/EJIT/EJitReuseDiagnostics.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRuntime.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRuntimeState.h"
-#include "llvm/ExecutionEngine/EJIT/EJitReuseDiagnostics.h"
-#include "llvm/ADT/ScopeExit.h"
-#include "llvm/ExecutionEngine/EJIT/EJitTaskPoolTypes.h"
 #include "llvm/ExecutionEngine/EJIT/EJitSharedTaskPool.h"
+#include "llvm/ExecutionEngine/EJIT/EJitTaskPoolTypes.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -47,21 +50,21 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
-#include "llvm/Bitcode/BitcodeWriter.h"
-#include "llvm/Support/TargetSelect.h"
-#include "llvm/TargetParser/Host.h"
-#include "llvm/Support/raw_ostream.h"
 #include "llvm/ProfileData/InstrProfReader.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/TargetSelect.h"
+#include "llvm/Support/raw_ostream.h"
+#include "llvm/TargetParser/Host.h"
 #include "gtest/gtest.h"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <chrono>
-#include <atomic>
-#include <algorithm>
-#include <array>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -123,24 +126,25 @@ ValueTarget RuntimeTarget = &rep_runtime_target;
 
 struct CellRow {
   uint32_t gain;
-  uint32_t live[2];
+  uint32_t live[6];
 };
 
 /// Build the entry module of the runtime test: a real specialization-eligible
 /// entry with a may_const field load, a dynamic branch and a dynamic loop, so a
 /// genuine Instrumented Tier-1 has edge counters to profile.
 std::unique_ptr<Module> buildEntryModule(LLVMContext &Ctx, StringRef Name,
-                                         StringRef ConfigName = "cfg") {
+                                         StringRef ConfigName = "cfg",
+                                         bool Bound = false,
+                                         bool FoldBound = false) {
   auto M = std::make_unique<Module>("ejit-representative-runtime", Ctx);
   M->setTargetTriple(Triple(sys::getDefaultTargetTriple()));
 
   new GlobalVariable(*M, Type::getInt32Ty(Ctx), false,
                      GlobalValue::ExternalLinkage, nullptr, "__llvm_profile_runtime");
 
-  StructType *CfgTy =
-      StructType::create(Ctx, {Type::getInt32Ty(Ctx),
-                               ArrayType::get(Type::getInt32Ty(Ctx), 2)},
-                         "Cfg");
+  StructType *CfgTy = StructType::create(
+      Ctx, {Type::getInt32Ty(Ctx), ArrayType::get(Type::getInt32Ty(Ctx), 6)},
+      "Cfg");
   ArrayType *ArrTy = ArrayType::get(CfgTy, kCells);
   auto *Cfg = new GlobalVariable(
       *M, ArrTy, /*isConstant=*/false, GlobalValue::ExternalLinkage, nullptr,
@@ -158,10 +162,12 @@ std::unique_ptr<Module> buildEntryModule(LLVMContext &Ctx, StringRef Name,
                                          ConstantInt::get(Type::getInt64Ty(Ctx),
                                                           0))})}));
 
-  FunctionType *FnTy = FunctionType::get(
-      Type::getInt32Ty(Ctx),
-      {Type::getInt64Ty(Ctx), Type::getInt64Ty(Ctx), Type::getInt32Ty(Ctx)},
-      /*isVarArg=*/false);
+  SmallVector<Type *, 4> Args = {Type::getInt64Ty(Ctx), Type::getInt64Ty(Ctx),
+                                Type::getInt32Ty(Ctx)};
+  if (Bound)
+    Args.push_back(PointerType::getUnqual(Ctx));
+  FunctionType *FnTy =
+      FunctionType::get(Type::getInt32Ty(Ctx), Args, /*isVarArg=*/false);
   Function *F =
       Function::Create(FnTy, GlobalValue::ExternalLinkage, Name.str(), *M);
   F->setMetadata("ejit.metadata",
@@ -180,6 +186,21 @@ std::unique_ptr<Module> buildEntryModule(LLVMContext &Ctx, StringRef Name,
                                                     ConstantInt::get(
                                                         Type::getInt32Ty(Ctx),
                                                         1))})}));
+  if (Bound) {
+    SmallVector<Metadata *, 4> Meta;
+    for (const MDOperand &Op : F->getMetadata("ejit.metadata")->operands())
+      Meta.push_back(Op.get());
+    SmallVector<Metadata *, 5> BoundMeta = {
+        MDString::get(Ctx, "ejit_bound_ptr"), MDString::get(Ctx, "cell"),
+        ConstantAsMetadata::get(ConstantInt::get(Type::getInt32Ty(Ctx), 3)),
+        ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(Ctx), 4))};
+    if (FoldBound)
+      BoundMeta.push_back(MDNode::get(Ctx, {
+          ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(Ctx), 0)),
+          ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(Ctx), 4))}));
+    Meta.push_back(MDNode::get(Ctx, BoundMeta));
+    F->setMetadata("ejit.metadata", MDNode::get(Ctx, Meta));
+  }
 
   IRBuilder<> B(Ctx);
   B.SetInsertPoint(BasicBlock::Create(Ctx, "entry", F));
@@ -262,6 +283,12 @@ std::unique_ptr<Module> buildEntryModule(LLVMContext &Ctx, StringRef Name,
   B.CreateStore(Sum, LivePtr);
   Value *Ci = B.CreateTrunc(Cell, Type::getInt32Ty(Ctx), "ci");
   Value *Result = B.CreateAdd(Sum, Ci, "result");
+  if (Bound) {
+    auto *BoundLoad = B.CreateLoad(B.getInt32Ty(), F->getArg(3), "bound.value");
+    if (FoldBound)
+      BoundLoad->setMetadata("ejit.may_const", MDNode::get(Ctx, {}));
+    Result = B.CreateAdd(Result, BoundLoad);
+  }
   B.CreateRet(Result);
   return M;
 }
@@ -453,6 +480,154 @@ struct CrossCoreOwnerShutdown {
   }
 };
 
+void checkRejectedPrivateState(bool FailAdd) {
+  LLVMContext Context;
+  auto M = std::make_unique<Module>("private-prepared", Context);
+  M->setTargetTriple(Triple(sys::getDefaultTargetTriple()));
+  IRBuilder<> B(Context);
+  auto *Counter = new GlobalVariable(*M, B.getInt32Ty(), false,
+                                     GlobalValue::InternalLinkage,
+                                     B.getInt32(0), "f.counter");
+  auto *F = Function::Create(FunctionType::get(B.getInt32Ty(), false),
+                             GlobalValue::ExternalLinkage, "f", *M);
+  F->setMetadata(
+      "ejit.metadata",
+      MDNode::get(
+          Context,
+          {MDNode::get(Context, {MDString::get(Context, "ejit_entry")})}));
+  B.SetInsertPoint(BasicBlock::Create(Context, "entry", F));
+  auto *Old = B.CreateLoad(B.getInt32Ty(), Counter);
+  Old->setVolatile(true);
+  auto *Next = B.CreateAdd(Old, B.getInt32(1));
+  B.CreateStore(Next, Counter)->setVolatile(true);
+  B.CreateRet(Next);
+  std::string BC;
+  raw_string_ostream OS(BC);
+  WriteBitcodeToFile(*M, OS);
+  Config C;
+  C.enableRepresentativeSharing = true;
+  EJitRuntimeState State;
+  auto EngineOrErr = EJitOrcEngine::Create(C, State.getRegistry(), State);
+  ASSERT_TRUE(bool(EngineOrErr)) << toString(EngineOrErr.takeError());
+  auto Engine = std::move(*EngineOrErr);
+  SpecializationContext Spec;
+  Spec.fnName = "f";
+  Spec.tier = CompileTier::PGOUse;
+  Spec.optLevel = OptimizationLevel::L2;
+  EJitCodeIdentityScope Scope;
+  Scope.source.fill(1);
+  Scope.entry = "f";
+  Scope.compilerPolicy = "test/independent-prepared";
+  Scope.bindingGeneration = 1;
+  Engine->setActiveContext(&Spec);
+  std::array<void *, 6> Functions{};
+  for (unsigned I = 0; I < Functions.size(); ++I) {
+    orc::ThreadSafeModule Independent;
+    auto Prepared =
+        Engine->prepareFinalCode(BC, I + 1, "f", Scope, &Independent);
+    ASSERT_FALSE(bool(Prepared));
+    EXPECT_EQ(errorToErrorCode(Prepared.takeError()),
+              std::make_error_code(std::errc::operation_not_supported));
+    ASSERT_TRUE(bool(Independent));
+    if (FailAdd && I == 0) {
+      Independent.withModuleDo([](Module &M) {
+        auto *I32 = Type::getInt32Ty(M.getContext());
+        new GlobalVariable(M, I32, false, GlobalValue::ExternalLinkage,
+                           ConstantInt::get(I32, 0), "memcpy");
+      });
+      auto Failure =
+          Engine->loadOptimizedModule(std::move(Independent), 1, "f");
+      ASSERT_TRUE(bool(Failure));
+      consumeError(std::move(Failure));
+      auto Retry = Engine->prepareFinalCode(BC, 1, "f", Scope, &Independent);
+      ASSERT_FALSE(bool(Retry));
+      consumeError(Retry.takeError());
+      ASSERT_TRUE(bool(Independent));
+    }
+    auto Err = Engine->loadOptimizedModule(std::move(Independent), I + 1, "f");
+    ASSERT_FALSE(bool(Err)) << toString(std::move(Err));
+    auto Address = Engine->lookup(I + 1, "f");
+    ASSERT_TRUE(bool(Address)) << toString(Address.takeError());
+    Functions[I] = *Address;
+#ifdef EJIT_SRE_CODE_POOL
+    auto Flush = Engine->flushPendingCode();
+    ASSERT_FALSE(bool(Flush)) << toString(std::move(Flush));
+    ASSERT_TRUE(Engine->isCodeReady(Functions[I]));
+#endif
+    EXPECT_EQ(reinterpret_cast<uint32_t (*)()>(Functions[I])(), 1u);
+  }
+  for (void *Fn : Functions)
+    EXPECT_EQ(reinterpret_cast<uint32_t (*)()>(Fn)(), 2u);
+  const auto Counts = Engine->pipelineStats();
+  EXPECT_EQ(Counts.final, FailAdd ? 7u : 6u);
+  EXPECT_EQ(Counts.ordinary, 0u);
+  EXPECT_EQ(Counts.independentPrepared, FailAdd ? 7u : 6u);
+  EXPECT_EQ(Engine->preparedEmitterStats().codeObjects, 0u);
+  Engine->setActiveContext(nullptr);
+}
+
+TEST(EJitPreparedRuntime, RejectedPrivateStateEmitsWithoutAnotherPipeline) {
+  checkRejectedPrivateState(false);
+}
+
+TEST(EJitPreparedRuntime, IndependentAddFailureCanRetrySameKey) {
+  checkRejectedPrivateState(true);
+}
+
+TEST(EJitPreparedRuntime, UnsupportedAotRegistrationsNeverCreatePrivateCopies) {
+  for (bool TLS : {true, false}) {
+    LLVMContext Context;
+    auto M = std::make_unique<Module>("unsupported-aot-data", Context);
+    M->setTargetTriple(Triple(sys::getDefaultTargetTriple()));
+    IRBuilder<> B(Context);
+    auto *Data = new GlobalVariable(*M, B.getInt32Ty(), false,
+                                    GlobalValue::ExternalLinkage, B.getInt32(1),
+                                    "aot_data", nullptr,
+                                    TLS ? GlobalVariable::GeneralDynamicTLSModel
+                                        : GlobalVariable::NotThreadLocal,
+                                    TLS ? 0u : 1u);
+    auto *F = Function::Create(FunctionType::get(B.getInt32Ty(), false),
+                               GlobalValue::ExternalLinkage, "f", *M);
+    B.SetInsertPoint(BasicBlock::Create(Context, "entry", F));
+    B.CreateRet(B.CreateLoad(B.getInt32Ty(), Data));
+    std::string BC;
+    raw_string_ostream OS(BC);
+    WriteBitcodeToFile(*M, OS);
+    Config C;
+    C.enableRepresentativeSharing = true;
+    EJitRuntimeState State;
+    auto EngineOrErr = EJitOrcEngine::Create(C, State.getRegistry(), State);
+    ASSERT_TRUE(bool(EngineOrErr)) << toString(EngineOrErr.takeError());
+    auto Engine = std::move(*EngineOrErr);
+    uint32_t Original = 7;
+    Engine->addUserSymbol("aot_data", &Original);
+    SpecializationContext Spec;
+    Spec.fnName = "f";
+    Spec.tier = CompileTier::PGOUse;
+    Engine->setActiveContext(&Spec);
+    auto Err = Engine->loadBitcodeModule(BC, 1, "f");
+    ASSERT_TRUE(bool(Err));
+    consumeError(std::move(Err));
+    EJitCodeIdentityScope Scope;
+    Scope.source.fill(1);
+    Scope.entry = "f";
+    Scope.compilerPolicy = "test/unsupported-aot-data";
+    Scope.bindingGeneration = 1;
+    EJitCandidateDirectory Directory;
+    auto Candidate = Engine->classifyCandidate(BC, Spec, Directory, Scope);
+    ASSERT_FALSE(bool(Candidate));
+    consumeError(Candidate.takeError());
+    orc::ThreadSafeModule Independent;
+    auto Final = Engine->prepareFinalCode(BC, 1, "f", Scope, &Independent);
+    ASSERT_FALSE(bool(Final));
+    consumeError(Final.takeError());
+    EXPECT_FALSE(Independent);
+    EXPECT_EQ(Engine->pipelineStats().candidate, 0u);
+    EXPECT_EQ(Engine->pipelineStats().final, 0u);
+    EXPECT_EQ(Engine->pipelineStats().ordinary, 0u);
+  }
+}
+
 bool crossCoreHostCodeAlreadyExecutable(void *, const void *) { return true; }
 
 bool crossCoreRoutingStatus(EJitCompileOrGetStatus Status) {
@@ -640,7 +815,8 @@ ejit_status_t entryCallFor(uint32_t funcIndex, uint32_t cell, uint32_t trp,
 
 // AOT reference and observable store check; callers still own the read token.
 void executeAndCheckRows(CellRow *Rows, void *Fn, uint32_t Cell,
-                         uint32_t Trp, uint32_t X) {
+                         uint32_t Trp, uint32_t X,
+                         const uint32_t *Bound = nullptr) {
   auto &Row = Rows[Cell];
   const uint32_t Before = Row.live[Trp];
   uint32_t Expected = Before + (X > Row.gain ? X * Row.gain : X + Row.gain)
@@ -648,8 +824,14 @@ void executeAndCheckRows(CellRow *Rows, void *Fn, uint32_t Cell,
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
   Expected += X * 5 + 10;
 #endif
-  using Entry = uint32_t (*)(uint64_t, uint64_t, uint32_t);
-  EXPECT_EQ(reinterpret_cast<Entry>(Fn)(Cell, Trp, X), Expected + Cell);
+  if (Bound) {
+    using Entry = uint32_t (*)(uint64_t, uint64_t, uint32_t, const uint32_t *);
+    EXPECT_EQ(reinterpret_cast<Entry>(Fn)(Cell, Trp, X, Bound),
+              Expected + Cell + *Bound);
+  } else {
+    using Entry = uint32_t (*)(uint64_t, uint64_t, uint32_t);
+    EXPECT_EQ(reinterpret_cast<Entry>(Fn)(Cell, Trp, X), Expected + Cell);
+  }
   EXPECT_EQ(Row.live[Trp], Expected);
 }
 
@@ -670,6 +852,28 @@ void releaseIfHeld(uint32_t status, uint32_t bucket) {
 /// its own real PGOUse consumption of the group's published bundle.
 TEST_F(EJitRepresentativeRuntimeTest,
        SixCellsShareOneRepresentativeTier1AndOneSharedTier2) {
+  auto AwaitGrant = [](uint32_t Cell, void **Fn, uint32_t *Bucket) {
+    ejit_status_t S = EJIT_PENDING;
+    for (unsigned Try = 0; Try != 4000; ++Try) {
+      S = entryCall(Cell, 1, Fn, Bucket);
+      if (S != EJIT_PENDING)
+        break;
+      releaseIfHeld(S, *Bucket);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return S;
+  };
+  auto AwaitCount = [](uint32_t Group, uint64_t Count,
+                       ejit_representative_stats_t &Stats) {
+    for (unsigned Try = 0; Try != 4000; ++Try) {
+      if (ejit_representative_get_group_stats(Group, &Stats) != EJIT_OK)
+        return false;
+      if (Stats.representativeDispatchCount == Count)
+        return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+  };
   // The representative is the FIRST legal arrival, not a hardcoded cell 0: cell
   // 1 arrives first on purpose.
   ejit_config_t Cfg{};
@@ -771,7 +975,7 @@ TEST_F(EJitRepresentativeRuntimeTest,
   for (uint32_t I = 1; I < kQuota; ++I) {
     void *DispatchFn = nullptr;
     uint32_t DispatchBucket = 0;
-    const ejit_status_t S = entryCall(1, 1, &DispatchFn, &DispatchBucket);
+    const ejit_status_t S = AwaitGrant(1, &DispatchFn, &DispatchBucket);
     ASSERT_EQ(S, EJIT_OK) << "granted dispatch " << I << " status=" << S;
     ASSERT_NE(DispatchFn, nullptr) << "dispatch " << I;
     EXPECT_EQ(DispatchFn, T1Fn)
@@ -810,6 +1014,7 @@ TEST_F(EJitRepresentativeRuntimeTest,
   // The production diagnostics must already agree with the real dispatches.
   {
     ejit_representative_stats_t St{};
+    ASSERT_TRUE(AwaitCount(0, kQuota, St));
     ASSERT_EQ(ejit_representative_get_stats(&St), EJIT_OK);
     EXPECT_EQ(St.active, 1u) << "the opt-in must really drive the runtime";
     EXPECT_EQ(St.groups, 1u);
@@ -1005,7 +1210,7 @@ TEST_F(EJitRepresentativeRuntimeTest,
   for (uint32_t I = 1; I < kQuota; ++I) {
     void *F = nullptr;
     uint32_t B = 0;
-    auto S = entryCall(6, 1, &F, &B);
+    auto S = AwaitGrant(6, &F, &B);
     ASSERT_EQ(S, EJIT_OK);
     EXPECT_EQ(F, SecondT1);
     executeAndCheck(F, 6, 1, I < 16 ? 19 : 5);
@@ -1112,7 +1317,7 @@ TEST_F(EJitRepresentativeRuntimeTest,
   ASSERT_NE(CancelledT1, nullptr);
   ASSERT_NE(CancelToken, 0u);
   ejit_representative_stats_t BeforeCancel{};
-  ASSERT_EQ(ejit_representative_get_group_stats(2, &BeforeCancel), EJIT_OK);
+  ASSERT_TRUE(AwaitCount(2, 1, BeforeCancel));
   EXPECT_EQ(BeforeCancel.representativeDispatchCount, 1u);
   PauseLast.store(true, std::memory_order_release);
   LastEntered.store(false, std::memory_order_release);
@@ -1274,7 +1479,7 @@ TEST_F(EJitRepresentativeRuntimeTest,
   ASSERT_EQ(ejit_activate("cell", 11), EJIT_OK);
   ASSERT_NE(Sample(10, 31), nullptr);
   ejit_representative_stats_t ColdBefore{};
-  ASSERT_EQ(ejit_representative_get_group_stats(3, &ColdBefore), EJIT_OK);
+  ASSERT_TRUE(AwaitCount(3, 1, ColdBefore));
   EXPECT_EQ(ColdBefore.representativeDispatchCount, 1u);
   // Register the waiting peer while the default timeout is still generous.
   for (unsigned A = 0; A < 4000; ++A) {
@@ -1920,12 +2125,17 @@ TEST(EJitCrossCoreRuntime, IndependentRuntimePeerKeepsRepresentativeSharing) {
   EXPECT_TRUE(Peer->compileDriver()->representativeSharingActive());
 }
 
-TEST(EJitCrossCoreRuntime, IndependentPeerExecutes64T1AndConsumesOwnerTier2) {
+void checkPeerExecutes64T1AndConsumesOwnerTier2(
+    bool Bound, bool PauseSampling = false, uint32_t FailureStage = 1,
+    bool ShortFinalDeadline = false) {
   CrossCoreReset Reset;
   initRuntimeOnce();
+  uint32_t BoundValue = 19;
   RepresentativeRuntime::rows()[0].gain = 7;
   RepresentativeRuntime::rows()[0].live[0] = 0;
   RepresentativeRuntime::rows()[0].live[1] = 0;
+  if (PauseSampling)
+    RepresentativeRuntime::rows()[1] = RepresentativeRuntime::rows()[0];
 
   Config C;
   C.compileMode = CompileMode::Async;
@@ -1936,7 +2146,16 @@ TEST(EJitCrossCoreRuntime, IndependentPeerExecutes64T1AndConsumesOwnerTier2) {
 
   EJitRuntimeState OwnerState, PeerState;
   EJitModuleLoader OwnerLoader, PeerLoader;
-  const auto &BC = RepresentativeRuntime::bitcode();
+  std::string BoundBC;
+  if (Bound) {
+    LLVMContext Ctx;
+    auto M = buildEntryModule(Ctx, RepresentativeRuntime::entryName(), "cfg",
+                              /*Bound=*/true);
+    ASSERT_FALSE(verifyModule(*M, &errs()));
+    raw_string_ostream OS(BoundBC);
+    WriteBitcodeToFile(*M, OS);
+  }
+  const std::string &BC = Bound ? BoundBC : RepresentativeRuntime::bitcode();
   ASSERT_TRUE(OwnerLoader.registerBitcode(
       RepresentativeRuntime::entryName(),
       reinterpret_cast<const uint8_t *>(BC.data()), BC.size()));
@@ -1960,6 +2179,9 @@ TEST(EJitCrossCoreRuntime, IndependentPeerExecutes64T1AndConsumesOwnerTier2) {
                                      true));
   ASSERT_TRUE(OP->setInstanceEnabled(RepresentativeRuntime::trpSlot(), 1,
                                      true));
+  if (PauseSampling)
+    ASSERT_TRUE(OP->setInstanceEnabled(RepresentativeRuntime::cellSlot(), 1,
+                                       true));
 
   EJitCoreId::setCurrentForTest(16);
   ASSERT_TRUE(Peer.startSharedTaskPool());
@@ -1970,13 +2192,57 @@ TEST(EJitCrossCoreRuntime, IndependentPeerExecutes64T1AndConsumesOwnerTier2) {
 
   const EJitDimPair Dims[] = {{RepresentativeRuntime::cellSlot(), 0},
                               {RepresentativeRuntime::trpSlot(), 1}};
-  using Entry = uint32_t (*)(uint64_t, uint64_t, uint32_t);
+  auto Lookup = [&] {
+    if (Bound)
+      return PP->compileOrGet(RepresentativeRuntime::funcIndex(), Dims, 2,
+                              nullptr, &BoundValue, sizeof(BoundValue), 3);
+    return PP->compileOrGet(RepresentativeRuntime::funcIndex(), Dims, 2,
+                            nullptr);
+  };
+  ASSERT_EQ(Owner.candidateGateForTest(1), 1u);
+  EJitSharedTaskPool::CompileOrGetResult First{};
+  std::atomic<bool> Returned{false};
+  std::thread Producer([&] {
+    EJitCoreId::setCurrentForTest(16);
+    First = Lookup();
+    Returned.store(true, std::memory_order_release);
+  });
+  for (unsigned Wait = 0; Wait != 500 &&
+       (Owner.candidateGateForTest(0) != 2 ||
+        !Returned.load(std::memory_order_acquire)); ++Wait)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  EXPECT_EQ(Owner.candidateGateForTest(0), 2u);
+  const bool ReturnedWhileOwnerPaused = Returned.load(std::memory_order_acquire);
+  EXPECT_TRUE(ReturnedWhileOwnerPaused);
+  if (ReturnedWhileOwnerPaused) {
+    EXPECT_EQ(First.status, EJitCompileOrGetStatus::EnqueuedPending);
+    EXPECT_EQ(First.fnPtr, nullptr);
+    if (First.hasReadToken)
+      PP->releaseRead(First.bucketIndex);
+    // Several hot callers must all coalesce while the worker is paused.
+    for (unsigned I = 0; I < 32; ++I) {
+      auto R = Lookup();
+      EXPECT_EQ(R.status, EJitCompileOrGetStatus::AlreadyPending);
+      EXPECT_EQ(R.fnPtr, nullptr);
+      if (R.hasReadToken)
+        PP->releaseRead(R.bucketIndex);
+    }
+    EXPECT_EQ(OP->liveRequestAttemptCount(), 1u);
+  }
+  Owner.candidateGateForTest(3);
+  Producer.join();
+  if (!ReturnedWhileOwnerPaused && First.hasReadToken)
+    PP->releaseRead(First.bucketIndex);
+
   void *T1 = nullptr;
   unsigned ExecutedT1 = 0;
   for (unsigned Try = 0; Try != 8192 && ExecutedT1 != kQuota; ++Try) {
     EJitCoreId::setCurrentForTest(16);
-    auto R = PP->compileOrGet(RepresentativeRuntime::funcIndex(), Dims, 2,
-                              nullptr);
+    auto R = Lookup();
+    auto Release = make_scope_exit([&] {
+      if (R.hasReadToken)
+        PP->releaseRead(R.bucketIndex);
+    });
     ASSERT_TRUE(crossCoreRoutingStatus(R.status));
     if (R.fnPtr) {
       if (!T1)
@@ -1985,32 +2251,137 @@ TEST(EJitCrossCoreRuntime, IndependentPeerExecutes64T1AndConsumesOwnerTier2) {
           << "Tier-2 appeared before the exact peer quota";
       ASSERT_EQ(R.status, EJitCompileOrGetStatus::CacheHit);
       executeAndCheckRows(RepresentativeRuntime::rows(), R.fnPtr, 0, 1,
-                          ExecutedT1 + 1);
+                          ExecutedT1 + 1, Bound ? &BoundValue : nullptr);
       ++ExecutedT1;
+      if (PauseSampling && ExecutedT1 == 1) {
+        // Hold the real compiler worker in a different candidate request.
+        // Every remaining T1 grant, including the closing grant, must return
+        // without a mailbox reply from that worker.
+        ASSERT_EQ(Owner.candidateGateForTest(1), 1u);
+        const EJitDimPair MemberDims[] = {
+            {RepresentativeRuntime::cellSlot(), 1},
+            {RepresentativeRuntime::trpSlot(), 1}};
+        auto ResumeWorker = make_scope_exit([&] { Owner.candidateGateForTest(3); });
+        for (unsigned Wait = 0; Wait != 1000 &&
+             Owner.candidateGateForTest(0) != 2; ++Wait) {
+          // A try-lock miss is a terminal AOT result, not an accepted request.
+          // Retry setup until the worker actually reaches the pause gate.
+          auto M = PP->compileOrGet(RepresentativeRuntime::funcIndex(),
+                                    MemberDims, 2, nullptr,
+                                    Bound ? &BoundValue : nullptr,
+                                    Bound ? sizeof(BoundValue) : 0, 3);
+          EXPECT_TRUE(crossCoreRoutingStatus(M.status));
+          EXPECT_EQ(M.fnPtr, nullptr);
+          if (M.hasReadToken)
+            PP->releaseRead(M.bucketIndex);
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_EQ(Owner.candidateGateForTest(0), 2u);
+
+        EJitSharedTaskPool::CompileOrGetResult Last{};
+        std::atomic<bool> SamplesReturned{false};
+        std::thread Sampler([&] {
+          EJitCoreId::setCurrentForTest(16);
+          for (unsigned I = 1; I < kQuota; ++I) {
+            auto Hit = Lookup();
+            EXPECT_EQ(Hit.fnPtr, T1) << "sample=" << I + 1;
+            EXPECT_TRUE(Hit.hasReadToken);
+            if (!Hit.fnPtr) {
+              if (Hit.hasReadToken)
+                PP->releaseRead(Hit.bucketIndex);
+              break;
+            }
+            if (I == kQuota - 1) {
+              Last = Hit; // the last real execution has not happened yet
+            } else {
+              executeAndCheckRows(RepresentativeRuntime::rows(), Hit.fnPtr,
+                                  0, 1, I + 1, Bound ? &BoundValue : nullptr);
+              ++ExecutedT1;
+              if (Hit.hasReadToken)
+                PP->releaseRead(Hit.bucketIndex);
+            }
+          }
+          SamplesReturned.store(true, std::memory_order_release);
+        });
+        for (unsigned Wait = 0; Wait != 500 &&
+             !SamplesReturned.load(std::memory_order_acquire); ++Wait)
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const bool Nonblocking = SamplesReturned.load(std::memory_order_acquire);
+        EXPECT_TRUE(Nonblocking) << "representative T1 waited for the worker";
+        if (!Nonblocking)
+          Owner.candidateGateForTest(3);
+        Sampler.join();
+        auto ReleaseLast = make_scope_exit([&] {
+          if (Last.hasReadToken)
+            PP->releaseRead(Last.bucketIndex);
+        });
+        ASSERT_TRUE(Nonblocking);
+        ASSERT_EQ(ExecutedT1, kQuota - 1);
+        ASSERT_EQ(Last.fnPtr, T1);
+        // Closed-quota misses must not enqueue or wait for the paused worker.
+        for (unsigned I = 0; I < 32; ++I) {
+          auto Closed = Lookup();
+          EXPECT_EQ(Closed.fnPtr, nullptr);
+          EXPECT_TRUE(Closed.fastPathTerminal);
+          if (Closed.hasReadToken)
+            PP->releaseRead(Closed.bucketIndex);
+        }
+        OP->failNextTier2QueuePushForTest();
+        Owner.failNextRepresentativeTier2ForTest(FailureStage);
+        Owner.candidateGateForTest(3);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        EJitGroupDiagnostics D;
+        EJitGroupSnapshot S;
+        EJitFrozenProfileBundle B;
+        size_t Groups = 0;
+        ASSERT_TRUE(Owner.representativeSnapshot(D, S, Groups, B));
+        EXPECT_FALSE(S.hasBundle) << "profile read before the final T1 leave";
+        executeAndCheckRows(RepresentativeRuntime::rows(), Last.fnPtr, 0, 1,
+                            kQuota, Bound ? &BoundValue : nullptr);
+        ++ExecutedT1;
+        if (ShortFinalDeadline)
+          Owner.setRepresentativeTimeoutForTest(1, 2);
+      }
     } else {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    if (R.hasReadToken)
-      PP->releaseRead(R.bucketIndex);
   }
   ASSERT_NE(T1, nullptr);
   ASSERT_EQ(ExecutedT1, kQuota);
 
+  if (PauseSampling) {
+    // No producer retries after sample 64: the worker owns queue-full and
+    // compiler-failure recovery, even when the representative goes cold.
+    EJitSharedDiagnostics Diag{};
+    for (unsigned Wait = 0; Wait != 8192; ++Wait) {
+      OP->getDiagnostics(Diag);
+      if (Diag.tier2Compiles >= 2)
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_GE(Diag.queueFull, 1u);
+    EXPECT_GE(Diag.compileFailed, 1u);
+    EXPECT_EQ(Diag.tier1Compiles, 1u);
+    ASSERT_GE(Diag.tier2Compiles, 2u);
+  }
+
   void *T2 = nullptr;
   for (unsigned Try = 0; Try != 8192 && !T2; ++Try) {
     EJitCoreId::setCurrentForTest(16);
-    auto R = PP->compileOrGet(RepresentativeRuntime::funcIndex(), Dims, 2,
-                              nullptr);
+    auto R = Lookup();
+    auto Release = make_scope_exit([&] {
+      if (R.hasReadToken)
+        PP->releaseRead(R.bucketIndex);
+    });
     ASSERT_TRUE(crossCoreRoutingStatus(R.status));
     if (R.fnPtr && R.fnPtr != T1) {
       T2 = R.fnPtr;
       ASSERT_EQ(R.status, EJitCompileOrGetStatus::CacheHit);
-      executeAndCheckRows(RepresentativeRuntime::rows(), T2, 0, 1, 65);
+      executeAndCheckRows(RepresentativeRuntime::rows(), T2, 0, 1, 65,
+                          Bound ? &BoundValue : nullptr);
     } else if (!T2) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    if (R.hasReadToken)
-      PP->releaseRead(R.bucketIndex);
   }
   ASSERT_NE(T2, nullptr);
   EXPECT_NE(T1, T2);
@@ -2030,6 +2401,579 @@ TEST(EJitCrossCoreRuntime, IndependentPeerExecutes64T1AndConsumesOwnerTier2) {
   EXPECT_EQ(S.physicalFn, T2);
   ASSERT_TRUE(B);
   EXPECT_EQ(B->actualDispatchCount, kQuota);
+  if (PauseSampling) {
+    const EJitDimPair MemberDims[] = {{RepresentativeRuntime::cellSlot(), 1},
+                                      {RepresentativeRuntime::trpSlot(), 1}};
+    auto Member = PP->compileOrGet(RepresentativeRuntime::funcIndex(), MemberDims,
+                                   2, nullptr, Bound ? &BoundValue : nullptr,
+                                   Bound ? sizeof(BoundValue) : 0, 3);
+    EXPECT_EQ(Member.fnPtr, T2);
+    if (Member.fnPtr)
+      executeAndCheckRows(RepresentativeRuntime::rows(), Member.fnPtr, 1, 1, 66,
+                          Bound ? &BoundValue : nullptr);
+    if (Member.hasReadToken)
+      PP->releaseRead(Member.bucketIndex);
+    EXPECT_EQ(D.representativeSessions, 1u);
+    EXPECT_EQ(D.physicalCodeObjects, 1u);
+  }
+}
+
+TEST(EJitCrossCoreRuntime, IndependentPeerExecutes64T1AndConsumesOwnerTier2) {
+  checkPeerExecutes64T1AndConsumesOwnerTier2(/*Bound=*/false);
+}
+
+TEST(EJitCrossCoreRuntime, BoundPointerGroupExecutes64T1AndConsumesSharedTier2) {
+  checkPeerExecutes64T1AndConsumesOwnerTier2(/*Bound=*/true);
+}
+
+TEST(EJitCrossCoreRuntime, BoundRepresentativeRetriesWithoutProducer) {
+  checkPeerExecutes64T1AndConsumesOwnerTier2(true, true, 1);
+}
+
+TEST(EJitCrossCoreRuntime, BoundRepresentativeRetriesAfterBundleWithoutProducer) {
+  checkPeerExecutes64T1AndConsumesOwnerTier2(true, true, 2);
+}
+
+TEST(EJitCrossCoreRuntime, FrozenProfileWaitersDoNotExpireUnderQueueDelay) {
+  checkPeerExecutes64T1AndConsumesOwnerTier2(true, true, 2, true);
+}
+
+enum class PreparedDataCase { None, PrivateCounter, BoundAotCounter };
+
+void checkBoundPointerMemberSharing(
+    bool FoldBound, bool Unequal, bool CancelBeforeSampling = false,
+    bool RejectWrongFormal = false,
+    PreparedDataCase Data = PreparedDataCase::None) {
+  CrossCoreReset Reset;
+  initRuntimeOnce();
+  std::array<uint32_t, 6> Values{};
+  auto *Rows = RepresentativeRuntime::rows();
+  for (unsigned Cell = 0; Cell < Values.size(); ++Cell) {
+    Values[Cell] = FoldBound ? (Unequal && Cell == 5 ? 41 : 19) : 19 + Cell;
+    Rows[Cell].gain = 7;
+    Rows[Cell].live[0] = Rows[Cell].live[1] = 0;
+  }
+  LLVMContext Ctx;
+  auto M = buildEntryModule(Ctx, RepresentativeRuntime::entryName(), "cfg",
+                            true, FoldBound);
+  uint32_t AotCounter = 0;
+  if (Data != PreparedDataCase::None) {
+    auto *F = M->getFunction(RepresentativeRuntime::entryName());
+    IRBuilder<> B(&*F->getEntryBlock().getFirstInsertionPt());
+    const bool Bind = Data == PreparedDataCase::BoundAotCounter;
+    auto *Counter = new GlobalVariable(
+        *M, B.getInt32Ty(), false,
+        Bind ? GlobalValue::ExternalLinkage : GlobalValue::InternalLinkage,
+        B.getInt32(0), Bind ? "rep_aot_counter" : "entry.private_counter");
+    auto *Old = B.CreateLoad(B.getInt32Ty(), Counter);
+    Old->setVolatile(true);
+    B.CreateStore(B.CreateAdd(Old, B.getInt32(1)), Counter)->setVolatile(true);
+  }
+  ASSERT_FALSE(verifyModule(*M, &errs()));
+  std::string BC;
+  raw_string_ostream OS(BC);
+  WriteBitcodeToFile(*M, OS);
+  Config C;
+  C.compileMode = CompileMode::Async;
+  C.optLevel = OptimizationLevel::L2;
+  C.enablePgo = C.enableRepresentativeSharing = true;
+  EJitRuntimeState OwnerState, PeerState;
+  EJitModuleLoader OwnerLoader, PeerLoader;
+  ASSERT_TRUE(OwnerLoader.registerBitcode(RepresentativeRuntime::entryName(),
+      reinterpret_cast<const uint8_t *>(BC.data()), BC.size()));
+  OwnerState.getRegistry().registerArray("cell", "cfg", Rows, kCells);
+  EJitCompileDriver Owner(C, OwnerState, OwnerLoader);
+  EJitCompileDriver Peer(C, PeerState, PeerLoader);
+  registerCrossCoreOwnerSymbols(Owner);
+  if (Data == PreparedDataCase::BoundAotCounter)
+    Owner.registerSymbol("rep_aot_counter", &AotCounter);
+  auto *OP = Owner.sharedTaskPool();
+  auto *PP = Peer.sharedTaskPool();
+  OP->setCodeSharingEnabled(true);
+  PP->setCodeSharingEnabled(true);
+  OP->setPrepareCodeCallback(&crossCoreHostCodeAlreadyExecutable, nullptr);
+  PP->setPrepareCodeCallback(&crossCoreHostCodeAlreadyExecutable, nullptr);
+  OP->setPgoEnabled(true, kQuota);
+  EJitCoreId::setCurrentForTest(6);
+  ASSERT_TRUE(Owner.startSharedTaskPool());
+  for (unsigned Cell = 0; Cell < Values.size(); ++Cell)
+    ASSERT_TRUE(OP->setInstanceEnabled(RepresentativeRuntime::cellSlot(), Cell, true));
+  ASSERT_TRUE(OP->setInstanceEnabled(RepresentativeRuntime::trpSlot(), 1, true));
+  EJitCoreId::setCurrentForTest(16);
+  ASSERT_TRUE(Peer.startSharedTaskPool());
+  CrossCoreOwnerShutdown Shutdown{OP};
+  if (RejectWrongFormal) {
+    const EJitDimPair Dims[] = {{RepresentativeRuntime::cellSlot(), 0},
+                                {RepresentativeRuntime::trpSlot(), 1}};
+    const EJitBoundPtrDescriptor Wrong{&Values[0], sizeof(Values[0]), 2};
+    uint64_t Token = 0;
+    for (unsigned I = 0; I < 8192 && !Token; ++I) {
+      auto R = PP->compileOrGet(RepresentativeRuntime::funcIndex(), Dims, 2,
+                                nullptr, &Wrong, 1, &Token);
+      EXPECT_EQ(R.fnPtr, nullptr);
+      if (R.hasReadToken) PP->releaseRead(R.bucketIndex);
+      if (!Token) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_NE(Token, 0u);
+    EJitSharedTaskPool::RequestAttemptSnapshot A;
+    for (unsigned I = 0; I < 8192; ++I) {
+      if (OP->requestAttemptStatus(Token, A) && A.retained) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(A.retained);
+    EXPECT_EQ(A.terminalReason, EJitRequestAttemptReason::CompileFailure);
+    EXPECT_EQ(A.flags & EJitAttemptBorrowPending, 0u);
+    EXPECT_EQ(Owner.representativeDriverMetadataForTest().groupHandles, 0u);
+    EXPECT_EQ(OP->state()->pgoActiveFunctionCount.loadAcquire(), 0u);
+  }
+  uint64_t RetiredSessions = 0;
+  if (CancelBeforeSampling) {
+    const EJitDimPair RepDims[] = {{RepresentativeRuntime::cellSlot(), 0},
+                                   {RepresentativeRuntime::trpSlot(), 1}};
+    uint64_t RepToken = 0;
+    for (unsigned I = 0; I < 8192 && !RepToken; ++I) {
+      auto R = PP->compileOrGet(RepresentativeRuntime::funcIndex(), RepDims, 2,
+                                nullptr, &Values[0], sizeof(Values[0]), 3);
+      if (R.fnPtr && R.hasReadToken) {
+        for (const auto &Slot : OP->state()->buckets[R.bucketIndex].slots)
+          if (Slot.fnPtr.loadAcquire() == reinterpret_cast<uintptr_t>(R.fnPtr))
+            RepToken = Slot.attemptToken;
+        // No actual execution is needed: the attempt is about to be cancelled.
+      }
+      if (R.hasReadToken) PP->releaseRead(R.bucketIndex);
+      if (!RepToken) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_NE(RepToken, 0u);
+    const EJitDimPair WaitDims[] = {{RepresentativeRuntime::cellSlot(), 1},
+                                    {RepresentativeRuntime::trpSlot(), 1}};
+    for (unsigned I = 0; I < 8192 &&
+         !Owner.representativeDriverMetadataForTest().waiters; ++I) {
+      auto R = PP->compileOrGet(RepresentativeRuntime::funcIndex(), WaitDims, 2,
+                                nullptr, &Values[1], sizeof(Values[1]), 3);
+      EXPECT_EQ(R.fnPtr, nullptr);
+      if (R.hasReadToken) PP->releaseRead(R.bucketIndex);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(Owner.representativeDriverMetadataForTest().waiters, 1u);
+    const auto Old = Owner.representativeDriverMetadataForTest();
+    ASSERT_TRUE(OP->cancelRequestAttempt(RepToken));
+    for (unsigned I = 0; I < 8192 &&
+         Owner.representativeDriverMetadataForTest().pendingCandidateBorrows; ++I)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(Owner.representativeDriverMetadataForTest().candidateBindings, 0u);
+    for (uint64_t Token : Old.pendingCandidateAttempts) {
+      EJitSharedTaskPool::RequestAttemptSnapshot A;
+      if (OP->requestAttemptStatus(Token, A))
+        EXPECT_EQ(A.flags & EJitAttemptBorrowPending, 0u);
+    }
+    EJitSharedDiagnostics Before{}, After{};
+    OP->getDiagnostics(Before);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    OP->getDiagnostics(After);
+    EXPECT_EQ(After.tier1Compiles, Before.tier1Compiles);
+    EXPECT_EQ(After.attemptLiveCount, 0u);
+    RetiredSessions = 1;
+  }
+  std::array<void *, 6> Final{};
+  uint32_t Executions = 0;
+  auto Drive = [&] {
+    for (unsigned Round = 0; Round < 8192; ++Round) {
+      bool Complete = true;
+      for (unsigned Cell = 0; Cell < Values.size(); ++Cell) {
+        EJitDimPair Dims[] = {{RepresentativeRuntime::cellSlot(), Cell},
+                              {RepresentativeRuntime::trpSlot(), 1}};
+        auto R = PP->compileOrGet(RepresentativeRuntime::funcIndex(), Dims, 2,
+                                  nullptr, &Values[Cell], sizeof(Values[Cell]), 3);
+        EXPECT_TRUE(crossCoreRoutingStatus(R.status));
+        Final[Cell] = R.fnPtr;
+        Complete &= R.fnPtr != nullptr;
+        if (R.fnPtr) {
+          ++Executions;
+          executeAndCheckRows(Rows, R.fnPtr, Cell, 1, Round % 63 + 1, &Values[Cell]);
+        }
+        if (R.hasReadToken) PP->releaseRead(R.bucketIndex);
+      }
+      if (Complete && OP->liveRequestAttemptCount() == 0 &&
+          OP->pendingCount() == 0)
+        return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+  };
+  ASSERT_TRUE(Drive());
+  for (unsigned Cell = 1; Cell < 6; ++Cell) {
+    if (Data == PreparedDataCase::PrivateCounter || (Unequal && Cell == 5))
+      EXPECT_NE(Final[Cell], Final[0]);
+    else
+      EXPECT_EQ(Final[Cell], Final[0]);
+  }
+
+  EJitGroupDiagnostics D;
+  EJitGroupSnapshot S;
+  EJitFrozenProfileBundle B;
+  size_t Groups = 0;
+  ASSERT_TRUE(Owner.representativeSnapshot(D, S, Groups, B));
+  EXPECT_EQ(Groups, Unequal ? 2u : 1u);
+  EXPECT_EQ(D.representativeSessions, Groups + RetiredSessions);
+  EXPECT_GE(D.representativeDispatches, Groups * kQuota);
+  EXPECT_LE(D.representativeDispatches, Groups * kQuota + RetiredSessions);
+  EXPECT_EQ(D.physicalCodeObjects,
+            Data == PreparedDataCase::PrivateCounter ? 0u : Groups);
+  EJitSharedDiagnostics Pool{};
+  OP->getDiagnostics(Pool);
+  EXPECT_EQ(Pool.tier1Compiles, Groups + RetiredSessions);
+  EXPECT_EQ(Pool.tier2Compiles, 6u);
+  if (Data != PreparedDataCase::None) {
+    const auto Counts = Owner.pipelineStats();
+    EXPECT_EQ(Counts.candidate, 6u);
+    EXPECT_EQ(Counts.final, 6u);
+    EXPECT_EQ(Counts.ordinary, 1u); // Only the representative T1.
+    EXPECT_EQ(Counts.independentPrepared,
+              Data == PreparedDataCase::PrivateCounter ? 6u : 0u);
+    EXPECT_EQ(D.representativeDispatches, kQuota);
+    EXPECT_EQ(Pool.compileFailed, 0u);
+    EXPECT_EQ(OP->liveRequestAttemptCount(), 0u);
+    if (Data == PreparedDataCase::BoundAotCounter)
+      EXPECT_EQ(AotCounter, Executions);
+    if (Data == PreparedDataCase::PrivateCounter) {
+      std::atomic<bool> Stop{false}, Valid{true};
+      std::thread Reader([&] {
+        while (!Stop.load()) {
+          auto S = Owner.pipelineStats();
+          if (S.final != 6 || S.ordinary != 1 || S.independentPrepared != 6)
+            Valid.store(false);
+        }
+      });
+      OP->ownerShutdown();
+      Stop.store(true);
+      Reader.join();
+      EXPECT_TRUE(Valid.load());
+      EXPECT_EQ(Owner.pipelineStats().independentPrepared, 6u);
+    }
+  }
+
+  if (FoldBound && !Unequal) {
+    // Only an inactive version may replace the bound object's contents.
+    void *OldShared = Final[0];
+    EJitCoreId::setCurrentForTest(6);
+    ASSERT_TRUE(OP->setInstanceEnabled(RepresentativeRuntime::cellSlot(), 5, false));
+    Values[5] = 73;
+    ASSERT_TRUE(OP->setInstanceEnabled(RepresentativeRuntime::cellSlot(), 5, true));
+    EJitCoreId::setCurrentForTest(16);
+    ASSERT_TRUE(Drive());
+    EXPECT_EQ(Final[0], OldShared);
+    EXPECT_NE(Final[5], OldShared);
+    ASSERT_TRUE(Owner.representativeSnapshot(D, S, Groups, B));
+    EXPECT_EQ(Groups, 2u);
+    EXPECT_GE(D.representativeDispatches, 2u * kQuota);
+    EXPECT_LE(D.representativeDispatches, 2u * kQuota + RetiredSessions);
+    EXPECT_EQ(D.physicalCodeObjects, 2u);
+  }
+}
+
+TEST(EJitCrossCoreRuntime, EqualBoundFieldsShareAcrossSixAddressesAndRebind) {
+  checkBoundPointerMemberSharing(true, false);
+}
+
+TEST(EJitCrossCoreRuntime, DifferentBoundFieldsDoNotShareWrongConstants) {
+  checkBoundPointerMemberSharing(true, true);
+}
+
+TEST(EJitCrossCoreRuntime, UnannotatedBoundLoadsStayDynamicInSharedCode) {
+  checkBoundPointerMemberSharing(false, false);
+}
+
+TEST(EJitCrossCoreRuntime, CancelledBoundWaitersRequireFreshDescriptors) {
+  checkBoundPointerMemberSharing(true, false, true);
+}
+
+TEST(EJitCrossCoreRuntime, BoundDescriptorMustMatchAnAnnotatedPointerFormal) {
+  checkBoundPointerMemberSharing(true, false, false, true);
+}
+
+TEST(EJitCrossCoreRuntime, PrivateStateFallbackReusesFinalIRForAllSixMembers) {
+  checkBoundPointerMemberSharing(false, false, false, false,
+                                 PreparedDataCase::PrivateCounter);
+}
+
+TEST(EJitCrossCoreRuntime,
+     AotBoundStatePersistsAcrossRepresentativeTiersAndCells) {
+  checkBoundPointerMemberSharing(false, false, false, false,
+                                 PreparedDataCase::BoundAotCounter);
+}
+
+static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers,
+                                                   bool MixedPrivate = false) {
+  CrossCoreReset Reset;
+  initRuntimeOnce();
+  constexpr unsigned Entries = 130, Cells = 6, Trps = 6;
+  constexpr unsigned Identities = Entries * Cells * Trps;
+  const unsigned PrivateEntries = MixedPrivate ? 36 : 0;
+  std::vector<CellRow> Rows(Entries * kCells);
+  std::vector<uint32_t> Values(Identities, 19);
+  Values.back() = 41; // An unequal authorized field must not reuse wrong code.
+  std::vector<std::string> Names(Entries), Configs(Entries), Bitcodes(Entries);
+  std::vector<uint32_t> Indices(Entries);
+  std::vector<
+      std::array<uintptr_t, EJIT_ICACHE_DIM_SIZE * EJIT_ICACHE_DIM_SIZE>>
+      Tables(Entries);
+  ejitIcacheClearAll();
+  auto ClearRegistrations = make_scope_exit([] { ejitIcacheClearAll(); });
+  Config C;
+  C.compileMode = CompileMode::Async;
+  C.optLevel = OptimizationLevel::L2;
+  C.enablePgo = C.enableRepresentativeSharing = true;
+  EJitRuntimeState OwnerState, PeerState;
+  EJitModuleLoader OwnerLoader, PeerLoader;
+  for (unsigned E = 0; E < Entries; ++E) {
+    Names[E] = "entry_pgo_first_" + std::to_string(E);
+    Configs[E] = "cfg_pgo_first_" + std::to_string(E);
+    for (unsigned Cell = 0; Cell < kCells; ++Cell)
+      Rows[E * kCells + Cell].gain = 7 + E;
+    LLVMContext Context;
+    auto M = buildEntryModule(Context, Names[E], Configs[E], true, true);
+    if (E < PrivateEntries) {
+      auto *F = M->getFunction(Names[E]);
+      IRBuilder<> B(&*F->getEntryBlock().getFirstInsertionPt());
+      auto *Counter = new GlobalVariable(
+          *M, B.getInt32Ty(), false, GlobalValue::InternalLinkage,
+          B.getInt32(0), "entry.private_counter");
+      auto *Old = B.CreateLoad(B.getInt32Ty(), Counter);
+      Old->setVolatile(true);
+      B.CreateStore(B.CreateAdd(Old, B.getInt32(1)), Counter)
+          ->setVolatile(true);
+    }
+    ASSERT_FALSE(verifyModule(*M, &errs()));
+    raw_string_ostream OS(Bitcodes[E]);
+    WriteBitcodeToFile(*M, OS);
+    ASSERT_TRUE(OwnerLoader.registerBitcode(
+        Names[E], reinterpret_cast<const uint8_t *>(Bitcodes[E].data()),
+        Bitcodes[E].size()));
+    Indices[E] = EJitFuncRegistry::instance().lookup(Names[E]);
+    OwnerState.getRegistry().registerArray("cell", Configs[E],
+                                           &Rows[E * kCells], kCells);
+    ASSERT_EQ(ejitIcacheRegisterSlot(Indices[E], Tables[E].data(), 2),
+              EJitIcacheRegResult::Ok);
+  }
+  EJitCompileDriver Owner(C, OwnerState, OwnerLoader);
+  EJitCompileDriver Peer(C, PeerState, PeerLoader);
+  registerCrossCoreOwnerSymbols(Owner);
+  for (unsigned E = 0; E < Entries; ++E)
+    Owner.registerSymbol(Configs[E], &Rows[E * kCells]);
+  auto *OP = Owner.sharedTaskPool();
+  auto *PP = Peer.sharedTaskPool();
+  OP->setCodeSharingEnabled(true);
+  PP->setCodeSharingEnabled(true);
+  OP->setPrepareCodeCallback(&crossCoreHostCodeAlreadyExecutable, nullptr);
+  PP->setPrepareCodeCallback(&crossCoreHostCodeAlreadyExecutable, nullptr);
+  OP->setPgoEnabled(true, kQuota, 4);
+  struct SlowCompiler {
+    EJitCompileDriver *Driver;
+    unsigned Calls = 0;
+    bool Failed = false;
+  } Slow{&Owner};
+  OP->setCompiler(
+      +[](void *Ctx, const EJitCompileRequest &Req, void **Out) {
+        auto &S = *static_cast<SlowCompiler *>(Ctx);
+        ++S.Calls;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (!S.Failed && decodeReqTier(Req.funcIndex) == kEJitTierPgoUse &&
+            Req.t1DispatchLimit) {
+          S.Failed = true;
+          S.Driver->failNextRepresentativeTier2ForTest(2);
+        }
+        *Out = S.Driver->compileNow(Req);
+        return *Out != nullptr;
+      },
+      &Slow);
+  EJitCoreId::setCurrentForTest(6);
+  ASSERT_TRUE(Owner.startSharedTaskPool());
+  for (unsigned I = 0; I < Cells; ++I)
+    ASSERT_TRUE(
+        OP->setInstanceEnabled(RepresentativeRuntime::cellSlot(), I, true));
+  for (unsigned I = 0; I < Trps; ++I)
+    ASSERT_TRUE(
+        OP->setInstanceEnabled(RepresentativeRuntime::trpSlot(), I, true));
+  EJitCoreId::setCurrentForTest(16);
+  ASSERT_TRUE(Peer.startSharedTaskPool());
+  CrossCoreOwnerShutdown Shutdown{OP};
+  std::array<EJitRuntimeState, Cells - 1> ExtraStates;
+  std::array<EJitModuleLoader, Cells - 1> ExtraLoaders;
+  std::vector<std::unique_ptr<EJitCompileDriver>> ExtraPeers;
+  std::array<EJitSharedTaskPool *, Cells> PeerPools{};
+  PeerPools[0] = PP;
+  if (ConcurrentPeers) {
+    for (unsigned I = 1; I < Cells; ++I) {
+      ExtraPeers.push_back(std::make_unique<EJitCompileDriver>(
+          C, ExtraStates[I - 1], ExtraLoaders[I - 1]));
+      auto *Pool = ExtraPeers.back()->sharedTaskPool();
+      Pool->setCodeSharingEnabled(true);
+      Pool->setPrepareCodeCallback(&crossCoreHostCodeAlreadyExecutable,
+                                   nullptr);
+      EJitCoreId::setCurrentForTest(16 + I);
+      ASSERT_TRUE(ExtraPeers.back()->startSharedTaskPool());
+      PeerPools[I] = Pool;
+    }
+  }
+  std::vector<void *> Final(Identities, nullptr);
+  std::vector<unsigned> Order(Identities);
+  for (unsigned I = 0; I < Identities; ++I)
+    Order[I] = I;
+  std::mt19937 Shuffle(13066);
+  std::shuffle(Order.begin(), Order.end(), Shuffle);
+  std::atomic<unsigned> Done{0};
+  const auto Start = std::chrono::steady_clock::now();
+  const auto Deadline = Start + std::chrono::seconds(180);
+  auto Call = [&](unsigned Caller) {
+    EJitCoreId::setCurrentForTest(16 + Caller);
+    auto *CallerPool = PeerPools[Caller];
+    std::vector<unsigned> CallerOrder;
+    for (unsigned N : Order)
+      if (!ConcurrentPeers || (N / Trps) % Cells == Caller)
+        CallerOrder.push_back(N);
+    std::mt19937 CallerShuffle(13066 + Caller);
+    for (unsigned Round = 0; Done.load() != Identities &&
+                             std::chrono::steady_clock::now() < Deadline;
+         ++Round) {
+      for (unsigned N : CallerOrder) {
+        const unsigned E = N / (Cells * Trps);
+        const unsigned Cell = (N / Trps) % Cells;
+        const unsigned Trp = N % Trps;
+        if (Final[N])
+          continue;
+        const EJitDimPair Dims[] = {{RepresentativeRuntime::cellSlot(), Cell},
+                                    {RepresentativeRuntime::trpSlot(), Trp}};
+        const uint32_t X = Round % 31 + 1;
+        void *Fast = nullptr;
+        if (CallerPool->icacheTry(Indices[E], Dims, 2, &Fast)) {
+          Final[N] = Fast;
+          ++Done;
+          executeAndCheckRows(&Rows[E * kCells], Fast, Cell, Trp, X,
+                              &Values[N]);
+          continue;
+        }
+        const uint64_t Resolve = CallerPool->icacheBeginResolve();
+        auto R = CallerPool->compileOrGet(Indices[E], Dims, 2, nullptr,
+                                          &Values[N], sizeof(Values[N]), 3);
+        ASSERT_TRUE(crossCoreRoutingStatus(R.status) ||
+                    R.status == EJitCompileOrGetStatus::QueueFullFallback);
+        if (R.fnPtr) {
+          executeAndCheckRows(&Rows[E * kCells], R.fnPtr, Cell, Trp, X,
+                              &Values[N]);
+          CallerPool->icacheFill(Indices[E], R.fnPtr, Dims, 2, Resolve);
+        }
+        if (R.hasReadToken)
+          CallerPool->releaseRead(R.bucketIndex);
+      }
+      std::shuffle(CallerOrder.begin(), CallerOrder.end(), CallerShuffle);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
+  if (ConcurrentPeers) {
+    std::vector<std::thread> Callers;
+    for (unsigned I = 0; I < Cells; ++I)
+      Callers.emplace_back(Call, I);
+    for (auto &Caller : Callers)
+      Caller.join();
+  } else {
+    Call(0);
+  }
+  EJitCoreId::setCurrentForTest(16);
+  EJitSharedDiagnostics Diag{};
+  OP->getDiagnostics(Diag);
+  const auto Millis = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - Start)
+                          .count();
+  ::testing::Test::RecordProperty("ready_identities", Done.load());
+  ::testing::Test::RecordProperty("elapsed_ms", Millis);
+  ::testing::Test::RecordProperty("t1_compiles", Diag.tier1Compiles);
+  ::testing::Test::RecordProperty("t2_publications", Diag.tier2Compiles);
+  ::testing::Test::RecordProperty("attempt_highwater", Diag.attemptHighWater);
+  ::testing::Test::RecordProperty("priority_serviced", Diag.ownerPgoServiced);
+  ASSERT_EQ(Done.load(), Identities)
+      << "active=" << Diag.pgoActiveFunctionCount
+      << " waiting=" << Diag.admissionWaiting << " queued=" << Diag.queueDepth
+      << " failures=" << Diag.compileFailed;
+  for (unsigned E = 0; E < Entries; ++E)
+    for (unsigned I = 1; I < Cells * Trps; ++I)
+      if (E < PrivateEntries || (E == Entries - 1 && I == Cells * Trps - 1))
+        EXPECT_NE(Final[E * Cells * Trps + I], Final[E * Cells * Trps]);
+      else
+        EXPECT_EQ(Final[E * Cells * Trps + I], Final[E * Cells * Trps]);
+  for (unsigned I = 0; I < 5000 && OP->liveRequestAttemptCount(); ++I)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  EJitGroupDiagnostics D;
+  EJitGroupSnapshot S;
+  EJitFrozenProfileBundle B;
+  size_t Groups = 0;
+  ASSERT_TRUE(Owner.representativeSnapshot(D, S, Groups, B));
+  EXPECT_EQ(Groups, Entries + 1u);
+  ::testing::Test::RecordProperty("representative_sessions",
+                                  D.representativeSessions);
+  ::testing::Test::RecordProperty("real_t1_dispatches",
+                                  D.representativeDispatches);
+  ::testing::Test::RecordProperty("physical_t2_objects", D.physicalCodeObjects);
+  EXPECT_EQ(D.representativeSessions, Entries + 1u);
+  EXPECT_EQ(D.representativeDispatches, (Entries + 1u) * kQuota);
+  EXPECT_EQ(D.physicalCodeObjects, Entries + 1u - PrivateEntries);
+  EXPECT_EQ(D.bundlePublications, Entries + 1u);
+  EXPECT_EQ(OP->liveRequestAttemptCount(), 0u);
+  EXPECT_EQ(OP->pendingCount(), 0u);
+  OP->getDiagnostics(Diag);
+  EXPECT_EQ(Diag.pgoActiveFunctionCount, 0u);
+  EXPECT_EQ(Diag.admissionWaiting, 0u);
+  EXPECT_EQ(Diag.tier1Compiles, Entries + 1u);
+  EXPECT_GE(Diag.ownerPgoServiced, Entries + 1u);
+  EXPECT_GE(Diag.compileFailed, 1u);
+  if (MixedPrivate) {
+    const auto Pipelines = Owner.pipelineStats();
+    EXPECT_EQ(Pipelines.final, Identities);
+    EXPECT_EQ(Pipelines.ordinary, Entries + 1u);
+    EXPECT_EQ(Pipelines.independentPrepared, PrivateEntries * Cells * Trps);
+    ::testing::Test::RecordProperty("final_pipelines", Pipelines.final);
+    ::testing::Test::RecordProperty("ordinary_pipelines", Pipelines.ordinary);
+    ::testing::Test::RecordProperty("independent_prepared",
+                                    Pipelines.independentPrepared);
+  }
+  const uint64_t NextAttempt = OP->state()->nextAttemptToken.loadAcquire();
+  for (unsigned E = 0; E < Entries; ++E)
+    for (unsigned Cell = 0; Cell < Cells; ++Cell)
+      for (unsigned Trp = 0; Trp < Trps; ++Trp) {
+        const EJitDimPair Dims[] = {{RepresentativeRuntime::cellSlot(), Cell},
+                                    {RepresentativeRuntime::trpSlot(), Trp}};
+        void *Fast = nullptr;
+        ASSERT_TRUE(PP->icacheTry(Indices[E], Dims, 2, &Fast));
+        const unsigned N = (E * Cells + Cell) * Trps + Trp;
+        EXPECT_EQ(Fast, Final[N]);
+        executeAndCheckRows(&Rows[E * kCells], Fast, Cell, Trp, 5, &Values[N]);
+      }
+  EXPECT_EQ(OP->state()->nextAttemptToken.loadAcquire(), NextAttempt);
+}
+
+TEST(EJitCrossCoreRuntime, PgoFirst130EntriesSixCellsSixTrps) {
+  checkPgoFirst130EntriesSixCellsSixTrps(false);
+}
+
+TEST(EJitCrossCoreRuntime, PgoFirst130EntriesSixConcurrentCellCallers) {
+  checkPgoFirst130EntriesSixCellsSixTrps(true);
+}
+
+TEST(EJitCrossCoreRuntime, MixedSharing130EntriesSixConcurrentCellCallers) {
+  checkPgoFirst130EntriesSixCellsSixTrps(true, true);
+}
+
+TEST(EJitCrossCoreRuntime,
+     RepresentativeSamplingDoesNotWaitForWorkerAndRetriesWithoutProducer) {
+  checkPeerExecutes64T1AndConsumesOwnerTier2(/*Bound=*/false,
+                                          /*PauseSampling=*/true);
+}
+
+TEST(EJitCrossCoreRuntime, RepresentativeRetriesAfterBundleWithoutProducer) {
+  checkPeerExecutes64T1AndConsumesOwnerTier2(false, true, 2);
+}
+
+TEST(EJitCrossCoreRuntime, RepresentativeRetriesAfterLinkWithoutProducer) {
+  checkPeerExecutes64T1AndConsumesOwnerTier2(false, true, 3);
 }
 
 TEST(EJitCrossCoreRuntime,
@@ -2258,15 +3202,17 @@ void checkCandidateAotFallback(EJitCandidateLimits Limits,
   const EJitDimPair Dims[] = {{RepresentativeRuntime::cellSlot(), 0},
                               {RepresentativeRuntime::trpSlot(), 1}};
   EJitCoreId::setCurrentForTest(16);
+  uint64_t BudgetToken = 0;
   auto Budget = PP->compileOrGet(RepresentativeRuntime::funcIndex(), Dims, 2,
-                                 nullptr);
-  EXPECT_EQ(Budget.status, EJitCompileOrGetStatus::PgoAdmissionDeferred)
-      << "candidate rejection must be a real AOT fallback, not a "
-         "private Tier-1 grant";
+                                 nullptr, nullptr, 0, &BudgetToken);
+  ASSERT_EQ(Budget.status, EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_NE(BudgetToken, 0u);
   EXPECT_EQ(Budget.fnPtr, nullptr);
   EXPECT_FALSE(Budget.hasReadToken);
   if (Budget.hasReadToken)
     PP->releaseRead(Budget.bucketIndex);
+  for (unsigned Wait = 0; Wait != 1000 && OP->liveRequestAttemptCount(); ++Wait)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
   auto OwnerMeta = Owner.representativeDriverMetadataForTest();
   if (MissingBinding)
@@ -2277,31 +3223,9 @@ void checkCandidateAotFallback(EJitCandidateLimits Limits,
   EXPECT_EQ(OwnerMeta.candidateBindings, 0u);
   EXPECT_EQ(OP->liveRequestAttemptCount(), 0u);
   EXPECT_EQ(OP->pendingCount(), 0u);
-  if (MissingBinding)
-    return;
-
-  // A bound-pointer request is a conservative independent route. The first
-  // call performs the real owner classification; the next one must be allowed
-  // ordinary PGO admission even though the candidate directory is exhausted.
-  uint32_t BoundValue = 19;
-  auto Bound = PP->compileOrGet(RepresentativeRuntime::funcIndex(), Dims, 2,
-                                nullptr, &BoundValue, sizeof(BoundValue), 0);
-  EXPECT_NE(Bound.status, EJitCompileOrGetStatus::PgoAdmissionDeferred);
-  EXPECT_NE(Bound.status, EJitCompileOrGetStatus::InvalidParam);
-  if (Bound.hasReadToken)
-    PP->releaseRead(Bound.bucketIndex);
-  std::this_thread::sleep_for(std::chrono::milliseconds(2));
-  auto BoundAdmission =
-      PP->compileOrGet(RepresentativeRuntime::funcIndex(), Dims, 2, nullptr,
-                       &BoundValue, sizeof(BoundValue), 0);
-  EXPECT_NE(BoundAdmission.status, EJitCompileOrGetStatus::PgoAdmissionDeferred);
-  EXPECT_NE(BoundAdmission.status, EJitCompileOrGetStatus::InvalidParam);
-  if (BoundAdmission.hasReadToken)
-    PP->releaseRead(BoundAdmission.bucketIndex);
 }
 
-TEST(EJitCrossCoreRuntime,
-     CandidateBudgetUsesAotAdmissionAndBoundPointerStaysIndependent) {
+TEST(EJitCrossCoreRuntime, CandidateGroupBudgetUsesAotAdmission) {
   EJitCandidateLimits Limits;
   Limits.maxGroups = 0;
   checkCandidateAotFallback(Limits);
@@ -2454,42 +3378,26 @@ TEST(EJitCrossCoreRuntime,
   EJitCoreId::setCurrentForTest(16);
   EXPECT_FALSE(PP->submitRepresentativeDispatch(Late));
 
-  // The next same-group waiter forces owner refresh/re-election. Reclassify
-  // cell 1 immediately; its new attempt must not inherit cell 1's old token.
-  const EJitDimPair ReentryDims[] = {
-      {RepresentativeRuntime::cellSlot(), 1},
-      {RepresentativeRuntime::trpSlot(), 1}};
+  // No producer retries: worker maintenance must retire the cancelled session
+  // and elect a surviving waiter even while peers only inspect cache state.
   void *NewT1 = nullptr;
   for (unsigned Try = 0; Try != 8192 && !NewT1; ++Try) {
     EJitCoreId::setCurrentForTest(16);
-    auto R = PP->compileOrGet(RepresentativeRuntime::funcIndex(), ReentryDims,
-                              2, nullptr);
-    if (R.fnPtr) {
-      NewT1 = R.fnPtr;
-      if (R.hasReadToken)
-        PP->releaseRead(R.bucketIndex);
-    } else if (R.hasReadToken) {
-      PP->releaseRead(R.bucketIndex);
-    }
-    if (!NewT1) {
-      // Maintenance may elect any surviving waiter; retrying cell 1 must not
-      // require that cell to win the next election.
-      EJitGroupDiagnostics D;
-      EJitGroupSnapshot S;
-      EJitFrozenProfileBundle B;
-      size_t Groups = 0;
-      if (Owner.representativeSnapshot(D, S, Groups, B) && S.hasRepresentative &&
-          S.representative.generation > BeforeS.representative.generation) {
-        const EJitDimPair ElectedDims[] = {
-            {RepresentativeRuntime::cellSlot(),
-             static_cast<uint32_t>(S.representative.logicalKey & 255)},
-            {RepresentativeRuntime::trpSlot(), 1}};
-        auto Elected = PP->compileOrGet(RepresentativeRuntime::funcIndex(),
-                                        ElectedDims, 2, nullptr);
-        NewT1 = Elected.fnPtr;
-        if (Elected.hasReadToken)
-          PP->releaseRead(Elected.bucketIndex);
-      }
+    EJitGroupDiagnostics D;
+    EJitGroupSnapshot S;
+    EJitFrozenProfileBundle B;
+    size_t Groups = 0;
+    if (Owner.representativeSnapshot(D, S, Groups, B) && S.hasRepresentative &&
+        S.representative.generation > BeforeS.representative.generation) {
+      const EJitDimPair ElectedDims[] = {
+          {RepresentativeRuntime::cellSlot(),
+           static_cast<uint32_t>(S.representative.logicalKey & 255)},
+          {RepresentativeRuntime::trpSlot(), 1}};
+      auto Elected = PP->tryCacheHit(RepresentativeRuntime::funcIndex(),
+                                     ElectedDims, 2);
+      NewT1 = Elected.fnPtr;
+      if (Elected.hasReadToken)
+        PP->releaseRead(Elected.bucketIndex);
     }
     if (!NewT1)
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -2540,31 +3448,38 @@ TEST(EJitCrossCoreRuntime,
     const EJitDimPair CurrentDims[] = {
         {RepresentativeRuntime::cellSlot(), Cell},
         {RepresentativeRuntime::trpSlot(), 1}};
-    auto Current = PP->compileOrGet(RepresentativeRuntime::funcIndex(),
-                                     CurrentDims, 2, nullptr);
     uint64_t Token = 0;
-    if (Current.hasReadToken) {
-      for (const auto &Slot : OP->state()->buckets[Current.bucketIndex].slots)
-        if (Slot.fnPtr.loadAcquire() == reinterpret_cast<uintptr_t>(Current.fnPtr))
-          Token = Slot.attemptToken;
-      PP->releaseRead(Current.bucketIndex);
+    for (unsigned Try = 0; Try != 4096 && !Token; ++Try) {
+      auto Current = PP->compileOrGet(RepresentativeRuntime::funcIndex(),
+                                       CurrentDims, 2, nullptr);
+      if (Current.hasReadToken) {
+        for (const auto &Slot : OP->state()->buckets[Current.bucketIndex].slots)
+          if (Slot.fnPtr.loadAcquire() == reinterpret_cast<uintptr_t>(Current.fnPtr))
+            Token = Slot.attemptToken;
+        PP->releaseRead(Current.bucketIndex);
+      }
+      if (!Token)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     ASSERT_NE(Token, 0u);
-    for (uint32_t Other : {0u, 1u, 2u, 3u}) {
-      if (Other == Cell)
-        continue;
-      const EJitDimPair Dims[] = {{RepresentativeRuntime::cellSlot(), Other},
-                                  {RepresentativeRuntime::trpSlot(), 1}};
-      for (unsigned Try = 0; Try != 512; ++Try) {
+    for (unsigned Try = 0; Try != 512; ++Try) {
+      // The async miss does not report which candidate the worker has
+      // admitted. Keep offering all three exact identities until all joined.
+      for (uint32_t Offset = 0; Offset != 4; ++Offset) {
+        const uint32_t Other = (Try + Offset) % 4;
+        if (Other == Cell)
+          continue;
+        const EJitDimPair Dims[] = {{RepresentativeRuntime::cellSlot(), Other},
+                                    {RepresentativeRuntime::trpSlot(), 1}};
         auto R = PP->compileOrGet(RepresentativeRuntime::funcIndex(), Dims, 2,
                                    nullptr);
         if (R.hasReadToken)
           PP->releaseRead(R.bucketIndex);
         ASSERT_EQ(R.fnPtr, nullptr);
-        if (R.status == EJitCompileOrGetStatus::PgoAdmissionDeferred)
-          break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
+      if (Owner.representativeDriverMetadataForTest().waiters >= 3)
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     const auto Old = Owner.representativeDriverMetadataForTest();
     ASSERT_GE(Old.waiters, 3u);

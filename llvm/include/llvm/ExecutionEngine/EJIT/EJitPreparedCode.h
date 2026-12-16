@@ -39,6 +39,13 @@ struct EJitCodeBinding {
   bool operator==(const EJitCodeBinding &Other) const;
 };
 
+struct EJitPipelineStats {
+  uint64_t candidate = 0;
+  uint64_t final = 0;
+  uint64_t ordinary = 0;
+  uint64_t independentPrepared = 0;
+};
+
 /// Stable fingerprint of the exact resolved binding set. The result is
 /// independent of registration order and excludes symbols that the module did
 /// not actually reference. It is used as an identity scope component only;
@@ -108,7 +115,7 @@ struct EJitIdentityDiagnosticOptions {
 };
 
 struct EJitCandidateLimits {
-  uint32_t maxGroups = 128;
+  uint32_t maxGroups = 4096;
   uint64_t maxIdentityBytes = 16 * 1024 * 1024;
   uint64_t maxModuleBytes = 1024 * 1024;
 };
@@ -177,9 +184,16 @@ struct EJitPreparedCodeLimits {
   uint64_t maxModuleBytes = 1024 * 1024;
   uint64_t maxDefinedDataBytes = 1024 * 1024;
   uint64_t maxIdentityBytes = 16 * 1024 * 1024;
-  uint32_t maxCodeObjects = 128;
+  uint32_t maxCodeObjects = 4096;
   uint32_t maxIRNodes = 262144;
 };
+
+/// Before optimization, convert one exactly registered data definition to an
+/// external declaration. True means converted; retain the binding for
+/// resolution and identity. False means absent, already declared (resolve
+/// normally), or an unqualified local (do not bind). Invalid registrations,
+/// including callable bindings, fail without changing IR.
+Expected<bool> EJitExternalizeBoundData(Module &M, const EJitCodeBinding &B);
 
 /// Full comparison material, never a proof based on digest alone. Kept
 /// separate so an audit can use the same exact comparator without emitting.
@@ -212,7 +226,8 @@ public:
   static Expected<std::unique_ptr<EJitPreparedCode>>
   create(orc::ThreadSafeModule FinalModule, EJitCodeIdentityScope Scope,
          ArrayRef<EJitCodeBinding> Bindings,
-         const EJitPreparedCodeLimits &Limits = {});
+         const EJitPreparedCodeLimits &Limits = {},
+         orc::ThreadSafeModule *IndependentModule = nullptr);
   const EJitFinalCodeIdentity &identity() const { return identity_; }
 
 private:

@@ -56,8 +56,8 @@ namespace ejit {
 /// value so a partially-zeroed or foreign blob is rejected.
 constexpr uint32_t kEJitSharedAbiMagic = 0x456A5370u; // "EjSp"
 
-/// ABI v26. Bump on any layout change; peers must match the owner's ABI,
-/// generation and registration fingerprint before resolving an entry.
+/// Shared ABI. Bump on a layout or protocol change; peers must match the owner's
+/// ABI, generation and registration fingerprint before resolving an entry.
 ///
 /// Published code and counters use separate page ranges. On a fixed RX
 /// pool, each core prepares executable pages and makes only the counter
@@ -71,8 +71,16 @@ constexpr uint32_t kEJitSharedAbiMagic = 0x456A5370u; // "EjSp"
 /// attempt token; the shared blob keeps bounded live and completed attempts.
 /// Tier-1 dispatch counts and quota closure are tied to each published attempt.
 /// Peer commands use incarnation-bound mailbox leases. v26 combines this
-/// protocol with the consolidated spec5 pool layout.
-constexpr uint32_t kEJitSharedAbiVersion = 26u;
+/// protocol with the consolidated spec5 pool layout. v27 tags the exact
+/// published Tier-1 attempt that needs a representative dispatch reply.
+/// v28 routes cold peer admission through the worker queue without a reply.
+/// v29 also routes representative sampling progress and Tier-2 claims to the
+/// worker, using the published slot's exact quota instead of per-call replies.
+/// v30 expands live request storage and adds pressure diagnostics. All cores
+/// must agree on both this ABI and the configured request-attempt capacity.
+/// v31 retains deferred sampling admissions and indexes live requests by
+/// function for exact-identity coalescing without a global hot-miss scan.
+constexpr uint32_t kEJitSharedAbiVersion = 31u;
 
 /// Sentinel "no core" id. Out of any plausible core-id range.
 constexpr uint32_t kEJitInvalidCoreId = 0xFFFFFFFFu;

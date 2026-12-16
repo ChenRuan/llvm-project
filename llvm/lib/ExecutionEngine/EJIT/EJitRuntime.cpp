@@ -907,6 +907,19 @@ void ejit_taskpool_print_stats() {
   if (EJitSharedTaskPool *sp = gEJIT ? gEJIT->sharedTaskPool() : nullptr) {
     EJitSharedDiagnostics d;
     sp->getDiagnostics(d);
+    EJIT_DIAG_RAW("  admission waiting=%u resumed=%llu coalesced=%llu",
+                  d.admissionWaiting,
+                  static_cast<unsigned long long>(d.admissionResumed),
+                  static_cast<unsigned long long>(d.attemptCoalesced));
+    EJIT_DIAG_RAW("  attempts live=%u/%u highwater=%u resumed=%llu "
+                  "reject_full=%llu reject_busy=%llu reject_stale=%llu "
+                  "reject_token=%llu",
+                  d.attemptLiveCount, d.attemptCapacity, d.attemptHighWater,
+                  static_cast<unsigned long long>(d.attemptResumed),
+                  static_cast<unsigned long long>(d.attemptRejectedFull),
+                  static_cast<unsigned long long>(d.attemptRejectedBusy),
+                  static_cast<unsigned long long>(d.attemptRejectedStale),
+                  static_cast<unsigned long long>(d.attemptRejectedToken));
     EJIT_DIAG_RAW("  initState=%u ownerCore=%u gen=%u lastInitErr=%u "
                   "initAttempts=%u share=%u",
                   d.initState, d.ownerCoreId, d.generation, d.lastInitError,
@@ -923,6 +936,47 @@ void ejit_taskpool_print_stats() {
                   static_cast<unsigned long long>(d.tier1Compiles),
                   static_cast<unsigned long long>(d.tier2Compiles),
                   static_cast<unsigned long long>(d.profileMergeFails));
+    EJIT_DIAG_RAW("  pgo owner_ready=%u owner_serviced=%llu "
+                  "(worker-local priority queue)",
+                  d.ownerPgoReady,
+                  static_cast<unsigned long long>(d.ownerPgoServiced));
+#ifdef EJIT_DIAG_ENABLE
+    if (auto *Driver = gEJIT->compileDriver()) {
+      const auto Counts = Driver->pipelineStats();
+      EJIT_DIAG_RAW(
+          "  pipeline candidate=%llu final=%llu ordinary=%llu "
+          "independent_prepared=%llu (completed worker-step snapshot)",
+          static_cast<unsigned long long>(Counts.candidate),
+          static_cast<unsigned long long>(Counts.final),
+          static_cast<unsigned long long>(Counts.ordinary),
+          static_cast<unsigned long long>(Counts.independentPrepared));
+    }
+    for (uint32_t I = 0; I < kEJitSharedMaxConcurrentProfiles; ++I) {
+      const auto P = sp->getPgoProgress(I);
+      if (!P.active)
+        continue;
+      const char *Stage =
+          P.busy                                   ? "SNAPSHOT_BUSY"
+          : !P.attemptToken                        ? "LEGACY_UNTRACKED"
+          : !P.liveAttempt                         ? "ATTEMPT_MISSING"
+          : (P.flags & EJitAttemptCancelRequested) ? "CANCELLING"
+          : (P.flags & EJitAttemptCompileActive)   ? "COMPILING_OR_DRAINING"
+          : (P.flags & EJitAttemptQueueOwned)      ? "QUEUED"
+          : P.hasTier1 && P.samples == P.limit     ? "T2_WAIT_QUEUE"
+          : P.hasTier1                             ? "SAMPLING"
+                                                   : "WAIT_T1_OR_PUBLICATION";
+      EJIT_DIAG_RAW("  pgo progress func=%u attempt=%llu stage=%s "
+                    "samples=%llu/%llu t1=%u flags=0x%x claim=%llu "
+                    "bucket_readers=%u snapshot=%s",
+                    P.funcIndex,
+                    static_cast<unsigned long long>(P.attemptToken), Stage,
+                    static_cast<unsigned long long>(P.samples),
+                    static_cast<unsigned long long>(P.limit),
+                    static_cast<unsigned>(P.hasTier1), P.flags,
+                    static_cast<unsigned long long>(P.functionClaim), P.readers,
+                    P.busy ? "busy" : "ok");
+    }
+#endif
   }
   // Diagnostic: dump the inline-cache slot registry to help diagnose
   // why cacheHits keeps growing despite icache being enabled. Hand the

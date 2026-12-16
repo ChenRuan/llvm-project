@@ -164,6 +164,11 @@ public:
   Error loadBitcodeModule(StringRef bitcodeData, uint64_t cacheKey,
                           const std::string &origFnName);
 
+  /// Emit an already optimized, non-shareable Tier-2 module in an isolated
+  /// specialization JITDylib. Does not run the optimizer again.
+  Error loadOptimizedModule(orc::ThreadSafeModule Module, uint64_t cacheKey,
+                            const std::string &origFnName);
+
   /// Look up a compiled function symbol in the specialization JITDylib
   /// identified by cacheKey.
   Expected<void *> lookup(uint64_t cacheKey, const std::string &name);
@@ -178,12 +183,17 @@ public:
   /// EJitPreparedCode, WITHOUT linking anything. The caller compares the
   /// returned identity with the generation's physical object and only then
   /// emits or reuses. Returns an error (never a partial object) when the module
-  /// cannot be shared or a referenced external symbol has no effective binding;
-  /// the caller must then fall back to the ordinary ORC route for that request.
+  /// cannot be shared or a referenced external symbol has no effective binding.
+  /// On a sharing-eligibility rejection, IndependentModule receives the final
+  /// IR for loadOptimizedModule; invalid modules and budget failures do not.
   Expected<std::unique_ptr<EJitPreparedCode>>
   prepareFinalCode(StringRef bitcodeData, uint64_t cacheKey,
                    const std::string &origFnName,
-                   const EJitCodeIdentityScope &Scope);
+                   const EJitCodeIdentityScope &Scope,
+                   orc::ThreadSafeModule *IndependentModule = nullptr);
+
+  using PipelineStats = EJitPipelineStats;
+  PipelineStats pipelineStats() const;
 
   /// The owner-side prepared-code emitter of this engine, created on first use
   /// and owned by the engine (so it is destroyed before the LLJIT it links
@@ -242,6 +252,8 @@ public:
 #endif
 
 private:
+  Error loadNormalizedModule(orc::ThreadSafeModule Module, uint64_t cacheKey,
+                             const std::string &origFnName, bool Optimized);
   struct Impl;
   std::unique_ptr<Impl> P;
 };

@@ -979,13 +979,13 @@ TEST_F(SharedTaskPoolTest, PeerRequestsPeriodConstRankingFromOwnerWorker) {
   EJitCoreId::setCurrentForTest(1);
   ASSERT_EQ(peer.init(), EJitSharedTaskPool::InitResult::AttachedReady);
 
-  // Keep a request outstanding across every ranking ticket. An idle-only
-  // service policy would drain the queue (or starve under continuous load).
+  // Each ranking ticket is served even with compile work queued. The same
+  // worker turn must also dequeue work, rather than starving compilation.
   for (unsigned i = 0; i != 32; ++i) {
     ASSERT_EQ(peer.compileOrGet(i, nullptr, 0, nullptr).status,
               EJitCompileOrGetStatus::EnqueuedPending);
     ASSERT_TRUE(peer.requestPeriodConstRanking());
-    EXPECT_EQ(state_->dequeuePos.loadAcquire(), i);
+    EXPECT_EQ(state_->dequeuePos.loadAcquire(), i + 1);
     driveOwnerOnRequesterIdle(&drive, 1);
   }
   EXPECT_EQ(owner.workerConsumeLoops(), 64u);
@@ -1663,6 +1663,77 @@ TEST_F(SharedTaskPoolTest, BatchPgoTier2AutoPublishesWhenQueueDrains) {
 }
 
 #ifdef EJIT_CODE_POOL_BATCHED_PUBLISH
+TEST_F(SharedTaskPoolTest,
+       BatchPgoPublishesClosedQuotaDespiteContinuousPeerCandidates) {
+  BatchPublishCtx Batch;
+  Batch.tier1ReadyImmediately = true;
+  EJitSharedTaskPool Owner, Peer;
+  EJitCoreId::setCurrentForTest(0);
+  Owner.bind(state_.get());
+  Owner.setCompiler(&mockBatchCompile, &Batch);
+  Owner.setCodeRangeProvider(&mockBatchRange, &Batch);
+  Owner.setCodeBatchCallbacks(&mockBatchReady, &mockBatchFlush, &Batch);
+  Owner.setMode(EJitCompileMode::Async);
+  Owner.setPgoEnabled(true, 64, /*maxConcurrentProfiles=*/1);
+  ASSERT_TRUE(Owner.setRequestAttemptsEnabled(true));
+  Owner.setRepresentativeSharingEnabled(true);
+  Owner.setSamplingAdmissionCallback(
+      +[](void *, uint32_t, const EJitDimPair *, uint32_t, uint32_t, uint64_t) {
+        return EJitSharedTaskPool::SamplingAdmission::Independent;
+      }, nullptr);
+  ASSERT_EQ(Owner.init(), EJitSharedTaskPool::InitResult::BecameOwner);
+  ASSERT_EQ(Owner.compileOrGet(52, nullptr, 0, nullptr).status,
+            EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  for (unsigned I = 0; I != 64; ++I) {
+    auto Hit = Owner.tryCacheHit0D(52);
+    ASSERT_NE(Hit.fnPtr, nullptr);
+    if (Hit.hasReadToken)
+      Owner.releaseRead(Hit.bucketIndex);
+  }
+
+  EJitCoreId::setCurrentForTest(1);
+  Peer.bind(state_.get());
+  Peer.setMode(EJitCompileMode::Async);
+  Peer.setRepresentativeSharingEnabled(true);
+  ASSERT_EQ(Peer.init(), EJitSharedTaskPool::InitResult::AttachedReady);
+  auto EnqueueCandidate = [&](uint32_t Func) {
+    EJitCoreId::setCurrentForTest(1);
+    auto R = Peer.compileOrGet(Func, nullptr, 0, nullptr);
+    EXPECT_EQ(R.status, EJitCompileOrGetStatus::EnqueuedPending);
+    EJitCoreId::setCurrentForTest(0);
+  };
+  EnqueueCandidate(100);
+  EnqueueCandidate(101);
+  ASSERT_TRUE(Owner.pollOne()); // Link T2, retaining the old T1 cache slot.
+  ASSERT_EQ(Owner.pendingPublishCount(), 1u);
+  ASSERT_EQ(Batch.flushCalls, 0u);
+  EXPECT_EQ(Owner.workerPollOnce(), EJitWorkerStep::Consumed);
+  EXPECT_EQ(Batch.flushCalls, 1u);
+  EXPECT_EQ(Owner.pendingPublishCount(), 0u);
+  EXPECT_NE(state_->enqueuePos.loadAcquire(), state_->dequeuePos.loadAcquire());
+  for (unsigned I = 0; I != 8; ++I) {
+    // The business workload keeps the candidate queue nonempty even when
+    // the profile admission limit prevents another T1 from starting.
+    EnqueueCandidate(102 + I);
+    ASSERT_NE(state_->enqueuePos.loadAcquire(), state_->dequeuePos.loadAcquire());
+    EXPECT_EQ(Owner.workerPollOnce(), EJitWorkerStep::Consumed);
+  }
+  EXPECT_EQ(Batch.flushCalls, 1u);
+  EXPECT_EQ(Owner.pendingPublishCount(), 0u);
+  EXPECT_NE(state_->enqueuePos.loadAcquire(), state_->dequeuePos.loadAcquire());
+  auto *Slot = findReadySlot(52);
+  ASSERT_NE(Slot, nullptr);
+  EXPECT_EQ(Slot->tier.loadAcquire(), kEJitTierPgoUse);
+  ASSERT_GE(Batch.compileOrder.size(), 2u);
+  EXPECT_EQ(Batch.compileOrder[1].t1DispatchCount, 64u);
+  EJitSharedDiagnostics D{};
+  Owner.getDiagnostics(D);
+  EXPECT_EQ(D.tier2Compiles, 1u);
+  EXPECT_GE(D.pgoCompletedFunctions, 1u);
+  EXPECT_GT(D.pgoDeferredMisses, 0u);
+}
+
 TEST_F(SharedTaskPoolTest, BatchPgoAutoPublishWaitsForQueuedTier1) {
   BatchPublishCtx Batch;
   Batch.tier1ReadyImmediately = true;
@@ -1704,6 +1775,55 @@ TEST_F(SharedTaskPoolTest, BatchPgoAutoPublishWaitsForQueuedTier1) {
   EXPECT_EQ(Owner.workerPollOnce(), EJitWorkerStep::Consumed);
   EXPECT_EQ(Batch.flushCalls, 1u);
   EXPECT_EQ(Owner.pendingPublishCount(), 0u);
+}
+
+TEST_F(SharedTaskPoolTest, RepresentativePublishFailureRetriesWithoutProducer) {
+  BatchPublishCtx Batch;
+  Batch.tier1ReadyImmediately = true;
+  EJitSharedTaskPool Owner;
+  EJitCoreId::setCurrentForTest(0);
+  Owner.bind(state_.get());
+  Owner.setCompiler(&mockBatchCompile, &Batch);
+  Owner.setCodeRangeProvider(&mockBatchRange, &Batch);
+  Owner.setCodeBatchCallbacks(&mockBatchReady, &mockBatchFlush, &Batch);
+  Owner.setMode(EJitCompileMode::Async);
+  Owner.setPgoEnabled(true, 64, 1);
+  ASSERT_TRUE(Owner.setRequestAttemptsEnabled(true));
+  Owner.setRepresentativeSharingEnabled(true);
+  Owner.setSamplingAdmissionCallback(
+      +[](void *, uint32_t, const EJitDimPair *, uint32_t, uint32_t, uint64_t) {
+        return EJitSharedTaskPool::SamplingAdmission::Independent;
+      },
+      nullptr);
+  ASSERT_EQ(Owner.init(), EJitSharedTaskPool::InitResult::BecameOwner);
+  ASSERT_EQ(Owner.compileOrGet(52, nullptr, 0, nullptr).status,
+            EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  for (unsigned I = 0; I < 64; ++I) {
+    auto R = Owner.tryCacheHit0D(52);
+    ASSERT_TRUE(R.hasReadToken);
+    Owner.releaseRead(R.bucketIndex);
+  }
+  ASSERT_TRUE(Owner.pollOne());
+  ASSERT_EQ(Owner.pendingPublishCount(), 1u);
+  Batch.failFlush = true;
+  Owner.workerPollOnce();
+  EXPECT_EQ(Batch.flushCalls, 1u);
+  EXPECT_EQ(state_->pgoActiveFunctionCount.loadAcquire(), 1u);
+  EXPECT_EQ(findReadySlot(52)->tier.loadAcquire(), kEJitTierInstrumented);
+  // A failing platform hook must neither recompile T2 nor spin on every turn.
+  for (unsigned I = 0; I < 8; ++I)
+    Owner.workerPollOnce();
+  EXPECT_EQ(Batch.flushCalls, 1u);
+  Batch.failFlush = false;
+  Owner.workerPollOnce();
+  EXPECT_EQ(Batch.flushCalls, 2u);
+  EXPECT_EQ(Batch.compileOrder.size(), 2u);
+  EXPECT_EQ(Batch.compileOrder.back().t1DispatchCount, 64u);
+  EXPECT_EQ(findReadySlot(52)->tier.loadAcquire(), kEJitTierPgoUse);
+  EXPECT_EQ(state_->pgoActiveFunctionCount.loadAcquire(), 0u);
+  EXPECT_EQ(Owner.liveRequestAttemptCount(), 0u);
+  EXPECT_EQ(Owner.pendingCount(), 0u);
 }
 
 TEST_F(SharedTaskPoolTest, BatchPgoFourTier2CompilesRetainWorkerThrottle) {
@@ -3639,7 +3759,7 @@ TEST_F(SharedTaskPoolTest, FourKAbiVersionAndRangeFieldSemantics) {
   // publish/cancel/reset of the same bucket's observation identity. The v22
   // word lives in the bucket header padding, so the blob size and every slot
   // offset stay unchanged.
-  EXPECT_EQ(kEJitSharedAbiVersion, 25u);
+  EXPECT_EQ(kEJitSharedAbiVersion, 31u);
   EXPECT_EQ(offsetof(EJitSharedCacheBucket, observationLock), 12u);
   EXPECT_EQ(offsetof(EJitSharedCacheBucket, slots), 16u);
   EXPECT_TRUE(std::is_standard_layout<EJitSharedPoolSplit>::value);
@@ -8029,11 +8149,431 @@ TEST_F(SharedTaskPoolTest, AsyncServiceUnavailableWithoutAWorker) {
   EXPECT_FALSE(owner.asyncServiceAvailable());
 }
 
+class AsyncRepresentativeDispatchTest : public SharedTaskPoolTest {
+protected:
+  static constexpr uint32_t Func = 79;
+  EJitSharedTaskPool Pool;
+  EJitCompileRequest Identity{};
+  EJitSharedCacheSlot *Slot = nullptr;
+
+  void SetUp() override {
+    SharedTaskPoolTest::SetUp();
+    Pool.setPgoEnabled(true, 64, 4);
+    Pool.setRepresentativeSharingEnabled(true);
+    bringUpOwner(Pool, false, true);
+    Pool.setCompiler(
+        +[](void *Ctx, const EJitCompileRequest &Req, void **Out) {
+          auto &T = *static_cast<AsyncRepresentativeDispatchTest *>(Ctx);
+          if (decodeReqTier(Req.funcIndex) == kEJitTierInstrumented) {
+            T.Identity = Req;
+            if (!T.Pool.markRequestAttemptRepresentativeT1(Req))
+              return false;
+          }
+          return mockCompile(nullptr, Req, Out);
+        }, this);
+    Pool.setSamplingAdmissionCallback(
+        +[](void *, uint32_t, const EJitDimPair *, uint32_t, uint32_t, uint64_t) {
+          return EJitSharedTaskPool::SamplingAdmission::Grant;
+        }, nullptr);
+    Pool.setDispatchObserver(
+        +[](void *, const EJitSharedTaskPool::DispatchObservation &) {
+          ADD_FAILURE() << "production dispatch must not call a sync observer";
+          return false;
+        }, nullptr);
+    ASSERT_EQ(Pool.compileOrGet(Func, nullptr, 0, nullptr).status,
+              EJitCompileOrGetStatus::EnqueuedPending);
+    ASSERT_TRUE(Pool.pollOne());
+    Slot = findReadySlot(Func);
+    ASSERT_NE(Slot, nullptr);
+    ASSERT_EQ(Slot->representativeT1.loadAcquire(), 1u);
+  }
+
+  void resolveWhileLocked(EJitAtomicU32 &Lock, bool ExpectGrant) {
+    Lock.storeRelease(1);
+    std::atomic<bool> Returned{false};
+    EJitSharedTaskPool::CompileOrGetResult Hit;
+    std::thread Caller([&] {
+      EJitCoreId::setCurrentForTest(0);
+      Hit = Pool.tryCacheHit0D(Func);
+      Returned.store(true, std::memory_order_release);
+    });
+    const auto Deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(500);
+    while (!Returned.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < Deadline)
+      std::this_thread::yield();
+    const bool Nonblocking = Returned.load(std::memory_order_acquire);
+    Lock.storeRelease(0);
+    Caller.join();
+    EXPECT_TRUE(Nonblocking);
+    EXPECT_EQ(Hit.fnPtr != nullptr, ExpectGrant);
+    EXPECT_EQ(Hit.hasReadToken, ExpectGrant);
+    EXPECT_TRUE(Hit.fastPathTerminal);
+    if (Hit.hasReadToken)
+      Pool.releaseRead(Hit.bucketIndex);
+  }
+};
+
+TEST_F(AsyncRepresentativeDispatchTest,
+       BusyObservationAndAttemptLocksNeverMakeBusinessWait) {
+  ASSERT_NE(Slot, nullptr);
+  auto &Bucket = state_->buckets[bucketOfIdentity(Func, nullptr, 0)];
+  resolveWhileLocked(Bucket.observationLock, false);
+  EXPECT_EQ(Slot->t1DispatchCount.loadAcquire(), 0u);
+  EXPECT_EQ(Bucket.readers.loadAcquire(), 0u);
+  EJitSharedTaskPool::DispatchObservation Obs;
+  Bucket.observationLock.storeRelease(1);
+  EXPECT_EQ(Pool.readRepresentativeDispatch(Identity, Obs),
+            EJitSharedTaskPool::DispatchSnapshot::Busy);
+  Bucket.observationLock.storeRelease(0);
+
+  for (auto &Command : state_->representativeCommands)
+    Command.state.storeRelease(static_cast<uint32_t>(
+        EJitSharedRepresentativeCommandState::Filling));
+  resolveWhileLocked(state_->attemptLock, true);
+  EXPECT_EQ(Slot->t1DispatchCount.loadAcquire(), 1u);
+  for (auto &Command : state_->representativeCommands)
+    Command.state.storeRelease(static_cast<uint32_t>(
+        EJitSharedRepresentativeCommandState::Free));
+
+  // Six concurrent callers compete for the remaining 63 grants, with no
+  // worker available. Denied lookups do not consume the quota or leak tokens.
+  std::atomic<unsigned> Granted{1};
+  std::vector<std::thread> Callers;
+  for (unsigned I = 0; I != 6; ++I)
+    Callers.emplace_back([&] {
+      EJitCoreId::setCurrentForTest(0);
+      for (unsigned Try = 0; Try != 4096 && Granted.load() < 64; ++Try) {
+        auto Hit = Pool.tryCacheHit0D(Func);
+        if (Hit.fnPtr) {
+          EXPECT_TRUE(Hit.hasReadToken);
+          ++Granted;
+        }
+        if (Hit.hasReadToken)
+          Pool.releaseRead(Hit.bucketIndex);
+      }
+    });
+  for (auto &Caller : Callers)
+    Caller.join();
+  EXPECT_EQ(Granted.load(), 64u);
+  EXPECT_EQ(Slot->t1DispatchCount.loadAcquire(), 64u);
+  EXPECT_EQ(Bucket.readers.loadAcquire(), 0u);
+  EXPECT_EQ(Pool.pendingCount(), 0u);
+  EXPECT_EQ(Pool.tryCacheHit0D(Func).fnPtr, nullptr);
+  ASSERT_EQ(Pool.readRepresentativeDispatch(Identity, Obs),
+            EJitSharedTaskPool::DispatchSnapshot::Observed);
+  EXPECT_EQ(Obs.count, 64u);
+  EXPECT_TRUE(Obs.closedQuota);
+  Pool.failNextTier2QueuePushForTest();
+  Pool.enqueueObservedRepresentativeTier2(Obs);
+  EXPECT_EQ(Pool.pendingCount(), 0u);
+  Pool.enqueueObservedRepresentativeTier2(Obs);
+  EXPECT_EQ(Pool.pendingCount(), 1u);
+  Pool.enqueueObservedRepresentativeTier2(Obs);
+  EXPECT_EQ(Pool.pendingCount(), 1u);
+  ASSERT_TRUE(Pool.pollOne());
+  EXPECT_EQ(Slot->tier.loadAcquire(), kEJitTierPgoUse);
+  EXPECT_EQ(Pool.liveRequestAttemptCount(), 0u);
+  EXPECT_EQ(Pool.readRepresentativeDispatch(Identity, Obs),
+            EJitSharedTaskPool::DispatchSnapshot::Missing);
+}
+
+TEST_F(AsyncRepresentativeDispatchTest, TimeoutCannotCancelNewSamplingProgress) {
+  ASSERT_NE(Slot, nullptr);
+  auto Hit = Pool.tryCacheHit0D(Func);
+  ASSERT_TRUE(Hit.hasReadToken);
+  Pool.releaseRead(Hit.bucketIndex);
+  EXPECT_FALSE(Pool.cancelRequestAttempt(
+      Identity.attemptToken, EJitRequestAttemptReason::Cancelled, 0));
+  EJitSharedTaskPool::DispatchObservation Obs;
+  ASSERT_EQ(Pool.readRepresentativeDispatch(Identity, Obs),
+            EJitSharedTaskPool::DispatchSnapshot::Observed);
+  EXPECT_EQ(Obs.count, 1u);
+  EXPECT_TRUE(Pool.cancelRequestAttempt(
+      Identity.attemptToken, EJitRequestAttemptReason::Cancelled, 1));
+  EXPECT_EQ(Pool.readRepresentativeDispatch(Identity, Obs),
+            EJitSharedTaskPool::DispatchSnapshot::Missing);
+  // A stale, closed observation cannot queue T2 after its slot was cancelled.
+  Obs.closedQuota = true;
+  Pool.enqueueObservedRepresentativeTier2(Obs);
+  EXPECT_EQ(Pool.pendingCount(), 0u);
+  expectNoReaders();
+}
+
+TEST_F(AsyncRepresentativeDispatchTest,
+       ProgressSnapshotReportsQuotaAndBusyWithoutTakingSamples) {
+  auto P = Pool.getPgoProgress(0);
+  ASSERT_TRUE(P.active);
+  ASSERT_TRUE(P.liveAttempt);
+  ASSERT_TRUE(P.hasTier1);
+  EXPECT_FALSE(P.busy);
+  EXPECT_EQ(P.attemptToken, Identity.attemptToken);
+  EXPECT_EQ(P.samples, 0u);
+  EXPECT_EQ(P.limit, 64u);
+  EXPECT_EQ(P.readers, 0u);
+  for (unsigned I = 0; I < 63; ++I) {
+    auto R = Pool.tryCacheHit0D(Func);
+    ASSERT_TRUE(R.hasReadToken);
+    Pool.releaseRead(R.bucketIndex);
+  }
+  auto Last = Pool.tryCacheHit0D(Func);
+  ASSERT_TRUE(Last.hasReadToken);
+  P = Pool.getPgoProgress(0);
+  EXPECT_EQ(P.samples, 64u);
+  EXPECT_EQ(P.readers, 1u);
+  Pool.releaseRead(Last.bucketIndex);
+  auto &Bucket = state_->buckets[bucketOfIdentity(Func, nullptr, 0)];
+  state_->attemptLock.storeRelease(1);
+  EXPECT_TRUE(Pool.getPgoProgress(0).busy);
+  state_->attemptLock.storeRelease(0);
+  Bucket.observationLock.storeRelease(1);
+  EXPECT_TRUE(Pool.getPgoProgress(0).busy);
+  Bucket.observationLock.storeRelease(0);
+  EXPECT_EQ(Bucket.readers.loadAcquire(), 0u);
+  EXPECT_EQ(Slot->t1DispatchCount.loadAcquire(), 64u);
+  EXPECT_FALSE(Pool.getPgoProgress(kEJitSharedMaxConcurrentProfiles).active);
+  Pool.ownerShutdown();
+  EXPECT_FALSE(Pool.getPgoProgress(0).active);
+}
+
+TEST_F(AsyncRepresentativeDispatchTest,
+       ClosedRepresentativeOvertakesFullCandidateQueue) {
+  for (unsigned I = 0; I < 64; ++I) {
+    auto R = Pool.tryCacheHit0D(Func);
+    ASSERT_TRUE(R.hasReadToken);
+    Pool.releaseRead(R.bucketIndex);
+  }
+  EJitSharedTaskPool Peer;
+  EJitCoreId::setCurrentForTest(1);
+  Peer.bind(state_.get());
+  Peer.setMode(EJitCompileMode::Async);
+  Peer.setRepresentativeSharingEnabled(true);
+  ASSERT_EQ(Peer.init(), EJitSharedTaskPool::InitResult::AttachedReady);
+  for (uint32_t I = 0; I < kEJitSharedQueueSlots; ++I)
+    ASSERT_EQ(Peer.compileOrGet(100 + I, nullptr, 0, nullptr).status,
+              EJitCompileOrGetStatus::EnqueuedPending);
+  EJitCoreId::setCurrentForTest(0);
+  EJitSharedTaskPool::DispatchObservation Obs;
+  ASSERT_EQ(Pool.readRepresentativeDispatch(Identity, Obs),
+            EJitSharedTaskPool::DispatchSnapshot::Observed);
+  Pool.enqueueObservedRepresentativeTier2(Obs);
+  ASSERT_TRUE(Pool.pollOne());
+  EXPECT_EQ(Slot->tier.loadAcquire(), kEJitTierPgoUse);
+  EXPECT_EQ(state_->enqueuePos.loadAcquire() - state_->dequeuePos.loadAcquire(),
+            kEJitSharedQueueSlots);
+  EXPECT_EQ(state_->pgoActiveFunctionCount.loadAcquire(), 0u);
+  Pool.ownerShutdown();
+  EXPECT_EQ(Pool.liveRequestAttemptCount(), 0u);
+}
+
+TEST_F(AsyncRepresentativeDispatchTest, CancelledPriorityT2CannotPublish) {
+  for (unsigned I = 0; I < 64; ++I) {
+    auto R = Pool.tryCacheHit0D(Func);
+    ASSERT_TRUE(R.hasReadToken);
+    Pool.releaseRead(R.bucketIndex);
+  }
+  EJitSharedTaskPool::DispatchObservation Obs;
+  ASSERT_EQ(Pool.readRepresentativeDispatch(Identity, Obs),
+            EJitSharedTaskPool::DispatchSnapshot::Observed);
+  Pool.enqueueObservedRepresentativeTier2(Obs);
+  ASSERT_TRUE(Pool.cancelRequestAttempt(Identity.attemptToken));
+  ASSERT_TRUE(Pool.pollOne());
+  EXPECT_EQ(findReadySlot(Func), nullptr);
+  EXPECT_EQ(Pool.liveRequestAttemptCount(), 0u);
+  EXPECT_EQ(Pool.pendingCount(), 0u);
+  EXPECT_EQ(state_->pgoActiveFunctionCount.loadAcquire(), 0u);
+}
+
+TEST_F(AsyncRepresentativeDispatchTest,
+       ClosedRepresentativeOvertakesSameFunctionCandidate) {
+  EJitSharedTaskPool Peer;
+  Pool.setInstanceEnabled(0, 1, true);
+  EJitCoreId::setCurrentForTest(1);
+  Peer.bind(state_.get());
+  Peer.setMode(EJitCompileMode::Async);
+  Peer.setRepresentativeSharingEnabled(true);
+  ASSERT_EQ(Peer.init(), EJitSharedTaskPool::InitResult::AttachedReady);
+  for (uint32_t I = 0; I < 16; ++I)
+    ASSERT_EQ(Peer.compileOrGet(100 + I, nullptr, 0, nullptr).status,
+              EJitCompileOrGetStatus::EnqueuedPending);
+  const EJitDimPair Member[] = {{0, 1}};
+  ASSERT_EQ(Peer.compileOrGet(Func, Member, 1, nullptr).status,
+            EJitCompileOrGetStatus::EnqueuedPending);
+  const uint64_t MemberClaim = state_->inFlight[Func].loadAcquire();
+  ASSERT_NE(MemberClaim, 0u);
+  ASSERT_NE(MemberClaim, Identity.attemptToken);
+
+  EJitCoreId::setCurrentForTest(0);
+  for (unsigned I = 0; I < 64; ++I) {
+    auto R = Pool.tryCacheHit0D(Func);
+    ASSERT_TRUE(R.hasReadToken);
+    Pool.releaseRead(R.bucketIndex);
+  }
+  EJitSharedTaskPool::DispatchObservation Obs;
+  ASSERT_EQ(Pool.readRepresentativeDispatch(Identity, Obs),
+            EJitSharedTaskPool::DispatchSnapshot::Observed);
+  ASSERT_TRUE(Obs.closedQuota);
+  Pool.failNextTier2QueuePushForTest();
+  Pool.enqueueObservedRepresentativeTier2(Obs);
+  EXPECT_EQ(state_->inFlight[Func].loadAcquire(), MemberClaim);
+  EJitSharedDiagnostics FailedPush{};
+  Pool.getDiagnostics(FailedPush);
+  EXPECT_EQ(FailedPush.ownerPgoReady, 0u);
+  Pool.enqueueObservedRepresentativeTier2(Obs);
+  Pool.enqueueObservedRepresentativeTier2(Obs);
+  EJitSharedDiagnostics D{};
+  Pool.getDiagnostics(D);
+  ASSERT_EQ(D.ownerPgoReady, 1u)
+      << "same-function candidate must not block the closed representative";
+  bool FailedCompile = false;
+  Pool.setCompiler(
+      +[](void *Ctx, const EJitCompileRequest &Req, void **Out) {
+        auto &Failed = *static_cast<bool *>(Ctx);
+        if (!Failed && decodeReqTier(Req.funcIndex) == kEJitTierPgoUse) {
+          Failed = true;
+          *Out = nullptr;
+          return false;
+        }
+        return mockCompile(nullptr, Req, Out);
+      },
+      &FailedCompile);
+  ASSERT_TRUE(Pool.pollOne());
+  EXPECT_TRUE(FailedCompile);
+  EXPECT_EQ(Slot->tier.loadAcquire(), kEJitTierInstrumented);
+  EXPECT_EQ(Slot->t1DispatchCount.loadAcquire(), 64u);
+  EXPECT_EQ(state_->inFlight[Func].loadAcquire(), MemberClaim);
+  Pool.enqueueObservedRepresentativeTier2(Obs);
+  ASSERT_TRUE(Pool.pollOne());
+  EXPECT_EQ(Slot->tier.loadAcquire(), kEJitTierPgoUse);
+  EXPECT_EQ(state_->inFlight[Func].loadAcquire(), MemberClaim);
+  EXPECT_EQ(state_->enqueuePos.loadAcquire() - state_->dequeuePos.loadAcquire(),
+            17u);
+  EXPECT_EQ(state_->pgoActiveFunctionCount.loadAcquire(), 0u);
+  Pool.ownerShutdown();
+  EXPECT_EQ(Pool.liveRequestAttemptCount(), 0u);
+}
+
+TEST_F(AsyncRepresentativeDispatchTest,
+       CancellingPriorityT2PreservesSameFunctionMemberClaim) {
+  EJitSharedTaskPool Peer;
+  Pool.setInstanceEnabled(0, 1, true);
+  EJitCoreId::setCurrentForTest(1);
+  Peer.bind(state_.get());
+  Peer.setMode(EJitCompileMode::Async);
+  Peer.setRepresentativeSharingEnabled(true);
+  ASSERT_EQ(Peer.init(), EJitSharedTaskPool::InitResult::AttachedReady);
+  const EJitDimPair Member[] = {{0, 1}};
+  ASSERT_EQ(Peer.compileOrGet(Func, Member, 1, nullptr).status,
+            EJitCompileOrGetStatus::EnqueuedPending);
+  const uint64_t MemberClaim = state_->inFlight[Func].loadAcquire();
+  EJitCoreId::setCurrentForTest(0);
+  for (unsigned I = 0; I < 64; ++I) {
+    auto R = Pool.tryCacheHit0D(Func);
+    ASSERT_TRUE(R.hasReadToken);
+    Pool.releaseRead(R.bucketIndex);
+  }
+  EJitSharedTaskPool::DispatchObservation Obs;
+  ASSERT_EQ(Pool.readRepresentativeDispatch(Identity, Obs),
+            EJitSharedTaskPool::DispatchSnapshot::Observed);
+  Pool.enqueueObservedRepresentativeTier2(Obs);
+  ASSERT_TRUE(Pool.cancelRequestAttempt(Identity.attemptToken));
+  ASSERT_TRUE(Pool.pollOne());
+  EXPECT_EQ(findReadySlot(Func), nullptr);
+  EXPECT_EQ(state_->inFlight[Func].loadAcquire(), MemberClaim);
+  EXPECT_EQ(state_->pgoActiveFunctionCount.loadAcquire(), 0u);
+  EXPECT_EQ(state_->enqueuePos.loadAcquire() - state_->dequeuePos.loadAcquire(),
+            1u);
+  Pool.ownerShutdown();
+  EXPECT_EQ(Pool.liveRequestAttemptCount(), 0u);
+}
+
+TEST_F(AsyncRepresentativeDispatchTest,
+       MemberTrafficCannotEvictSamplingRepresentative) {
+  const EJitCompileRequest First = Identity;
+  const uint32_t Bucket = bucketOfIdentity(Func, nullptr, 0);
+  unsigned Collisions = 0;
+  for (uint32_t Other = Func + 1; Other < kEJitSharedMaxFuncIndex &&
+                                  Collisions < kEJitSharedCacheSlots + 4;
+       ++Other) {
+    if (bucketOfIdentity(Other, nullptr, 0) != Bucket)
+      continue;
+    ASSERT_EQ(Pool.compileOrGet(Other, nullptr, 0, nullptr).status,
+              EJitCompileOrGetStatus::EnqueuedPending);
+    ASSERT_TRUE(Pool.pollOne());
+    auto *Original = findReadySlot(Func);
+    ASSERT_NE(Original, nullptr);
+    EXPECT_EQ(Original->attemptToken, First.attemptToken);
+    EXPECT_EQ(Original->tier.loadAcquire(), kEJitTierInstrumented);
+    for (unsigned I = 0; I < 64; ++I) {
+      auto R = Pool.tryCacheHit0D(Other);
+      ASSERT_TRUE(R.hasReadToken);
+      Pool.releaseRead(R.bucketIndex);
+    }
+    EJitSharedTaskPool::DispatchObservation Obs;
+    ASSERT_EQ(Pool.readRepresentativeDispatch(Identity, Obs),
+              EJitSharedTaskPool::DispatchSnapshot::Observed);
+    Pool.enqueueObservedRepresentativeTier2(Obs);
+    ASSERT_TRUE(Pool.pollOne());
+    ++Collisions;
+  }
+  EXPECT_EQ(Collisions, kEJitSharedCacheSlots + 4);
+  EJitSharedTaskPool::DispatchObservation Obs;
+  ASSERT_EQ(Pool.readRepresentativeDispatch(First, Obs),
+            EJitSharedTaskPool::DispatchSnapshot::Observed);
+  EXPECT_EQ(Obs.count, 0u);
+  EXPECT_EQ(state_->pgoActiveFunctionCount.loadAcquire(), 1u);
+  EXPECT_TRUE(Pool.cancelRequestAttempt(First.attemptToken));
+  EXPECT_EQ(Pool.liveRequestAttemptCount(), 0u);
+}
+
+TEST_F(AsyncRepresentativeDispatchTest,
+       PublicationContentionIsTerminalInsteadOfNewCompilation) {
+#ifdef EJIT_SRE_TASKPOOL_NO_RECLAIM
+  Pool.setSeqlockRetryHookForTest(
+      +[](void *Ctx, uint32_t Bucket) {
+        static_cast<EJitSharedTaskPoolState *>(Ctx)
+            ->buckets[Bucket].publishSeq.fetchAdd(2);
+      }, state_.get());
+  auto Hit = Pool.tryCacheHit0D(Func);
+  auto Miss = Pool.tryCacheHit0D(Func + 1);
+  EXPECT_TRUE(Miss.fastPathTerminal);
+  EXPECT_EQ(Miss.status, EJitCompileOrGetStatus::AlreadyPending);
+  EXPECT_EQ(Miss.fnPtr, nullptr);
+  Pool.setSeqlockRetryHookForTest(nullptr, nullptr);
+  EXPECT_FALSE(Pool.tryCacheHit0D(Func + 1).fastPathTerminal);
+#else
+  auto &Bucket = state_->buckets[bucketOfIdentity(Func, nullptr, 0)];
+  Bucket.writeFlag.storeRelease(1);
+  auto Hit = Pool.tryCacheHit0D(Func);
+  Bucket.writeFlag.storeRelease(0);
+#endif
+  EXPECT_TRUE(Hit.fastPathTerminal);
+  EXPECT_EQ(Hit.status, EJitCompileOrGetStatus::AlreadyPending);
+  EXPECT_EQ(Hit.fnPtr, nullptr);
+  EXPECT_FALSE(Hit.hasReadToken);
+  EXPECT_EQ(Slot->t1DispatchCount.loadAcquire(), 0u);
+  EXPECT_EQ(Pool.pendingCount(), 0u);
+  EXPECT_EQ(Pool.liveRequestAttemptCount(), 1u);
+  auto Stable = Pool.tryCacheHit0D(Func);
+  ASSERT_TRUE(Stable.hasReadToken);
+  Pool.releaseRead(Stable.bucketIndex);
+  EXPECT_EQ(Slot->t1DispatchCount.loadAcquire(), 1u);
+}
+
 TEST_F(SharedTaskPoolTest,
        RejectedRepresentativeObservationDoesNotPinTier1Execution) {
   EJitSharedTaskPool Pool;
   Pool.setPgoEnabled(true, 2);
   bringUpOwner(Pool, /*codeSharing=*/false, /*requestAttempts=*/true);
+  Pool.setCompiler(
+      +[](void *Ctx, const EJitCompileRequest &Req, void **Out) {
+        auto &P = *static_cast<EJitSharedTaskPool *>(Ctx);
+        if (decodeReqTier(Req.funcIndex) == kEJitTierInstrumented &&
+            !P.markRequestAttemptRepresentativeT1(Req))
+          return false;
+        return mockCompile(nullptr, Req, Out);
+      },
+      &Pool);
   Pool.setSamplingAdmissionCallback(
       +[](void *, uint32_t, const EJitDimPair *, uint32_t, uint32_t, uint64_t) {
         return EJitSharedTaskPool::SamplingAdmission::Grant;
@@ -8053,6 +8593,7 @@ TEST_F(SharedTaskPoolTest,
   auto *Slot = findReadySlot(Func);
   ASSERT_NE(Slot, nullptr);
   ASSERT_EQ(Slot->t1DispatchLimit.loadAcquire(), 2u);
+  ASSERT_EQ(Slot->representativeT1.loadAcquire(), 1u);
   const auto &Bucket = state_->buckets[bucketOfIdentity(Func, nullptr, 0)];
   for (uint64_t Count = 0; Count != 2; ++Count) {
     // Exercise both a normal dispatch and the dispatch that closes the quota.
@@ -8081,6 +8622,7 @@ TEST_F(SharedTaskPoolTest,
   Slot = findReadySlot(Func);
   ASSERT_NE(Slot, nullptr);
   EXPECT_EQ(Slot->tier.loadAcquire(), kEJitTierPgoUse);
+  EXPECT_EQ(Slot->representativeT1.loadAcquire(), 0u);
   EXPECT_EQ(Pool.liveRequestAttemptCount(), 0u);
 }
 
@@ -8262,6 +8804,500 @@ TEST_F(SharedTaskPoolTest, ShutdownAcknowledgesQueuedBorrowAndAllEvents) {
   EXPECT_EQ(snapshot.terminalReason, EJitRequestAttemptReason::Shutdown);
 }
 
+class RetainedCandidateCapacityTest : public SharedTaskPoolTest {
+protected:
+  EJitSharedTaskPool Owner, Peer;
+  EJitCompileRequest Last{};
+  std::vector<EJitCompileRequest> Retained;
+
+  void SetUp() override {
+    SharedTaskPoolTest::SetUp();
+    EJitCoreId::setCurrentForTest(0);
+    Owner.bind(state_.get());
+    Owner.setCompiler(&mockCompile, nullptr);
+    Owner.setMode(EJitCompileMode::Async);
+    Owner.setPgoEnabled(true, 64);
+    ASSERT_TRUE(Owner.setRequestAttemptsEnabled(true));
+    Owner.setRepresentativeSharingEnabled(true);
+    Owner.setSamplingAdmissionCallback(
+        +[](void *Ctx, uint32_t, const EJitDimPair *, uint32_t, uint32_t,
+            uint64_t Token) {
+          auto &Self = *static_cast<RetainedCandidateCapacityTest *>(Ctx);
+          return Token == Self.Last.attemptToken
+                     ? EJitSharedTaskPool::SamplingAdmission::Deny
+                     : EJitSharedTaskPool::SamplingAdmission::Classify;
+        }, this);
+    Owner.setCandidateClassifyCallback(
+        +[](void *Ctx, const EJitCompileRequest &Req) {
+          auto &Self = *static_cast<RetainedCandidateCapacityTest *>(Ctx);
+          Self.Last = Req;
+          Self.Retained.push_back(Req);
+          return true;
+        }, this);
+    Owner.setRepresentativeWakeCallback(
+        +[](void *Ctx, uint32_t Func, const EJitDimPair *Dims, uint32_t N,
+            EJitCompileRequest &Out) {
+          auto &Self = *static_cast<RetainedCandidateCapacityTest *>(Ctx);
+          Out = {};
+          Out.funcIndex = encodeReqTier(Func, kEJitTierPgoUse);
+          Out.generation = Self.state_->generation.loadAcquire();
+          Out.numDims = N;
+          for (uint32_t I = 0; I < N; ++I) {
+            Out.dims[I] = Dims[I];
+            Out.versions[I] = Self.Owner.instanceVersionPublic(
+                Dims[I].dimType, Dims[I].instanceId);
+          }
+          Out.t1DispatchCount = Out.t1DispatchLimit = 64;
+          return true;
+        }, this);
+    ASSERT_EQ(Owner.init(), EJitSharedTaskPool::InitResult::BecameOwner);
+    for (uint32_t D = 0; D < 2; ++D)
+      for (uint32_t I = 0; I < 6; ++I)
+        Owner.setInstanceEnabled(D, I, true);
+    EJitCoreId::setCurrentForTest(1);
+    Peer.bind(state_.get());
+    Peer.setMode(EJitCompileMode::Async);
+    Peer.setRepresentativeSharingEnabled(true);
+    ASSERT_EQ(Peer.init(), EJitSharedTaskPool::InitResult::AttachedReady);
+    EJitCoreId::setCurrentForTest(0);
+  }
+
+  void retain(uint32_t Count) {
+    for (uint32_t I = 0; I < Count; ++I) {
+      EJitDimPair Dims[] = {{0, (I / 6) % 6}, {1, I % 6}};
+      EJitCoreId::setCurrentForTest(1);
+      ASSERT_EQ(Peer.compileOrGet(100 + I / 36, Dims, 2, nullptr).status,
+                EJitCompileOrGetStatus::EnqueuedPending) << "identity=" << I;
+      EJitCoreId::setCurrentForTest(0);
+      ASSERT_TRUE(Owner.pollOne());
+      ASSERT_EQ(Owner.liveRequestAttemptCount(), I + 1);
+    }
+  }
+
+  void TearDown() override {
+    EJitCoreId::setCurrentForTest(0);
+    Owner.ownerShutdown();
+    EXPECT_EQ(Owner.liveRequestAttemptCount(), 0u);
+    EXPECT_EQ(state_->admissionWaiting.loadAcquire(), 0u);
+    SharedTaskPoolTest::TearDown();
+  }
+};
+
+TEST_F(RetainedCandidateCapacityTest, TwoHundredFunctionsSixCellsSixTrps) {
+  if (kEJitSharedRequestAttemptCapacity < 7200)
+    GTEST_SKIP() << "Product-scale test needs at least 7200 live slots";
+  retain(200 * 6 * 6);
+  ASSERT_EQ(Retained.size(), 7200u);
+  EXPECT_EQ(Owner.liveRequestAttemptCount(), 7200u);
+  EXPECT_EQ(Owner.pendingCount(), 0u);
+  EXPECT_EQ(state_->pgoActiveFunctionCount.loadAcquire(), 0u);
+  EJitSharedDiagnostics D{};
+  Owner.getDiagnostics(D);
+  EXPECT_EQ(D.attemptHighWater, 7200u);
+  EXPECT_EQ(D.attemptRejectedFull, 0u);
+  RecordProperty("attempt_bytes", sizeof(EJitSharedRequestAttempt));
+  RecordProperty("shared_state_bytes", sizeof(EJitSharedTaskPoolState));
+}
+
+TEST_F(RetainedCandidateCapacityTest,
+       FullTableResumesExistingMembersWithoutNewTokensOrSampling) {
+  retain(kEJitSharedRequestAttemptCapacity);
+  ASSERT_EQ(Retained.size(), kEJitSharedRequestAttemptCapacity);
+  const uint64_t Next = state_->nextAttemptToken.loadAcquire();
+  EJitDimPair Dims[] = {{0, 0}, {1, 0}};
+  for (unsigned I = 0; I < 100; ++I)
+    EXPECT_EQ(Owner.compileOrGet(900, Dims, 2, nullptr).status,
+              EJitCompileOrGetStatus::QueueFullFallback);
+  EXPECT_EQ(state_->nextAttemptToken.loadAcquire(), Next);
+  EJitSharedDiagnostics D{};
+  Owner.getDiagnostics(D);
+  EXPECT_EQ(D.attemptRejectedFull, 100u);
+  EXPECT_EQ(D.attemptRejectedToken, 0u);
+
+  // Queue rejection must preserve the original borrow for a later owner tick.
+  Owner.failNextTier2QueuePushForTest();
+  EXPECT_EQ(Owner.resumeRepresentativeWaiter(Retained[0]),
+            EJitCompileOrGetStatus::QueueFullFallback);
+  EJitSharedTaskPool::RequestAttemptSnapshot S;
+  ASSERT_TRUE(Owner.requestAttemptStatus(Retained[0].attemptToken, S));
+  EXPECT_EQ(S.flags, static_cast<uint32_t>(EJitAttemptBorrowPending));
+  EXPECT_EQ(Owner.pendingCount(), 0u);
+
+  const uint32_t ResumeCount = std::min(36u, kEJitSharedRequestAttemptCapacity);
+  for (unsigned I = 0; I < ResumeCount; ++I) {
+    ASSERT_EQ(Owner.resumeRepresentativeWaiter(Retained[I]),
+              EJitCompileOrGetStatus::EnqueuedPending);
+    EXPECT_EQ(Owner.resumeRepresentativeWaiter(Retained[I]),
+              EJitCompileOrGetStatus::AlreadyPending);
+    ASSERT_TRUE(Owner.pollOne());
+    auto Hit = Owner.tryCacheHit(stripReqTier(Retained[I].funcIndex),
+                                 Retained[I].dims, 2);
+    EXPECT_EQ(Hit.status, EJitCompileOrGetStatus::CacheHit);
+    if (Hit.hasReadToken) Owner.releaseRead(Hit.bucketIndex);
+    EXPECT_EQ(Owner.liveRequestAttemptCount(),
+              kEJitSharedRequestAttemptCapacity - I - 1);
+  }
+  EXPECT_EQ(state_->nextAttemptToken.loadAcquire(), Next);
+  Owner.getDiagnostics(D);
+  EXPECT_EQ(D.attemptResumed, ResumeCount);
+  EXPECT_EQ(D.tier1Compiles, 0u);
+  EXPECT_EQ(D.tier2Compiles, ResumeCount);
+  EXPECT_EQ(D.pgoActiveFunctionCount, 0u);
+  EXPECT_EQ(D.attemptHighWater, kEJitSharedRequestAttemptCapacity);
+}
+
+TEST_F(RetainedCandidateCapacityTest,
+       ResumedWaiterRejectsWrongIdentityAndCancelsQueuedRead) {
+  if (kEJitSharedRequestAttemptCapacity < 2)
+    GTEST_SKIP() << "Needs two independent live requests";
+  retain(2);
+  ASSERT_EQ(Retained.size(), 2u);
+  auto Wrong = Retained[0];
+  Wrong.dims[1].instanceId = 5;
+  EXPECT_EQ(Owner.resumeRepresentativeWaiter(Wrong),
+            EJitCompileOrGetStatus::InvalidParam);
+  ASSERT_EQ(Owner.resumeRepresentativeWaiter(Retained[0]),
+            EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.cancelRequestAttempt(Retained[0].attemptToken));
+  ASSERT_TRUE(Owner.pollOne());
+  EXPECT_EQ(findReadySlot(stripReqTier(Retained[0].funcIndex)), nullptr);
+  EXPECT_EQ(Owner.liveRequestAttemptCount(), 1u);
+  Owner.setInstanceEnabled(1, 1, false);
+  EXPECT_EQ(Owner.liveRequestAttemptCount(), 0u);
+  EXPECT_NE(Owner.resumeRepresentativeWaiter(Retained[1]),
+            EJitCompileOrGetStatus::EnqueuedPending);
+}
+
+TEST_F(RetainedCandidateCapacityTest, ResumedMemberCompileFailureReleasesLease) {
+  retain(1);
+  ASSERT_EQ(Retained.size(), 1u);
+  Owner.setCompiler(&mockCompileAlwaysFail, nullptr);
+  ASSERT_EQ(Owner.resumeRepresentativeWaiter(Retained[0]),
+            EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  EXPECT_EQ(Owner.liveRequestAttemptCount(), 0u);
+  EXPECT_EQ(Owner.pendingCount(), 0u);
+  EXPECT_EQ(Owner.resumeRepresentativeWaiter(Retained[0]),
+            EJitCompileOrGetStatus::InvalidParam);
+}
+
+TEST_F(RetainedCandidateCapacityTest, BusyPeerMissReturnsWithoutBurningToken) {
+  const uint64_t Before = state_->nextAttemptToken.loadAcquire();
+  state_->attemptLock.storeRelease(1);
+  EJitCoreId::setCurrentForTest(1);
+  auto R = Peer.compileOrGet(900, nullptr, 0, nullptr);
+  state_->attemptLock.storeRelease(0);
+  EXPECT_EQ(R.status, EJitCompileOrGetStatus::PgoAdmissionDeferred);
+  EXPECT_EQ(state_->nextAttemptToken.loadAcquire(), Before);
+  EXPECT_EQ(Owner.liveRequestAttemptCount(), 0u);
+  EJitSharedDiagnostics D{};
+  Owner.getDiagnostics(D);
+  EXPECT_EQ(D.attemptRejectedBusy, 1u);
+  EXPECT_EQ(D.attemptRejectedFull, 0u);
+}
+
+class DeferredCandidateAdmissionTest : public RetainedCandidateCapacityTest {
+protected:
+  uint32_t Value = 19;
+  EJitDimPair Dims[2] = {{0, 0}, {1, 0}};
+  EJitBoundPtrDescriptor Bound{&Value, sizeof(Value), 3};
+
+  void SetUp() override {
+    RetainedCandidateCapacityTest::SetUp();
+    Owner.setSamplingAdmissionCallback(
+        +[](void *Ctx, uint32_t Func, const EJitDimPair *, uint32_t, uint32_t,
+            uint64_t Token) {
+          auto &Self = *static_cast<DeferredCandidateAdmissionTest *>(Ctx);
+          return Func == 50 || Token == Self.Last.attemptToken
+                     ? EJitSharedTaskPool::SamplingAdmission::Independent
+                     : EJitSharedTaskPool::SamplingAdmission::Classify;
+        }, this);
+    EJitCoreId::setCurrentForTest(0);
+    ASSERT_EQ(Owner.compileOrGet(50, nullptr, 0, nullptr).status,
+              EJitCompileOrGetStatus::EnqueuedPending);
+    ASSERT_TRUE(Owner.pollOne()); // occupy the only sampling admission
+  }
+
+  EJitSharedTaskPool::CompileOrGetResult lookup(uint32_t Func = 100) {
+    EJitCoreId::setCurrentForTest(1);
+    auto R = Peer.compileOrGet(Func, Dims, 2, nullptr, &Bound, 1);
+    EJitCoreId::setCurrentForTest(0);
+    return R;
+  }
+};
+
+TEST_F(DeferredCandidateAdmissionTest,
+       HotLoopCoalescesBoundWaiterAndWorkerResumesWithoutProducer) {
+  ASSERT_EQ(lookup().status, EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  ASSERT_EQ(Retained.size(), 1u);
+  const uint64_t Token = Retained[0].attemptToken;
+  const uint64_t Next = state_->nextAttemptToken.loadAcquire();
+  for (unsigned I = 0; I < 2000; ++I) {
+    auto R = lookup();
+    ASSERT_EQ(R.status, EJitCompileOrGetStatus::AlreadyPending);
+    EXPECT_EQ(R.fnPtr, nullptr);
+    EXPECT_FALSE(Owner.pollOne());
+  }
+  EXPECT_EQ(Retained.size(), 1u);
+  EXPECT_EQ(state_->nextAttemptToken.loadAcquire(), Next);
+  EXPECT_EQ(Owner.liveRequestAttemptCount(), 2u);
+  EJitSharedDiagnostics D{};
+  Owner.getDiagnostics(D);
+  EXPECT_EQ(D.admissionWaiting, 1u);
+  EXPECT_EQ(D.attemptCoalesced, 2000u);
+  for (unsigned I = 0; I < 64; ++I) {
+    auto R = Owner.tryCacheHit0D(50);
+    ASSERT_EQ(R.status, EJitCompileOrGetStatus::CacheHit);
+    if (R.hasReadToken) Owner.releaseRead(R.bucketIndex);
+  }
+  for (unsigned I = 0; I < 16 && !findReadySlot(100); ++I)
+    Owner.workerPollOnce();
+  auto *Ready = findReadySlot(100);
+  ASSERT_NE(Ready, nullptr);
+  EXPECT_EQ(Ready->tier.loadAcquire(), kEJitTierInstrumented);
+  EXPECT_EQ(Ready->attemptToken, Token);
+  EXPECT_EQ(state_->nextAttemptToken.loadAcquire(), Next);
+  EXPECT_EQ(Retained.size(), 1u);
+  Owner.getDiagnostics(D);
+  EXPECT_EQ(D.admissionWaiting, 0u);
+  EXPECT_EQ(D.admissionResumed, 1u);
+  EXPECT_EQ(D.pgoCompletedFunctions, 1u);
+  for (unsigned I = 0; I < 64; ++I) {
+    auto R = lookup();
+    ASSERT_EQ(R.status, EJitCompileOrGetStatus::CacheHit);
+    if (R.hasReadToken) Peer.releaseRead(R.bucketIndex);
+  }
+  auto Closed = lookup();
+  EXPECT_EQ(Closed.fnPtr, nullptr);
+  EXPECT_FALSE(Closed.hasReadToken);
+  for (unsigned I = 0; I < 16 && Owner.liveRequestAttemptCount(); ++I)
+    Owner.workerPollOnce();
+  Ready = findReadySlot(100);
+  ASSERT_NE(Ready, nullptr);
+  EXPECT_EQ(Ready->tier.loadAcquire(), kEJitTierPgoUse);
+  EXPECT_EQ(Owner.liveRequestAttemptCount(), 0u);
+  Owner.getDiagnostics(D);
+  EXPECT_EQ(D.pgoCompletedFunctions, 2u);
+  EXPECT_EQ(state_->nextAttemptToken.loadAcquire(), Next);
+}
+
+TEST_F(DeferredCandidateAdmissionTest, OwnerCallsCoalesceThePeerWaiter) {
+  ASSERT_EQ(lookup().status, EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  const uint64_t Next = state_->nextAttemptToken.loadAcquire();
+  for (unsigned I = 0; I < 2000; ++I) {
+    auto R = Owner.compileOrGet(100, Dims, 2, nullptr, &Bound, 1);
+    ASSERT_EQ(R.status, EJitCompileOrGetStatus::AlreadyPending);
+    EXPECT_FALSE(Owner.pollOne());
+  }
+  EXPECT_EQ(state_->nextAttemptToken.loadAcquire(), Next);
+  EXPECT_EQ(Retained.size(), 1u);
+  EXPECT_EQ(state_->admissionWaiting.loadAcquire(), 1u);
+}
+
+TEST_F(DeferredCandidateAdmissionTest, DistinctDimensionsEachSampleExactly64) {
+  for (unsigned Cell = 0; Cell < 6; ++Cell) {
+    Dims[0].instanceId = Cell;
+    ASSERT_EQ(lookup().status, EJitCompileOrGetStatus::EnqueuedPending);
+    ASSERT_TRUE(Owner.pollOne());
+  }
+  ASSERT_EQ(Retained.size(), 6u);
+  const uint64_t Next = state_->nextAttemptToken.loadAcquire();
+  auto *Blocking = findReadySlot(50);
+  ASSERT_NE(Blocking, nullptr);
+  ASSERT_TRUE(Owner.cancelRequestAttempt(Blocking->attemptToken));
+  for (unsigned Cell = 0; Cell < 6; ++Cell) {
+    Dims[0].instanceId = Cell;
+    EJitSharedCacheSlot *Ready = nullptr;
+    for (unsigned I = 0; I < 256 && !Ready; ++I) {
+      Owner.workerPollOnce();
+      for (auto &Bucket : state_->buckets)
+        for (auto &Slot : Bucket.slots)
+          if (Slot.attemptToken == Retained[Cell].attemptToken &&
+              Slot.fnPtr.loadAcquire() &&
+              Slot.tier.loadAcquire() == kEJitTierInstrumented)
+            Ready = &Slot;
+    }
+    ASSERT_NE(Ready, nullptr) << "cell=" << Cell;
+    for (unsigned I = 0; I < 64; ++I) {
+      auto R = lookup();
+      ASSERT_EQ(R.status, EJitCompileOrGetStatus::CacheHit);
+      if (R.hasReadToken) Peer.releaseRead(R.bucketIndex);
+    }
+    auto Closed = lookup();
+    EXPECT_EQ(Closed.fnPtr, nullptr);
+    EXPECT_FALSE(Closed.hasReadToken);
+    for (unsigned I = 0; I < 16 &&
+         state_->pgoCompletedFunctions.loadAcquire() != Cell + 1; ++I)
+      Owner.workerPollOnce();
+    EXPECT_EQ(state_->pgoCompletedFunctions.loadAcquire(), Cell + 1);
+  }
+  EXPECT_EQ(state_->nextAttemptToken.loadAcquire(), Next);
+  EXPECT_EQ(Retained.size(), 6u);
+  EXPECT_EQ(state_->admissionWaiting.loadAcquire(), 0u);
+  EXPECT_EQ(Owner.liveRequestAttemptCount(), 0u);
+}
+
+TEST_F(DeferredCandidateAdmissionTest, QueueFullRetryPreservesOriginalBorrow) {
+  ASSERT_EQ(lookup().status, EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  const uint64_t Token = Retained[0].attemptToken;
+  auto *Blocking = findReadySlot(50);
+  ASSERT_NE(Blocking, nullptr);
+  ASSERT_TRUE(Owner.cancelRequestAttempt(Blocking->attemptToken));
+  Owner.failNextOwnerPgoQueueForTest();
+  Owner.workerPollOnce();
+  EXPECT_EQ(state_->pgoActiveFunctionCount.loadAcquire(), 0u);
+  EJitSharedTaskPool::RequestAttemptSnapshot S;
+  ASSERT_TRUE(Owner.requestAttemptStatus(Token, S));
+  EXPECT_NE(S.flags & EJitAttemptWaitingAdmission, 0u);
+  EXPECT_NE(S.flags & EJitAttemptBorrowPending, 0u);
+  EXPECT_EQ(S.flags & EJitAttemptHoldsAdmission, 0u);
+  for (unsigned I = 0; I < 256 && !findReadySlot(100); ++I)
+    Owner.workerPollOnce();
+  ASSERT_NE(findReadySlot(100), nullptr);
+  EXPECT_EQ(findReadySlot(100)->attemptToken, Token);
+  EXPECT_EQ(Retained.size(), 1u);
+}
+
+TEST_F(DeferredCandidateAdmissionTest, AdmittedT1BypassesBusyCandidateRing) {
+  ASSERT_EQ(lookup().status, EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  const uint64_t Token = Retained[0].attemptToken;
+  auto *Blocking = findReadySlot(50);
+  ASSERT_NE(Blocking, nullptr);
+  ASSERT_TRUE(Owner.cancelRequestAttempt(Blocking->attemptToken));
+  const uint32_t Pos = state_->enqueuePos.loadAcquire();
+  auto &Cell = state_->ring[Pos % kEJitSharedQueueSlots];
+  const uint32_t Seq = Cell.sequence.loadAcquire();
+  Cell.sequence.storeRelease(Pos - 1);
+  Owner.workerPollOnce();
+  Cell.sequence.storeRelease(Seq);
+  ASSERT_NE(findReadySlot(100), nullptr);
+  EXPECT_EQ(findReadySlot(100)->attemptToken, Token);
+  EXPECT_EQ(state_->admissionWaiting.loadAcquire(), 0u);
+  EJitSharedDiagnostics D{};
+  Owner.getDiagnostics(D);
+  EXPECT_EQ(D.ownerPgoServiced, 1u);
+}
+
+TEST_F(DeferredCandidateAdmissionTest, DifferentBindingsDoNotAliasAndCancelUnlinks) {
+  ASSERT_EQ(lookup().status, EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  const auto Original = Bound;
+  uint32_t Other = 27;
+  Bound.rawPtr = &Other;
+  ASSERT_EQ(lookup().status, EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  Bound = Original;
+  Bound.size = 1;
+  ASSERT_EQ(lookup().status, EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  Bound = Original;
+  Bound.argIndex = 4;
+  ASSERT_EQ(lookup().status, EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  Bound = Original;
+  EXPECT_EQ(lookup().status, EJitCompileOrGetStatus::AlreadyPending);
+  ASSERT_EQ(Retained.size(), 4u);
+  // Remove the middle, tail and head of the per-function chain.
+  for (unsigned I : {1u, 0u, 3u, 2u})
+    ASSERT_TRUE(Owner.cancelRequestAttempt(Retained[I].attemptToken));
+  EXPECT_EQ(state_->attemptFunctionHeads[100], 0u);
+  EXPECT_EQ(state_->admissionWaiting.loadAcquire(), 0u);
+  ASSERT_EQ(lookup().status, EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  EXPECT_EQ(Retained.size(), 5u);
+}
+
+TEST_F(DeferredCandidateAdmissionTest, ResumedCompileFailureAllowsFreshAttempt) {
+  ASSERT_EQ(lookup().status, EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  const uint64_t Token = Retained[0].attemptToken;
+  auto *Blocking = findReadySlot(50);
+  ASSERT_NE(Blocking, nullptr);
+  ASSERT_TRUE(Owner.cancelRequestAttempt(Blocking->attemptToken));
+  Owner.setCompiler(+[](void *, const EJitCompileRequest &, void **) {
+    return false;
+  }, nullptr);
+  for (unsigned I = 0; I < 256 && Owner.liveRequestAttemptCount(); ++I)
+    Owner.workerPollOnce();
+  EJitSharedTaskPool::RequestAttemptSnapshot S;
+  ASSERT_TRUE(Owner.requestAttemptStatus(Token, S));
+  EXPECT_FALSE(S.live);
+  EXPECT_EQ(S.terminalReason, EJitRequestAttemptReason::CompileFailure);
+  EXPECT_EQ(S.flags & EJitAttemptBorrowPending, 0u);
+  EXPECT_EQ(state_->admissionWaiting.loadAcquire(), 0u);
+  EXPECT_EQ(state_->pgoActiveFunctionCount.loadAcquire(), 0u);
+  Owner.setCompiler(&mockCompile, nullptr);
+  ASSERT_EQ(lookup().status, EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  ASSERT_NE(findReadySlot(100), nullptr);
+  EXPECT_NE(findReadySlot(100)->attemptToken, Token);
+}
+
+TEST_F(DeferredCandidateAdmissionTest, LifecycleCancelsParkedBoundSource) {
+  ASSERT_EQ(lookup().status, EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  const uint64_t Token = Retained[0].attemptToken;
+  Owner.setInstanceEnabled(0, 0, false);
+  EXPECT_EQ(state_->admissionWaiting.loadAcquire(), 0u);
+  EJitSharedTaskPool::RequestAttemptSnapshot S;
+  ASSERT_TRUE(Owner.requestAttemptStatus(Token, S));
+  EXPECT_FALSE(S.live);
+  EXPECT_EQ(S.flags & EJitAttemptBorrowPending, 0u);
+  Owner.setInstanceEnabled(0, 0, true);
+  ASSERT_EQ(lookup().status, EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  EXPECT_NE(Retained.back().attemptToken, Token);
+  EXPECT_NE(Retained.back().versions[0], Retained.front().versions[0]);
+}
+
+TEST_F(RetainedCandidateCapacityTest, GroupWaiterHotLoopCoalescesWithoutNewT1) {
+  retain(1);
+  const uint64_t Next = state_->nextAttemptToken.loadAcquire();
+  for (unsigned I = 0; I < 2000; ++I) {
+    EJitCoreId::setCurrentForTest(1);
+    auto R = Peer.compileOrGet(100, Retained[0].dims, 2, nullptr);
+    ASSERT_EQ(R.status, EJitCompileOrGetStatus::AlreadyPending);
+    EJitCoreId::setCurrentForTest(0);
+    EXPECT_EQ(Owner.workerPollOnce(), EJitWorkerStep::Idle);
+  }
+  EXPECT_EQ(Retained.size(), 1u);
+  EXPECT_EQ(state_->nextAttemptToken.loadAcquire(), Next);
+  EXPECT_EQ(state_->admissionWaiting.loadAcquire(), 0u);
+}
+
+TEST_F(RetainedCandidateCapacityTest, OwnerWakePreservesBoundDescriptors) {
+  uint32_t Values[] = {19, 31};
+  const EJitBoundPtrDescriptor Bounds[] = {
+      {&Values[0], sizeof(Values[0]), 3}, {&Values[1], sizeof(Values[1]), 4}};
+  EJitCompileRequest Compiled{};
+  Owner.setCompiler(+[](void *Ctx, const EJitCompileRequest &Req, void **Out) {
+    *static_cast<EJitCompileRequest *>(Ctx) = Req;
+    *Out = codeFor(Req.funcIndex);
+    return true;
+  }, &Compiled);
+  Owner.setSamplingAdmissionCallback(
+      +[](void *, uint32_t, const EJitDimPair *, uint32_t, uint32_t, uint64_t) {
+        return EJitSharedTaskPool::SamplingAdmission::WakeTier2;
+      }, nullptr);
+  const EJitDimPair Dims[] = {{0, 1}, {1, 2}};
+  ASSERT_EQ(Owner.compileOrGet(100, Dims, 2, nullptr, Bounds, 2).status,
+            EJitCompileOrGetStatus::EnqueuedPending);
+  ASSERT_TRUE(Owner.pollOne());
+  EXPECT_EQ(decodeReqTier(Compiled.funcIndex), kEJitTierPgoUse);
+  ASSERT_EQ(Compiled.boundCount, 2u);
+  for (unsigned I = 0; I < 2; ++I) {
+    EXPECT_EQ(Compiled.boundPointers[I].argIndex, Bounds[I].argIndex);
+    EXPECT_EQ(Compiled.boundPointers[I].rawPtr, Bounds[I].rawPtr);
+    EXPECT_EQ(Compiled.boundPointers[I].size, Bounds[I].size);
+  }
+  EXPECT_EQ(state_->pgoActiveFunctionCount.loadAcquire(), 0u);
+  EXPECT_EQ(Owner.liveRequestAttemptCount(), 0u);
+}
+
 TEST_F(SharedTaskPoolTest, AttemptTokenExhaustionFailsClosedWithoutAdmission) {
   EJitSharedTaskPool owner;
   EJitCoreId::setCurrentForTest(0);
@@ -8278,6 +9314,10 @@ TEST_F(SharedTaskPoolTest, AttemptTokenExhaustionFailsClosedWithoutAdmission) {
   EXPECT_EQ(state_->inFlight[85].loadAcquire(), 0u);
   EXPECT_EQ(state_->pgoActiveFunctionCount.loadAcquire(), 0u);
   EXPECT_EQ(owner.liveRequestAttemptCount(), 0u);
+  EJitSharedDiagnostics D{};
+  owner.getDiagnostics(D);
+  EXPECT_EQ(D.attemptRejectedToken, 1u);
+  EXPECT_EQ(D.attemptRejectedFull, 0u);
 }
 
 TEST_F(SharedTaskPoolTest, StaleGenerationSettlesOnlyItsAttempt) {

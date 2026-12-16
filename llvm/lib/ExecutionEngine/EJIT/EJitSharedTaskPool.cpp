@@ -15,6 +15,7 @@
 
 #include "llvm/ExecutionEngine/EJIT/EJitSharedTaskPool.h"
 #include "EJitCodePoolCounters.h"
+#include "llvm/ADT/SmallVector.h"
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
 #include "llvm/ExecutionEngine/EJIT/EJitVpCollector.h"
 #endif
@@ -226,11 +227,8 @@ void bucketWriteRelease(EJitSharedCacheBucket &b) {
 //   * enqueueTier2FromLookup: the coherent count/quotaEnd read.
 //
 // Lock order: bucket writeFlag -> observationLock. observationLock is a LEAF: a
-// holder performs only the bounded dispatch/reply handshake and never waits
-// for an earlier lock. In particular, the callback only tries attemptLock,
-// since publish/cancel can already hold it while waiting for observationLock.
-// Token readers additionally hold their bucket read lease, which
-// keeps slot identity stable while the reply is in flight.
+// holder does not wait for the worker or acquire an earlier lock. Token
+// readers additionally hold their bucket read lease.
 //===----------------------------------------------------------------------===//
 void bucketObservationLock(EJitSharedCacheBucket &b) {
   uint32_t expected = 0;
@@ -1611,6 +1609,17 @@ bool attemptIdentityMatchesLocked(const EJitSharedRequestAttempt &Attempt,
 
 void retireAttemptLocked(EJitSharedTaskPoolState *State,
                          EJitSharedRequestAttempt &A) {
+  const uint32_t F = A.funcIndex.loadRelaxed();
+  if (F < kEJitSharedMaxFuncIndex) {
+    uint32_t *Link = &State->attemptFunctionHeads[F];
+    const uint32_t Index = static_cast<uint32_t>(&A - State->requestAttempts) + 1;
+    while (*Link && *Link != Index)
+      Link = &State->requestAttempts[*Link - 1].nextForFunction;
+    if (*Link) *Link = A.nextForFunction;
+  }
+  A.nextForFunction = 0;
+  if (A.flags.loadRelaxed() & EJitAttemptWaitingAdmission)
+    State->admissionWaiting.storeRelaxed(State->admissionWaiting.loadRelaxed() - 1);
   const uint32_t Write = State->attemptHistoryWrite.loadRelaxed();
   EJitSharedRequestAttemptHistory &H =
       State->requestHistory[Write % kEJitSharedRequestHistoryCapacity];
@@ -1641,25 +1650,28 @@ void maybeRetireAttemptLocked(EJitSharedTaskPoolState *State,
 } // namespace
 
 uint64_t EJitSharedTaskPool::beginRequestAttempt(const EJitCompileRequest &Req,
-                                                 bool SamplingPending) {
+                                                 bool SamplingPending,
+                                                 bool EnqueuePeerCandidate,
+                                                 bool *Coalesced) {
+  if (Coalesced) *Coalesced = false;
   if (!state_ || state_->requestAttemptsEnabled.loadAcquire() == 0)
     return 0;
 
-  uint64_t Last = state_->nextAttemptToken.loadRelaxed();
-  for (;;) {
-    if (Last == UINT64_MAX)
-      return 0;
-    if (state_->nextAttemptToken.compareExchange(Last, Last + 1))
-      break;
+  if (EnqueuePeerCandidate) {
+    uint32_t Expected = 0;
+    if (!state_->attemptLock.compareExchange(Expected, 1)) {
+      state_->attemptRejectedBusy.fetchAdd(1);
+      return 0; // a business miss must not wait for the owner
+    }
+  } else {
+    requestAttemptLock(state_);
   }
-  const uint64_t Token = Last + 1;
-
-  requestAttemptLock(state_);
   // Deactivation and scope completion must exclude a producer that observed
   // enabled before the transition but tries to acquire its borrow afterwards.
   if (samplingAdmissionFn_) {
     if (Req.numDims > kEJitMaxRequestDims ||
         Req.generation != state_->generation.loadAcquire()) {
+      state_->attemptRejectedStale.fetchAdd(1);
       requestAttemptUnlock(state_);
       return 0;
     }
@@ -1668,17 +1680,71 @@ uint64_t EJitSharedTaskPool::beginRequestAttempt(const EJitCompileRequest &Req,
           Req.dims[I].instanceId >= kEJitSharedInstances ||
           state_->enabled[Req.dims[I].dimType][Req.dims[I].instanceId].loadAcquire() == 0 ||
           Req.versions[I] != instanceVersion(Req.dims[I].dimType, Req.dims[I].instanceId)) {
+        state_->attemptRejectedStale.fetchAdd(1);
         requestAttemptUnlock(state_);
         return 0;
       }
   }
-  EJitSharedRequestAttempt *Free = nullptr;
-  for (EJitSharedRequestAttempt &A : state_->requestAttempts)
-    if (A.token.loadRelaxed() == 0) {
-      Free = &A;
-      break;
+  if (Coalesced) {
+    // Retained waiters have no coarse inFlight claim: that claim must remain
+    // available for another identity's T2. Compare only this function's chain.
+    const uint32_t F = stripReqTier(Req.funcIndex);
+    for (uint32_t Link = F < kEJitSharedMaxFuncIndex
+                             ? state_->attemptFunctionHeads[F] : 0;
+         Link;
+         Link = state_->requestAttempts[Link - 1].nextForFunction) {
+      const auto &A = state_->requestAttempts[Link - 1];
+      if ((A.flags.loadRelaxed() & (EJitAttemptBorrowPending |
+                                    EJitAttemptCancelRequested)) !=
+              EJitAttemptBorrowPending ||
+          !attemptIdentityMatchesLocked(A, Req) || A.boundCount != Req.boundCount)
+        continue;
+      bool SameBounds = true;
+      for (uint32_t I = 0; I < Req.boundCount; ++I) {
+        bool Found = false;
+        for (uint32_t J = 0; J < A.boundCount; ++J)
+          if (A.boundPointers[J].argIndex == Req.boundPointers[I].argIndex &&
+              A.boundPointers[J].rawPtr == Req.boundPointers[I].rawPtr &&
+              A.boundPointers[J].size == Req.boundPointers[I].size)
+            Found = true;
+        SameBounds &= Found;
+      }
+      if (!SameBounds) continue;
+      state_->attemptCoalesced.fetchAdd(1);
+      *Coalesced = true;
+      requestAttemptUnlock(state_);
+      return 0;
     }
+  }
+  EJitSharedRequestAttempt *Free = nullptr;
+  if (state_->attemptLiveCount.loadRelaxed() < kEJitSharedRequestAttemptCapacity) {
+    const uint32_t Start = state_->attemptFreeCursor.loadRelaxed();
+    for (uint32_t I = 0; I < kEJitSharedRequestAttemptCapacity; ++I) {
+      const uint32_t Index = (Start + I) % kEJitSharedRequestAttemptCapacity;
+      if (!state_->requestAttempts[Index].token.loadRelaxed()) {
+        Free = &state_->requestAttempts[Index];
+        state_->attemptFreeCursor.storeRelaxed(
+            (Index + 1) % kEJitSharedRequestAttemptCapacity);
+        break;
+      }
+    }
+  }
   if (!Free) {
+    state_->attemptRejectedFull.fetchAdd(1);
+    requestAttemptUnlock(state_);
+    return 0;
+  }
+  // Only admitted allocations consume a token, not busy/full-table misses.
+  const uint64_t Last = state_->nextAttemptToken.loadRelaxed();
+  if (Last == UINT64_MAX) {
+    state_->attemptRejectedToken.fetchAdd(1);
+    requestAttemptUnlock(state_);
+    return 0;
+  }
+  const uint64_t Token = Last + 1;
+  state_->nextAttemptToken.storeRelaxed(Token);
+  if (EnqueuePeerCandidate &&
+      dedupMark(Req.funcIndex, Token) != EJitDedupResult::Claimed) {
     requestAttemptUnlock(state_);
     return 0;
   }
@@ -1694,6 +1760,13 @@ uint64_t EJitSharedTaskPool::beginRequestAttempt(const EJitCompileRequest &Req,
       static_cast<uint32_t>(EJitRequestAttemptReason::None));
   Free->numDims = Req.numDims;
   Free->boundCount = Req.boundCount;
+  Free->fallbackPtr = Req.fallbackPtr;
+  const uint32_t F = stripReqTier(Req.funcIndex);
+  if (F < kEJitSharedMaxFuncIndex) {
+    Free->nextForFunction = state_->attemptFunctionHeads[F];
+    state_->attemptFunctionHeads[F] =
+        static_cast<uint32_t>(Free - state_->requestAttempts) + 1;
+  }
   for (uint32_t I = 0; I < kEJitSharedMaxDims; ++I) {
     Free->dims[I] = I < Req.numDims ? Req.dims[I] : EJitDimPair{};
     Free->versions[I] = I < Req.numDims ? Req.versions[I] : 0;
@@ -1704,8 +1777,130 @@ uint64_t EJitSharedTaskPool::beginRequestAttempt(const EJitCompileRequest &Req,
   Free->token.storeRelease(Token);
   state_->attemptLiveCount.storeRelaxed(state_->attemptLiveCount.loadRelaxed() +
                                         1);
+  state_->attemptHighWater.storeRelaxed(std::max(
+      state_->attemptHighWater.loadRelaxed(), state_->attemptLiveCount.loadRelaxed()));
+  if (EnqueuePeerCandidate) {
+    // Commit the queue and the borrow as one operation. A full queue has no
+    // reader or published slot to cancel, and needs no bucket writer lock.
+    auto Queued = Req;
+    Queued.attemptToken = Token;
+    if (!queuePush(Queued)) {
+      dedupClear(Req.funcIndex, Token);
+      retireAttemptLocked(state_, *Free);
+      requestAttemptUnlock(state_);
+      EJIT_STAT_INC(state_->counters.queueFull);
+      return 0;
+    }
+  }
   requestAttemptUnlock(state_);
   return Token;
+}
+
+bool EJitSharedTaskPool::parkRequestAdmission(uint64_t Token) {
+  if (!Token) return false;
+  requestAttemptLock(state_);
+  auto *A = findAttemptLocked(state_, Token);
+  if (!A || (A->flags.loadRelaxed() & EJitAttemptCancelRequested)) {
+    requestAttemptUnlock(state_);
+    return false;
+  }
+  const uint32_t Flags = A->flags.loadRelaxed();
+  if (!(Flags & EJitAttemptWaitingAdmission))
+    state_->admissionWaiting.storeRelaxed(state_->admissionWaiting.loadRelaxed() + 1);
+  A->flags.storeRelaxed((Flags & ~(EJitAttemptCompileActive | EJitAttemptQueueOwned)) |
+                       EJitAttemptWaitingAdmission);
+  requestAttemptUnlock(state_);
+  return true;
+}
+
+bool EJitSharedTaskPool::serviceDeferredAdmission() {
+  if (!isOwner_ || !state_->admissionWaiting.loadAcquire() ||
+      state_->pgoActiveFunctionCount.loadAcquire() >=
+          state_->pgoMaxActiveFunctions.loadAcquire() ||
+      (!state_->representativeSharingEnabled.loadAcquire() &&
+       state_->enqueuePos.loadAcquire() - state_->dequeuePos.loadAcquire() >=
+           kEJitSharedQueueSlots))
+    return false;
+
+  EJitCompileRequest Req{};
+  requestAttemptLock(state_);
+  // Bounded round-robin work per worker step. A hot function's other versions
+  // cannot monopolize admission or hold the coarse claim needed by its T2.
+  const uint32_t Budget = std::min(64u, kEJitSharedRequestAttemptCapacity);
+  for (uint32_t I = 0; I < Budget; ++I) {
+    const uint32_t Index = admissionScanCursor_;
+    admissionScanCursor_ = (Index + 1) % kEJitSharedRequestAttemptCapacity;
+    const auto &A = state_->requestAttempts[Index];
+    const uint32_t Flags = A.flags.loadRelaxed();
+    if ((Flags & (EJitAttemptWaitingAdmission | EJitAttemptCancelRequested)) !=
+        EJitAttemptWaitingAdmission)
+      continue;
+    const uint32_t F = A.funcIndex.loadRelaxed();
+    if (F >= kEJitSharedMaxFuncIndex || state_->inFlight[F].loadAcquire())
+      continue;
+    bool Sampling = false;
+    for (const auto &Active : state_->pgoActiveFunctions)
+      Sampling |= Active.loadAcquire() == F + 1;
+    if (Sampling) continue;
+    Req.funcIndex = encodeReqTier(F, kEJitTierInstrumented);
+    Req.attemptToken = A.token.loadRelaxed();
+    Req.generation = A.generation.loadRelaxed();
+    Req.fallbackPtr = A.fallbackPtr;
+    Req.numDims = A.numDims;
+    for (uint32_t D = 0; D < Req.numDims; ++D) {
+      Req.dims[D] = A.dims[D];
+      Req.versions[D] = A.versions[D];
+    }
+    Req.boundCount = A.boundCount;
+    for (uint32_t B = 0; B < Req.boundCount; ++B)
+      Req.boundPointers[B] = A.boundPointers[B];
+    break;
+  }
+  requestAttemptUnlock(state_);
+  if (!Req.attemptToken) return false;
+  if (Req.generation != state_->generation.loadAcquire() || !versionsCurrent(Req)) {
+    cancelRequestAttempt(Req.attemptToken, EJitRequestAttemptReason::LifecycleChanged);
+    return false;
+  }
+  if (dedupMark(Req.funcIndex, Req.attemptToken) != EJitDedupResult::Claimed)
+    return false;
+  bool NewlyAdmitted = false;
+  if (!admitPgoFunction(stripReqTier(Req.funcIndex), NewlyAdmitted, Req.attemptToken)) {
+    dedupClear(Req.funcIndex, Req.attemptToken);
+    return false;
+  }
+  requestAttemptLock(state_);
+  auto *A = findAttemptLocked(state_, Req.attemptToken);
+  const bool Current = A &&
+      (A->flags.loadRelaxed() & (EJitAttemptWaitingAdmission | EJitAttemptCancelRequested)) ==
+          EJitAttemptWaitingAdmission &&
+      Req.generation == state_->generation.loadAcquire() && versionsCurrent(Req);
+  const bool Queued =
+      Current &&
+      (state_->representativeSharingEnabled.loadAcquire() ? queueOwnerPgo(Req)
+                                                          : queuePush(Req));
+  if (Queued) {
+    A->flags.storeRelaxed((A->flags.loadRelaxed() & ~EJitAttemptWaitingAdmission) |
+                         EJitAttemptQueueOwned | EJitAttemptSamplingPending |
+                         EJitAttemptPublicationPending);
+    state_->admissionWaiting.storeRelaxed(state_->admissionWaiting.loadRelaxed() - 1);
+    state_->admissionResumed.fetchAdd(1);
+  }
+  requestAttemptUnlock(state_);
+  if (Queued) {
+    EJIT_STAT_INC(state_->counters.asyncEnqueues);
+    return true;
+  }
+  dedupClear(Req.funcIndex, Req.attemptToken);
+  // Queue-full rollback retains the source and its waiter; it does not create
+  // another attempt or require a future business call to trigger a retry.
+  finishPgoFunction(stripReqTier(Req.funcIndex), false,
+                    "deferred-admission-queue-retry", Req.attemptToken);
+  if (!Current)
+    cancelRequestAttempt(Req.attemptToken, EJitRequestAttemptReason::LifecycleChanged);
+  else
+    EJIT_STAT_INC(state_->counters.queueFull);
+  return false;
 }
 
 bool EJitSharedTaskPool::markRequestAttemptQueued(uint64_t Token) {
@@ -1874,8 +2069,28 @@ void EJitSharedTaskPool::markRequestAttemptWaitingProfile(uint64_t Token) {
   requestAttemptUnlock(state_);
 }
 
+bool EJitSharedTaskPool::markRequestAttemptRepresentativeT1(
+    const EJitCompileRequest &Req) {
+  if (!state_ || !isOwner_ || !Req.attemptToken ||
+      decodeReqTier(Req.funcIndex) != kEJitTierInstrumented)
+    return false;
+  requestAttemptLock(state_);
+  EJitSharedRequestAttempt *Attempt =
+      findAttemptLocked(state_, Req.attemptToken);
+  const uint32_t Flags = Attempt ? Attempt->flags.loadRelaxed() : 0;
+  const bool Live = Attempt && attemptIdentityMatchesLocked(*Attempt, Req) &&
+                    (Flags & (EJitAttemptCompileActive |
+                              EJitAttemptCancelRequested)) ==
+                        EJitAttemptCompileActive;
+  if (Live)
+    Attempt->flags.storeRelaxed(Flags | EJitAttemptRepresentativeT1);
+  requestAttemptUnlock(state_);
+  return Live;
+}
+
 bool EJitSharedTaskPool::cancelRequestAttempt(uint64_t Token,
-                                              EJitRequestAttemptReason Reason) {
+                                              EJitRequestAttemptReason Reason,
+                                              uint64_t ExpectedDispatchCount) {
   if (!state_ || !Token)
     return false;
   EJitCompileRequest Identity{};
@@ -1911,6 +2126,29 @@ bool EJitSharedTaskPool::cancelRequestAttempt(uint64_t Token,
     bucketWriteRelease(Bucket);
     return false;
   }
+#ifdef EJIT_SRE_TASKPOOL_NO_RECLAIM
+  bucketObservationLock(Bucket);
+#endif
+  if (ExpectedDispatchCount != UINT64_MAX) {
+    for (const auto &Slot : Bucket.slots) {
+      if (Slot.state.loadRelaxed() !=
+              static_cast<uint32_t>(EJitSharedSlotState::Ready) ||
+          Slot.attemptToken != Token || Slot.generation != Identity.generation ||
+          !Slot.representativeT1.loadRelaxed())
+        continue;
+      // A dispatch raced the worker's idle check. Do not retract a moving
+      // sampling session (in particular one that just closed its quota).
+      if (Slot.t1DispatchCount.loadRelaxed() != ExpectedDispatchCount) {
+#ifdef EJIT_SRE_TASKPOOL_NO_RECLAIM
+        bucketObservationUnlock(Bucket);
+#endif
+        requestAttemptUnlock(state_);
+        bucketWriteRelease(Bucket);
+        return false;
+      }
+      break;
+    }
+  }
   uint32_t Flags = A->flags.loadRelaxed();
   HeldAdmission = (Flags & EJitAttemptHoldsAdmission) != 0;
   FuncIndex = A->funcIndex.loadRelaxed();
@@ -1926,9 +2164,6 @@ bool EJitSharedTaskPool::cancelRequestAttempt(uint64_t Token,
   // Observation exclusion (v22): writeFlag alone no longer excludes a committed
   // admission (which takes the leaf observationLock without writeFlag), so the
   // identity/observation reset below must hold that same lock.
-#ifdef EJIT_SRE_TASKPOOL_NO_RECLAIM
-  bucketObservationLock(Bucket);
-#endif
   for (EJitSharedCacheSlot &Slot : Bucket.slots) {
     if (Slot.state.loadRelaxed() !=
             static_cast<uint32_t>(EJitSharedSlotState::Ready) ||
@@ -2049,7 +2284,8 @@ void EJitSharedTaskPool::cancelAttemptsForInstance(uint32_t DimType,
                                                    uint32_t InstanceId) {
   if (!state_ || state_->requestAttemptsEnabled.loadAcquire() == 0)
     return;
-  uint64_t Tokens[kEJitSharedRequestAttemptCapacity] = {};
+  SmallVector<uint64_t, 16> Tokens;
+  Tokens.resize(kEJitSharedRequestAttemptCapacity);
   uint32_t Count = 0;
   requestAttemptLock(state_);
   for (EJitSharedRequestAttempt &A : state_->requestAttempts) {
@@ -2072,7 +2308,8 @@ void EJitSharedTaskPool::cancelAllRequestAttempts(
     uint32_t Generation, EJitRequestAttemptReason Reason) {
   if (!state_ || state_->requestAttemptsEnabled.loadAcquire() == 0)
     return;
-  uint64_t Tokens[kEJitSharedRequestAttemptCapacity] = {};
+  SmallVector<uint64_t, 16> Tokens;
+  Tokens.resize(kEJitSharedRequestAttemptCapacity);
   uint32_t Count = 0;
   requestAttemptLock(state_);
   for (EJitSharedRequestAttempt &A : state_->requestAttempts)
@@ -2089,6 +2326,66 @@ void EJitSharedTaskPool::cancelAllRequestAttempts(
 //===----------------------------------------------------------------------===//
 // MPSC queue helpers (Vyukov, §3.3) over the shared ring.
 //===----------------------------------------------------------------------===//
+EJitCompileOrGetStatus EJitSharedTaskPool::resumeRepresentativeWaiter(
+    const EJitCompileRequest &Retained) {
+  if (!state_ || !isOwner_ || !representativeWakeFn_ ||
+      !state_->requestAttemptsEnabled.loadAcquire() ||
+      state_->initState.loadAcquire() !=
+          static_cast<uint32_t>(EJitSharedInitState::Ready))
+    return EJitCompileOrGetStatus::OffMode;
+  if (Retained.numDims > kEJitMaxRequestDims)
+    return EJitCompileOrGetStatus::InvalidParam;
+  EJitCompileRequest Wake{};
+  if (!representativeWakeFn_(representativeWakeCtx_,
+                            stripReqTier(Retained.funcIndex), Retained.dims,
+                            Retained.numDims, Wake))
+    return EJitCompileOrGetStatus::PgoAdmissionDeferred;
+  requestAttemptLock(state_);
+  auto *A = findAttemptLocked(state_, Retained.attemptToken);
+  if (!A || !attemptIdentityMatchesLocked(*A, Retained) ||
+      !attemptIdentityMatchesLocked(*A, Wake) ||
+      decodeReqTier(Wake.funcIndex) != kEJitTierPgoUse) {
+    requestAttemptUnlock(state_);
+    return EJitCompileOrGetStatus::InvalidParam;
+  }
+  const uint32_t Flags = A->flags.loadRelaxed();
+  if ((Flags & EJitAttemptCancelRequested) ||
+      Retained.generation != state_->generation.loadAcquire() ||
+      !versionsCurrent(Retained)) {
+    requestAttemptUnlock(state_);
+    return EJitCompileOrGetStatus::PgoAdmissionDeferred;
+  }
+  // Only a borrow-only classified waiter can be rearmed. A queued/active
+  // request, sampler or pending publication must retain its current owner.
+  if (Flags != EJitAttemptBorrowPending ||
+      dedupMark(Retained.funcIndex, Retained.attemptToken) !=
+          EJitDedupResult::Claimed) {
+    requestAttemptUnlock(state_);
+    return EJitCompileOrGetStatus::AlreadyPending;
+  }
+  auto Req = Retained;
+  Req.boundCount = A->boundCount;
+  for (uint32_t I = 0; I < Req.boundCount; ++I)
+    Req.boundPointers[I] = A->boundPointers[I];
+  Req.funcIndex = Wake.funcIndex;
+  Req.t1DispatchCount = Wake.t1DispatchCount;
+  Req.t1DispatchLimit = Wake.t1DispatchLimit;
+  Req.t1QuotaEnd = Wake.t1QuotaEnd;
+  A->flags.storeRelaxed(Flags | EJitAttemptQueueOwned |
+                       EJitAttemptPublicationPending);
+  if (!queuePush(Req)) {
+    A->flags.storeRelaxed(Flags);
+    dedupClear(Req.funcIndex, Req.attemptToken);
+    requestAttemptUnlock(state_);
+    EJIT_STAT_INC(state_->counters.queueFull);
+    return EJitCompileOrGetStatus::QueueFullFallback;
+  }
+  state_->attemptResumed.fetchAdd(1);
+  requestAttemptUnlock(state_);
+  EJIT_STAT_INC(state_->counters.asyncEnqueues);
+  return EJitCompileOrGetStatus::EnqueuedPending;
+}
+
 EJitCompileOrGetStatus EJitSharedTaskPool::enqueueRepresentativeWake(
     EJitCompileRequest &Req) {
   if (state_->requestAttemptsEnabled.loadAcquire()) {
@@ -2110,6 +2407,24 @@ EJitCompileOrGetStatus EJitSharedTaskPool::enqueueRepresentativeWake(
   acknowledgeRequestAttemptQueueDrop(Req.attemptToken, EJitRequestAttemptReason::QueueFailure);
   EJIT_STAT_INC(state_->counters.queueFull);
   return EJitCompileOrGetStatus::QueueFullFallback;
+}
+
+bool EJitSharedTaskPool::queueOwnerPgo(const EJitCompileRequest &Req) {
+  if (!isOwner_ || ownerPgoReady_.size() >= kEJitSharedMaxConcurrentProfiles)
+    return false;
+#ifdef EJIT_SRE_TASKPOOL_TESTING
+  uint32_t FailOwner = 1;
+  if (failOwnerPgoPush_.compareExchange(FailOwner, 0))
+    return false;
+  if (decodeReqTier(Req.funcIndex) == kEJitTierPgoUse) {
+    uint32_t Armed = 1;
+    if (failTier2QueuePush_.compareExchange(Armed, 0))
+      return false;
+  }
+#endif
+  ownerPgoReady_.push_back(Req);
+  ownerPgoReadyCount_.storeRelease(ownerPgoReady_.size());
+  return true;
 }
 
 bool EJitSharedTaskPool::queuePush(const EJitCompileRequest &req) {
@@ -2250,8 +2565,10 @@ EJitSharedTaskPool::cacheLookup(uint32_t funcIndex, const EJitDimPair *dims,
   uint64_t key = hashIdentity(funcIndex, dims, numDims);
   uint32_t bucket = static_cast<uint32_t>(key % kEJitSharedCacheBuckets);
   EJitSharedCacheBucket &B = state_->buckets[bucket];
-  if (!bucketTryRead(B))
+  if (!bucketTryRead(B)) {
+    R.lookupContended = true;
     return R;
+  }
 
   uint32_t curGen = state_->generation.loadAcquire();
   for (uint32_t s = 0; s < kEJitSharedCacheSlots; ++s) {
@@ -2290,8 +2607,8 @@ EJitSharedTaskPool::cacheLookup(uint32_t funcIndex, const EJitDimPair *dims,
 // cacheLookup() but with ZERO per-hit RMW on the shared bucket line: the reader
 // never touches bucket.readers. Consistency is a seqlock over bucket.publishSeq
 // (snapshot before the scan, re-check after resolving). If a publish raced the
-// read, retry a bounded number of times, then clean-miss and let the caller
-// fall back. Memory-safe ONLY because a published fnPtr is never freed in this
+// read, retry a bounded number of times, then report contention to the caller.
+// Memory-safe ONLY because a published fnPtr is never freed in this
 // build, so a returned pointer that holds no read token can never dangle.
 //===----------------------------------------------------------------------===//
 LLVM_ATTRIBUTE_ALWAYS_INLINE EJitSharedTaskPool::SharedLookup
@@ -2338,15 +2655,17 @@ EJitSharedTaskPool::cacheLookupSeq(uint32_t funcIndex, const EJitDimPair *dims,
     // A cold peer preparation (coldPrepared) re-validates itself and may
     // legally span a publish, so it is exempt from the outer seq re-check.
     fireSeqlockRetryHook(bucket);
-    if ((hit.fnPtr || hit.legacyHitCountPending) && !hit.coldPrepared &&
-        !bucketSeqStable(B, seq0)) {
+    // A scan that saw no Ready slot must also be stable: a publisher may
+    // temporarily hide the slot while replacing its Tier-1 with Tier-2.
+    if (!hit.coldPrepared && !bucketSeqStable(B, seq0)) {
       cpuRelax();
       continue; // publish raced the read -> retry
     }
     commitLegacyHit(hit);
     return hit; // validated hit (noTokenHit) or clean miss
   }
-  return R; // repeated contention -> clean fallback to the slow path
+  R.lookupContended = true;
+  return R;
 }
 
 #endif // EJIT_SRE_TASKPOOL_NO_RECLAIM
@@ -2397,7 +2716,8 @@ EJitSharedTaskPool::resolveMatchedSlot(EJitSharedCacheBucket &B,
           // profile snapshot still reads their counter storage.
           R.t1Observation = false;
           R.slot = &Slot;
-          R.tier2Arm = true;
+          R.tier2Arm = !R.representativeT1 ||
+                       !state_->representativeSharingEnabled.loadAcquire();
           R.tier2BucketIndex = bucket;
           R.tier2SlotIndex = slotIndex;
           R.tier2AttemptToken = Slot.attemptToken;
@@ -2711,7 +3031,7 @@ void EJitSharedTaskPool::commitLegacyHit(SharedLookup &Hit) {
 
 void EJitSharedTaskPool::enqueueTier2FromLookup(
     const SharedLookup &Lookup, const EJitBoundPtrDescriptor *boundPointers,
-    uint32_t boundCount) {
+    uint32_t boundCount, bool OwnerPriority) {
   if (state_->mode.loadAcquire() !=
           static_cast<uint32_t>(EJitCompileMode::Async) ||
       Lookup.tier2BucketIndex >= kEJitSharedCacheBuckets ||
@@ -2768,6 +3088,9 @@ void EJitSharedTaskPool::enqueueTier2FromLookup(
   T2.t1DispatchCount = Slot.t1DispatchCount.loadRelaxed();
   T2.t1QuotaEnd = Slot.t1QuotaEnd.loadRelaxed();
   T2.t1DispatchLimit = Slot.t1DispatchLimit.loadRelaxed();
+  const bool ClosedOwnerRepresentative =
+      OwnerPriority && isOwner_ && Slot.representativeT1.loadRelaxed() &&
+      T2.t1DispatchLimit && T2.t1DispatchCount == T2.t1DispatchLimit;
 #ifdef EJIT_SRE_TASKPOOL_NO_RECLAIM
   bucketObservationUnlock(Bucket);
 #endif
@@ -2783,7 +3106,13 @@ void EJitSharedTaskPool::enqueueTier2FromLookup(
         (A->flags.loadRelaxed() &
          (Required | EJitAttemptCancelRequested | EJitAttemptQueueOwned |
           EJitAttemptCompileActive)) == Required &&
-        dedupMark(T2.funcIndex, T2.attemptToken) == EJitDedupResult::Claimed) {
+        (dedupMark(T2.funcIndex, T2.attemptToken) == EJitDedupResult::Claimed ||
+         ClosedOwnerRepresentative)) {
+      // A queued member can own this function's coarse claim. The exact
+      // representative attempt owns its T2 queue flag and sampling admission,
+      // so the single worker can finish it first without stealing that claim.
+      // Rollback/publication clear only this attempt's claim, never the
+      // member's.
       T2.boundCount = A->boundCount;
       for (uint32_t I = 0; I < T2.boundCount; ++I)
         T2.boundPointers[I] = A->boundPointers[I];
@@ -2809,7 +3138,7 @@ void EJitSharedTaskPool::enqueueTier2FromLookup(
     return;
 
   const uint64_t Claim = T2.attemptToken ? T2.attemptToken : T2.generation;
-  if (queuePush(T2)) {
+  if (OwnerPriority ? queueOwnerPgo(T2) : queuePush(T2)) {
     EJIT_STAT_INC(state_->counters.asyncEnqueues);
     EJIT_DIAG_VERBOSE("shared taskpool PGO Tier-2 enqueued func=%u gen=%u",
                       stripReqTier(T2.funcIndex), T2.generation);
@@ -3447,7 +3776,9 @@ EJitSharedTaskPool::cacheStagePending(const EJitCompileRequest &req,
         State == static_cast<uint32_t>(EJitSharedSlotState::Empty))
       FirstEmpty = &Slot;
     if (!ReadyVictim &&
-        State == static_cast<uint32_t>(EJitSharedSlotState::Ready))
+        State == static_cast<uint32_t>(EJitSharedSlotState::Ready) &&
+        (!state_->representativeSharingEnabled.loadAcquire() ||
+         Slot.tier.loadRelaxed() != kEJitTierInstrumented))
       ReadyVictim = &Slot;
   }
   if (!Target)
@@ -3590,7 +3921,10 @@ EJitSharedTaskPool::cachePublish(const EJitCompileRequest &req, void *fnPtr,
     }
     if (!firstEmpty && st == static_cast<uint32_t>(EJitSharedSlotState::Empty))
       firstEmpty = &Slot;
-    if (!evict && st == static_cast<uint32_t>(EJitSharedSlotState::Ready))
+    // An active T1 owns a sampling admission. Eviction can strand its quota.
+    if (!evict && st == static_cast<uint32_t>(EJitSharedSlotState::Ready) &&
+        (!state_->representativeSharingEnabled.loadAcquire() ||
+         Slot.tier.loadRelaxed() != kEJitTierInstrumented))
       evict = &Slot; // never evict a different pending batch identity
   }
   if (!target)
@@ -3601,6 +3935,7 @@ EJitSharedTaskPool::cachePublish(const EJitCompileRequest &req, void *fnPtr,
   }
 
   bool AttemptLocked = false;
+  bool RepresentativeT1 = false;
   if (req.attemptToken) {
     requestAttemptLock(state_);
     AttemptLocked = true;
@@ -3616,6 +3951,7 @@ EJitSharedTaskPool::cachePublish(const EJitCompileRequest &req, void *fnPtr,
       bucketWriteRelease(B);
       return EJitPublishStatus::Failed;
     }
+    RepresentativeT1 = (Flags & EJitAttemptRepresentativeT1) != 0;
   }
 
   // Observation exclusion (v22): this writes the slot's identity and its
@@ -3699,6 +4035,7 @@ EJitSharedTaskPool::cachePublish(const EJitCompileRequest &req, void *fnPtr,
       state_->pgoEnabled.loadAcquire() != 0;
   target->t1DispatchLimit.storeRelaxed(
       ObserveT1 ? state_->tier2Threshold.loadAcquire() : 0u);
+  target->representativeT1.storeRelaxed(ObserveT1 && RepresentativeT1);
   target->t1DispatchCount.storeRelaxed(0);
   target->t1QuotaEnd.storeRelaxed(0);
   target->postPublishSeen.storeRelaxed(0);
@@ -3836,6 +4173,17 @@ void initSharedStorage(EJitSharedTaskPoolState *st, uint32_t mode,
   st->requestAttemptsEnabled.storeRelaxed(requestAttemptsEnabled ? 1u : 0u);
   st->attemptLock.storeRelaxed(0);
   st->attemptLiveCount.storeRelaxed(0);
+  st->attemptHighWater.storeRelaxed(0);
+  st->attemptFreeCursor.storeRelaxed(0);
+  st->attemptRejectedFull.storeRelaxed(0);
+  st->attemptRejectedBusy.storeRelaxed(0);
+  st->attemptRejectedStale.storeRelaxed(0);
+  st->attemptRejectedToken.storeRelaxed(0);
+  st->attemptResumed.storeRelaxed(0);
+  st->attemptCoalesced.storeRelaxed(0);
+  st->admissionResumed.storeRelaxed(0);
+  st->admissionWaiting.storeRelaxed(0);
+  for (uint32_t &Head : st->attemptFunctionHeads) Head = 0;
   st->attemptHistoryWrite.storeRelaxed(0);
   st->attemptHistoryCount.storeRelaxed(0);
   st->nextAttemptToken.storeRelaxed(nextAttemptToken);
@@ -3848,6 +4196,8 @@ void initSharedStorage(EJitSharedTaskPoolState *st, uint32_t mode,
     A.terminalReason.storeRelaxed(0);
     A.numDims = 0;
     A.boundCount = 0;
+    A.nextForFunction = 0;
+    A.fallbackPtr = 0;
     for (uint32_t D = 0; D < kEJitSharedMaxDims; ++D) {
       A.dims[D] = {};
       A.versions[D] = 0;
@@ -3996,6 +4346,7 @@ void initSharedStorage(EJitSharedTaskPoolState *st, uint32_t mode,
       // cannot attribute a prior generation's dispatches or quota-end time to
       // a new attempt that reuses this slot address.
       Slot.t1DispatchLimit.storeRelaxed(0);
+      Slot.representativeT1.storeRelaxed(0);
       Slot.t1DispatchCount.storeRelaxed(0);
       Slot.t1QuotaEnd.storeRelaxed(0);
     }
@@ -4077,7 +4428,11 @@ EJitSharedTaskPool::InitResult EJitSharedTaskPool::init() {
       // Owner-private batch state must never cross a generation boundary.
       pendingBatchCompiles_.clear();
       pendingPublishes_.clear();
+      ownerPgoReady_.clear();
+      ownerPgoReadyCount_.storeRelease(0);
+      ownerPgoServiced_.storeRelaxed(0);
       autoTier2PublishPending_ = false;
+      autoTier2PublishRetryDelay_ = 0;
       uint64_t NextAttemptToken = 0;
       if (state_->magic == kEJitSharedAbiMagic &&
           state_->abiVersion == kEJitSharedAbiVersion &&
@@ -4260,7 +4615,10 @@ void EJitSharedTaskPool::ownerShutdown() {
       releaseFn_(releaseCtx_, P.fn);
   pendingBatchCompiles_.clear();
   pendingPublishes_.clear();
+  ownerPgoReady_.clear();
+  ownerPgoReadyCount_.storeRelease(0);
   autoTier2PublishPending_ = false;
+  autoTier2PublishRetryDelay_ = 0;
   // Release what the election built, between the join and Uninitialized: no
   // compile can be in flight, and no peer can be elected yet. Without this the
   // former owner keeps its engine while a new owner builds another, so the
@@ -4316,12 +4674,69 @@ bool EJitSharedTaskPool::captureT1Observation(const EJitSharedCacheSlot &Slot,
       Slot.t1DispatchLimit.loadRelaxed() == 0)
     return false;
   R.t1Observation = true;
+  R.representativeT1 = Slot.representativeT1.loadRelaxed() != 0;
   R.t1SlotAttemptToken = Slot.attemptToken;
   R.t1SlotGeneration = Slot.generation;
   R.t1DispatchCount = Slot.t1DispatchCount.loadRelaxed();
   R.t1QuotaEnd = Slot.t1QuotaEnd.loadRelaxed();
   R.t1DispatchLimit = Slot.t1DispatchLimit.loadRelaxed();
   return true;
+}
+
+EJitSharedTaskPool::DispatchSnapshot EJitSharedTaskPool::readRepresentativeDispatch(
+    const EJitCompileRequest &Req, DispatchObservation &Out) {
+  if (!state_ || !isOwner_ || !Req.attemptToken ||
+      Req.generation != state_->generation.loadAcquire() || !versionsCurrent(Req))
+    return DispatchSnapshot::Missing;
+  const uint32_t Func = stripReqTier(Req.funcIndex);
+  const uint32_t Index =
+      hashIdentity(Func, Req.dims, Req.numDims) % kEJitSharedCacheBuckets;
+  auto &Bucket = state_->buckets[Index];
+  if (!bucketTryRead(Bucket))
+    return DispatchSnapshot::Busy;
+  uint32_t Expected = 0;
+  if (!Bucket.observationLock.compareExchange(Expected, 1)) {
+    bucketReadRelease(Bucket);
+    return DispatchSnapshot::Busy;
+  }
+  auto Result = DispatchSnapshot::Missing;
+  for (uint32_t I = 0; I < kEJitSharedCacheSlots; ++I) {
+    const auto &Slot = Bucket.slots[I];
+    if (Slot.state.loadRelaxed() !=
+            static_cast<uint32_t>(EJitSharedSlotState::Ready) ||
+        Slot.attemptToken != Req.attemptToken || Slot.generation != Req.generation ||
+        Slot.tier.loadRelaxed() != kEJitTierInstrumented ||
+        !Slot.representativeT1.loadRelaxed() ||
+        !slotIdentityMatches(Slot, Func, Req.dims, Req.numDims) ||
+        !slotVersionsMatch(Slot, Req.versions, Req.numDims))
+      continue;
+    Out.funcIndex = Func;
+    Out.attemptToken = Req.attemptToken;
+    Out.generation = Req.generation;
+    Out.count = Slot.t1DispatchCount.loadRelaxed();
+    Out.limit = Slot.t1DispatchLimit.loadRelaxed();
+    Out.closedQuota = Out.limit && Out.count == Out.limit;
+    Out.quotaEnd = Out.closedQuota ? Slot.t1QuotaEnd.loadRelaxed() : 0;
+    Out.bucketIndex = Index;
+    Out.slotIndex = I;
+    Result = DispatchSnapshot::Observed;
+    break;
+  }
+  bucketObservationUnlock(Bucket);
+  bucketReadRelease(Bucket);
+  return Result;
+}
+
+void EJitSharedTaskPool::enqueueObservedRepresentativeTier2(
+    const DispatchObservation &Obs) {
+  if (!state_ || !isOwner_ || !Obs.closedQuota ||
+      Obs.funcIndex >= kEJitSharedMaxFuncIndex)
+    return;
+  SharedLookup Hit;
+  Hit.tier2BucketIndex = Obs.bucketIndex;
+  Hit.tier2SlotIndex = Obs.slotIndex;
+  Hit.tier2AttemptToken = Obs.attemptToken;
+  enqueueTier2FromLookup(Hit, nullptr, 0, /*OwnerPriority=*/true);
 }
 
 EJitSharedTaskPool::T1DispatchOutcome
@@ -4399,10 +4814,12 @@ EJitSharedTaskPool::admitObservedT1DispatchLocked(const SharedLookup &Hit) {
     // (FrozenAtQuota + quotaEnd 0), never as a queue/compile time and never as
     // another attempt's value.
     Slot.t1QuotaEnd.storeRelease(traceNow());
-    EJIT_DIAG("PGO sampling complete func=%u: observed %llu/%llu; routing AOT "
-              "until Tier-2 publish",
-              Slot.funcIndex, static_cast<unsigned long long>(Admitted),
-              static_cast<unsigned long long>(Limit));
+    if (!Hit.representativeT1 ||
+        !state_->representativeSharingEnabled.loadAcquire())
+      EJIT_DIAG("PGO sampling complete func=%u: observed %llu/%llu; routing AOT "
+                "until Tier-2 publish",
+                Slot.funcIndex, static_cast<unsigned long long>(Admitted),
+                static_cast<unsigned long long>(Limit));
     return T1DispatchOutcome::FinalAdmitted;
   }
   return T1DispatchOutcome::Admitted;
@@ -4413,15 +4830,30 @@ EJitSharedTaskPool::classifyHit(SharedLookup Hit,
                                  const EJitBoundPtrDescriptor *boundPointers,
                                  uint32_t boundCount) {
   CompileOrGetResult R;
+  if (Hit.lookupContended &&
+      state_->representativeSharingEnabled.loadAcquire()) {
+    // Publication contention is not evidence of a missing specialization.
+    // Stay on AOT for this call instead of classifying/compiling a duplicate.
+    R.status = EJitCompileOrGetStatus::AlreadyPending;
+    R.fastPathTerminal = true;
+    return R;
+  }
+  const bool WorkerObserves = Hit.representativeT1 &&
+      state_->representativeSharingEnabled.loadAcquire() != 0;
   struct ObservationScope {
     EJitSharedCacheBucket *Bucket = nullptr;
     ~ObservationScope() {
       if (Bucket)
         bucketObservationUnlock(*Bucket);
     }
-    void acquire(EJitSharedCacheBucket &B) {
-      bucketObservationLock(B);
+    bool acquire(EJitSharedCacheBucket &B, bool TryOnly) {
+      uint32_t Expected = 0;
+      if (TryOnly && !B.observationLock.compareExchange(Expected, 1))
+        return false;
+      if (!TryOnly)
+        bucketObservationLock(B);
       Bucket = &B;
+      return true;
     }
     void release() {
       if (Bucket) {
@@ -4440,13 +4872,12 @@ EJitSharedTaskPool::classifyHit(SharedLookup Hit,
     DispatchMailboxIncarnation = 0;
   };
   auto DeliverDispatchObservation = [&](bool ClosedQuota) {
-    if (!Hit.slot)
-      return false;
-    // The local/unit-test owner has no cross-core observer to acknowledge.
-    // That is still a successful local admission; only an installed observer
-    // can reject the mailbox handshake and require an exact quota rollback.
-    if (!dispatchObserverFn_)
+    // The same pool tracks the exact quota for independent Tier-1 attempts,
+    // but only a bound representative session has an owner that can reply.
+    if (!Hit.representativeT1 || WorkerObserves)
       return true;
+    if (!Hit.slot || !dispatchObserverFn_)
+      return false;
     DispatchObservation Obs;
     Obs.funcIndex = Hit.slot->funcIndex;
     Obs.attemptToken = Hit.t1SlotAttemptToken;
@@ -4461,8 +4892,8 @@ EJitSharedTaskPool::classifyHit(SharedLookup Hit,
     Obs.mailboxIncarnation = DispatchMailboxIncarnation;
     const bool Delivered =
         dispatchObserverFn_(dispatchObserverCtx_, Obs);
-    // Production observers consume the reserved lease synchronously. A custom
-    // observer that declines it must not strand this mailbox slot.
+    // Legacy custom observers consume the reserved lease synchronously; the
+    // production representative path above never reserves or waits for one.
     CancelDispatchReservation();
     return Delivered;
   };
@@ -4487,7 +4918,8 @@ EJitSharedTaskPool::classifyHit(SharedLookup Hit,
   // Peer admission is backpressured before the shared count CAS. With every
   // mailbox legitimately held in Filling, no T1 pointer is granted and the
   // caller retries after the slot owners release their leases.
-  if (Hit.fnPtr && Hit.t1Observation && dispatchObserverFn_ && !isOwner_ &&
+  if (Hit.fnPtr && Hit.t1Observation && Hit.representativeT1 && !WorkerObserves &&
+      dispatchObserverFn_ && !isOwner_ &&
       !reserveRepresentativeDispatch(DispatchMailboxIndex,
                                      DispatchMailboxIncarnation)) {
     if (Hit.hasReadToken)
@@ -4512,14 +4944,21 @@ EJitSharedTaskPool::classifyHit(SharedLookup Hit,
       R.fastPathTerminal = true;
       return R;
     }
-    Observation.acquire(state_->buckets[Hit.tier2BucketIndex]);
+    if (!Observation.acquire(state_->buckets[Hit.tier2BucketIndex],
+                             WorkerObserves)) {
+      if (Hit.hasReadToken)
+        releaseRead(Hit.bucketIndex);
+      R.status = EJitCompileOrGetStatus::AlreadyPending;
+      R.fastPathTerminal = true;
+      return R;
+    }
     uint64_t AdmittedCount = 0;
     const auto Outcome = admitObservedT1Dispatch(Hit, &AdmittedCount);
     auto PinSamplingToken = [&] {
 #ifdef EJIT_SRE_TASKPOOL_NO_RECLAIM
       // A rejected observation returns no callable pointer, so it must not
-      // leave a token for Tier-2 to drain. Pin only after acknowledgement,
-      // while the observation lock still covers this exact published slot.
+      // leave a token for Tier-2 to drain. Pin while observation exclusion
+      // still covers this exact slot, before the worker can see quota closed.
       if (samplingAdmissionFn_ && Outcome != T1DispatchOutcome::NotApplicable) {
         state_->buckets[Hit.tier2BucketIndex].readers.fetchAdd(1);
         SamplingToken = true;
@@ -4542,9 +4981,8 @@ EJitSharedTaskPool::classifyHit(SharedLookup Hit,
       R.fastPathTerminal = true;
       return R;
     case T1DispatchOutcome::FinalAdmitted:
-      // Deliver the final high-water mark before Tier-2 can be serviced by the
-      // owner. Otherwise it could publish a count N-1 bundle while the peer is
-      // still waiting to submit the closing observation.
+      // Legacy custom observers acknowledge here. Production uses the shared
+      // high-water mark, pinned below before the worker can snapshot it.
       if (!DeliverDispatchObservation(true)) {
         (void)RollbackDispatchAdmission(AdmittedCount, true);
         Observation.release();
@@ -4556,8 +4994,10 @@ EJitSharedTaskPool::classifyHit(SharedLookup Hit,
       }
       PinSamplingToken();
       Observation.release();
-      // The last allowed dispatch freezes the boundary AND claims Tier-2.
-      enqueueTier2FromLookup(Hit, boundPointers, boundCount);
+      // The representative owner claims T2 after it reads the closed quota.
+      // Ordinary independent PGO still uses the existing enqueue path.
+      if (!WorkerObserves)
+        enqueueTier2FromLookup(Hit, boundPointers, boundCount);
       break;
     case T1DispatchOutcome::NotApplicable:
     case T1DispatchOutcome::Admitted:
@@ -4589,7 +5029,7 @@ EJitSharedTaskPool::classifyHit(SharedLookup Hit,
       break;
     }
   }
-  if (Hit.tier2Arm)
+  if (Hit.tier2Arm && !WorkerObserves)
     enqueueTier2FromLookup(Hit, boundPointers, boundCount);
   if (Hit.hasReadToken && Hit.fnPtr) {
     if (Hit.slot)
@@ -4853,6 +5293,8 @@ EJitSharedTaskPool::compileOrGetValidated(
   // True miss: continue the slow path with the caller's fallback.
   R.fnPtr = fallback;
   const bool TrackAttempt = state_->requestAttemptsEnabled.loadAcquire() != 0;
+  const bool EnqueuePeerCandidate = TrackAttempt && !isOwner_ &&
+      state_->representativeSharingEnabled.loadAcquire() != 0;
   if (TrackAttempt && (state_->mode.loadAcquire() !=
                            static_cast<uint32_t>(EJitCompileMode::Async) ||
                        state_->pgoEnabled.loadAcquire() == 0)) {
@@ -4870,7 +5312,8 @@ EJitSharedTaskPool::compileOrGetValidated(
     // member whose FIRST attempt was coalesced by the representative's pending
     // Tier-1 must still be recorded as a waiter of the group generation (its
     // later wake-up is what turns it into a shared-code consumer).
-    if (state_->pgoEnabled.loadAcquire() != 0 && samplingAdmissionFn_ &&
+    if (!EnqueuePeerCandidate && state_->pgoEnabled.loadAcquire() != 0 &&
+        samplingAdmissionFn_ &&
         samplingAdmissionFn_(samplingAdmissionCtx_, funcIndex, dims, numDims,
                              boundCount, 0) ==
             SamplingAdmission::WakeTier2) {
@@ -4879,6 +5322,9 @@ EJitSharedTaskPool::compileOrGetValidated(
       EJitCompileRequest Wake{};
       if (representativeWakeFn_ &&
           representativeWakeFn_(representativeWakeCtx_, funcIndex, dims, numDims, Wake)) {
+        Wake.boundCount = boundCount;
+        for (uint32_t I = 0; I < boundCount; ++I)
+          Wake.boundPointers[I] = boundPointers[I];
         R.status = enqueueRepresentativeWake(Wake);
         return R;
       }
@@ -4915,11 +5361,47 @@ EJitSharedTaskPool::compileOrGetValidated(
   Req.boundCount = boundCount;
   for (uint32_t i = 0; i < boundCount; ++i)
     Req.boundPointers[i] = boundPointers[i];
+  if (EnqueuePeerCandidate) {
+    if (funcIndex >= kEJitSharedMaxFuncIndex) {
+      R.status = EJitCompileOrGetStatus::InvalidParam;
+      return R;
+    }
+    if (state_->inFlight[funcIndex].loadAcquire()) {
+      EJIT_STAT_INC(state_->counters.alreadyPending);
+      R.status = EJitCompileOrGetStatus::AlreadyPending;
+      return R;
+    }
+    Req.funcIndex = encodeReqTier(funcIndex, kEJitTierCandidate);
+    bool Coalesced = false;
+    const uint64_t Token = beginRequestAttempt(Req, true, true, &Coalesced);
+    if (!Token) {
+      if (Coalesced) {
+        EJIT_STAT_INC(state_->counters.alreadyPending);
+        R.status = EJitCompileOrGetStatus::AlreadyPending;
+        return R;
+      }
+      state_->pgoDeferredMisses.fetchAdd(1);
+      R.status = EJitCompileOrGetStatus::PgoAdmissionDeferred;
+      return R;
+    }
+    if (outAttemptToken)
+      *outAttemptToken = Token;
+    EJIT_STAT_INC(state_->counters.asyncEnqueues);
+    R.status = EJitCompileOrGetStatus::EnqueuedPending;
+    return R;
+  }
   if (TrackAttempt) {
-    Req.attemptToken = beginRequestAttempt(Req, pgoForRequest);
+    bool Coalesced = false;
+    Req.attemptToken = beginRequestAttempt(Req, pgoForRequest, false,
+                                           &Coalesced);
+    if (Coalesced) {
+      EJIT_STAT_INC(state_->counters.alreadyPending);
+      R.status = EJitCompileOrGetStatus::AlreadyPending;
+      return R;
+    }
     if (!Req.attemptToken) {
-      EJIT_DIAG("shared request attempt unavailable func=%u: capacity/token",
-                funcIndex);
+      // Count the precise rejection at allocation; do not flood business or
+      // maintenance loops with a log for every miss while the table is full.
       R.status = EJitCompileOrGetStatus::QueueFullFallback;
       return R;
     }
@@ -4979,12 +5461,12 @@ EJitSharedTaskPool::compileOrGetValidated(
       EJitCompileRequest Wake{};
       if (representativeWakeFn_ &&
           representativeWakeFn_(representativeWakeCtx_, funcIndex, dims, numDims, Wake)) {
+        Wake.boundCount = boundCount;
+        for (uint32_t I = 0; I < boundCount; ++I)
+          Wake.boundPointers[I] = boundPointers[I];
         R.status = enqueueRepresentativeWake(Wake);
         return R;
       }
-      EJIT_DIAG("shared taskpool representative-defer func=%u: group owns the "
-                "sampling session",
-                funcIndex);
       R.status = EJitCompileOrGetStatus::PgoAdmissionDeferred;
       return R;
     }
@@ -4992,9 +5474,6 @@ EJitSharedTaskPool::compileOrGetValidated(
       dedupClear(funcIndex, Claim);
       acknowledgeRequestAttemptQueueDrop(Req.attemptToken,
                                          EJitRequestAttemptReason::Cancelled);
-      EJIT_DIAG("shared taskpool representative-defer func=%u: group owns the "
-                "sampling session",
-                funcIndex);
       R.status = EJitCompileOrGetStatus::PgoAdmissionDeferred;
       return R;
     }
@@ -5240,14 +5719,19 @@ bool EJitSharedTaskPool::serviceCodeBatchRequest() {
   // by dimensions before ORC/JITLink allocation.
   uint32_t Queued =
       state_->enqueuePos.loadAcquire() - state_->dequeuePos.loadAcquire();
-  Queued = std::min(Queued, kEJitSharedQueueSlots);
+  Queued = std::min(Queued, kEJitSharedQueueSlots) + ownerPgoReady_.size();
   while (Queued-- != 0 && pollOne()) {
     // Explicit publication may drain several queued requests inside one
     // worker step. Preserve the normal per-request scheduling gap.
     workerThrottle();
   }
   autoTier2PublishPending_ = false;
+  autoTier2PublishRetryDelay_ = 0;
   const bool Ok = flushPendingPublishes();
+  if (!Ok && state_->representativeSharingEnabled.loadAcquire()) {
+    autoTier2PublishPending_ = !pendingPublishes_.empty();
+    autoTier2PublishRetryDelay_ = 8;
+  }
   state_->codeBatchRequestState.storeRelease(
       static_cast<uint32_t>(Ok ? EJitCodeBatchRequestState::Succeeded
                                : EJitCodeBatchRequestState::Failed));
@@ -5263,19 +5747,35 @@ bool EJitSharedTaskPool::serviceAutoTier2Publish() {
 #else
   if (!autoTier2PublishPending_ || !state_)
     return false;
-  // pollOne() has just observed the queue empty. Re-check both positions so a
-  // Tier-1 request that raced that observation is compiled from the far pool
-  // before the near-pool Tier-2 batch is sealed and published.
-  if (state_->enqueuePos.loadAcquire() != state_->dequeuePos.loadAcquire())
+  if (autoTier2PublishRetryDelay_) {
+    --autoTier2PublishRetryDelay_;
+    return false;
+  }
+  // Representative T2 releases an admission before member work may begin.
+  // Legacy PGO still honors the finite queue prefix at the first linked T2;
+  // the serial-number comparison also handles the uint32_t position wrap.
+  const uint32_t Dequeued = state_->dequeuePos.loadAcquire();
+  const bool Representative =
+      state_->representativeSharingEnabled.loadAcquire();
+  if (!Representative &&
+      static_cast<int32_t>(Dequeued - autoTier2PublishBoundary_) < 0)
     return false;
 
   autoTier2PublishPending_ = false;
-  EJIT_DIAG("PGO Tier-2 queue drained: auto-publishing %zu linked version(s)",
-            pendingPublishes_.size());
-  if (!flushPendingPublishes(/*compileBatchRequests=*/false))
-    EJIT_DIAG("PGO Tier-2 auto-publish failed: pending=%zu; explicit publish "
-              "may retry",
-              pendingPublishes_.size());
+  EJIT_DIAG("PGO Tier-2 publish boundary reached: auto-publishing %zu linked "
+            "version(s), queued_after=%u",
+            pendingPublishes_.size(),
+            state_->enqueuePos.loadAcquire() - Dequeued);
+  if (!flushPendingPublishes(/*compileBatchRequests=*/false)) {
+    // A temporary seal/publication failure must not strand the sampling
+    // admission. Retain the compiled object, not another compilation request.
+    autoTier2PublishPending_ = Representative && !pendingPublishes_.empty();
+    autoTier2PublishRetryDelay_ = autoTier2PublishPending_ ? 8 : 0;
+    EJIT_DIAG("PGO Tier-2 auto-publish failed: pending=%zu retry=%s",
+              pendingPublishes_.size(), Representative ? "worker" : "explicit");
+    // This attempt gets the normal worker throttle. Backoff turns let other
+    // compiles progress while the platform cannot seal this batch.
+  }
   return true;
 #endif
 }
@@ -5452,6 +5952,67 @@ void EJitSharedTaskPool::runCompile(const EJitCompileRequest &req,
     return;
   }
   if (tier == kEJitTierCandidate) {
+    if (state_->representativeSharingEnabled.loadAcquire() &&
+        samplingAdmissionFn_) {
+      auto Admit = [&] {
+        return samplingAdmissionFn_(samplingAdmissionCtx_, realFuncIndex,
+                                    req.dims, req.numDims, req.boundCount,
+                                    req.attemptToken);
+      };
+      SamplingAdmission Admission = Admit();
+      bool Classified = false;
+      if (Admission == SamplingAdmission::Classify && candidateClassifyFn_) {
+        Classified = candidateClassifyFn_(candidateClassifyCtx_, req);
+        if (Classified)
+          Admission = Admit();
+      }
+      auto Next = req;
+      bool Continue = false;
+      if (Admission == SamplingAdmission::Grant ||
+          Admission == SamplingAdmission::Independent) {
+        bool NewlyAdmitted = false;
+        Continue = admitPgoFunction(realFuncIndex, NewlyAdmitted,
+                                    req.attemptToken);
+        Next.funcIndex = encodeReqTier(realFuncIndex, kEJitTierInstrumented);
+        if (!Continue && parkRequestAdmission(req.attemptToken)) {
+          dedupClear(req.funcIndex, Claim);
+          return;
+        }
+      } else if (Admission == SamplingAdmission::WakeTier2) {
+        EJitCompileRequest Wake{};
+        if (representativeWakeFn_ &&
+            representativeWakeFn_(representativeWakeCtx_, realFuncIndex,
+                                  req.dims, req.numDims, Wake)) {
+          Next.funcIndex = Wake.funcIndex;
+          Next.t1DispatchCount = Wake.t1DispatchCount;
+          Next.t1QuotaEnd = Wake.t1QuotaEnd;
+          Next.t1DispatchLimit = Wake.t1DispatchLimit;
+          settleRequestAttemptSampling(req.attemptToken,
+                                       EJitRequestAttemptReason::None);
+          Continue = true;
+        }
+      }
+      if (Continue) {
+        endRequestAttemptCompile(req.attemptToken, /*finalRead=*/false);
+        if (Classified)
+          workerIdle(1); // let the core run between prefix and codegen
+        runCompile(Next);
+        return;
+      }
+      dedupClear(req.funcIndex, Claim);
+      if (!Classified && Admission == SamplingAdmission::Classify) {
+        settleRequestAttemptSampling(req.attemptToken,
+                                     EJitRequestAttemptReason::CompileFailure);
+        EJIT_STAT_INC(state_->counters.compileFailed);
+      }
+      // Keep only a classifier's own waiter lease. The owner maintenance
+      // wakes that waiter when the group publishes, without waiting for a peer.
+      const bool KeepBorrow =
+          Classified && Admission != SamplingAdmission::Independent;
+      endRequestAttemptCompile(req.attemptToken, /*finalRead=*/!KeepBorrow);
+      finishCandidateClassification(req.attemptToken);
+      return;
+    }
     // Prefix classification borrows the request through ordinary worker
     // ownership, but never admits PGO, links T1 or publishes a callable slot.
     const bool Classified = candidateClassifyFn_ &&
@@ -5524,13 +6085,15 @@ void EJitSharedTaskPool::runCompile(const EJitCompileRequest &req,
   if (codeReadyFn_ && !codeReadyFn_(codeBatchCtx_, fn)) {
     if (tier == kEJitTierPgoUse) {
       // Tier-2 has completed compilation/JITLink into the near RW/NX pool, but
-      // must not replace the live Tier-1 slot until the worker observes the
-      // compile queue empty and seals the batch. Keep only owner-private state
-      // and retain the in-flight claim.
+      // must not replace the live Tier-1 slot until the worker seals the batch.
+      // Keep only owner-private state and retain the in-flight claim. Snapshot
+      // a finite queue prefix once; later T2s must not move its boundary.
       pendingPublishes_.push_back({PublishReq, fn});
       endRequestAttemptCompile(req.attemptToken, true);
+      if (!autoTier2PublishPending_)
+        autoTier2PublishBoundary_ = state_->enqueuePos.loadAcquire();
       autoTier2PublishPending_ = true;
-      EJIT_DIAG_DEBUG("PGO Tier-2 linked pending queue-drain publish func=%u "
+      EJIT_DIAG_DEBUG("PGO Tier-2 linked pending bounded publish func=%u "
                       "fn=%p pending=%zu",
                       realFuncIndex, fn, pendingPublishes_.size());
       return;
@@ -5665,10 +6228,24 @@ bool EJitSharedTaskPool::pollOne() {
   // compilation so explicit publication can sort their JITLink allocations.
   // Tier-1 compiles immediately into the far pool and starts sampling. Tier-2
   // also compiles immediately, but runCompile retains its near-pool result
-  // owner-private until queue-drain publication replaces the live Tier-1 slot.
+  // owner-private until bounded-batch publication replaces the live Tier-1 slot.
   EJitCompileRequest Req{};
-  if (!queuePop(Req))
+  if (!ownerPgoReady_.empty()) {
+    // Finish closed quotas before starting another admitted T1. New candidate
+    // traffic cannot sit in front of work that releases a sampling admission.
+    size_t Next = 0;
+    for (size_t I = 0; I < ownerPgoReady_.size(); ++I)
+      if (decodeReqTier(ownerPgoReady_[I].funcIndex) == kEJitTierPgoUse) {
+        Next = I;
+        break;
+      }
+    Req = ownerPgoReady_[Next];
+    ownerPgoReady_.erase(ownerPgoReady_.begin() + Next);
+    ownerPgoReadyCount_.storeRelease(ownerPgoReady_.size());
+    ownerPgoServiced_.fetchAdd(1);
+  } else if (!queuePop(Req)) {
     return false;
+  }
   // The queue crosses a trust boundary. Check the local copy before batch
   // staging, version lookups, or a user-supplied compiler can index it.
   if (!validCompileRequest(Req)) {
@@ -5756,9 +6333,13 @@ EJitWorkerStep EJitSharedTaskPool::workerPollOnce() {
       Consumed = true;
     if (servicePeriodConstRankingRequest())
       Consumed = true;
-    if (pollOne())
-      return EJitWorkerStep::Consumed;
+    // Check before consuming a newer request: a continuously replenished
+    // candidate queue must not hold closed T1 quotas/admission slots forever.
     if (serviceAutoTier2Publish())
+      return EJitWorkerStep::Consumed;
+    if (serviceDeferredAdmission())
+      Consumed = true;
+    if (pollOne())
       return EJitWorkerStep::Consumed;
     return Consumed ? EJitWorkerStep::Consumed : EJitWorkerStep::Idle;
   }
@@ -5833,6 +6414,89 @@ void EJitSharedTaskPool::workerEntryThunk(void *ctx) {
 //===----------------------------------------------------------------------===//
 // Diagnostics (§11 observability).
 //===----------------------------------------------------------------------===//
+EJitSharedTaskPool::PgoProgress
+EJitSharedTaskPool::getPgoProgress(uint32_t Index) const {
+  PgoProgress Out;
+  if (!state_ || Index >= kEJitSharedMaxConcurrentProfiles)
+    return Out;
+  const uint32_t Encoded = state_->pgoActiveFunctions[Index].loadAcquire();
+  if (!Encoded)
+    return Out;
+  Out.active = true;
+  Out.funcIndex = Encoded - 1;
+  Out.attemptToken = state_->pgoActiveAttemptTokens[Index].loadAcquire();
+  if (Out.funcIndex >= kEJitSharedMaxFuncIndex) {
+    Out.busy = true;
+    return Out;
+  }
+  Out.functionClaim = state_->inFlight[Out.funcIndex].loadAcquire();
+  uint32_t Expected = 0;
+  if (!state_->attemptLock.compareExchange(Expected, 1)) {
+    Out.busy = true;
+    return Out;
+  }
+  EJitCompileRequest Req{};
+  if (const auto *A = findAttemptLocked(state_, Out.attemptToken)) {
+    if (A->funcIndex.loadRelaxed() == Out.funcIndex &&
+        A->numDims <= kEJitSharedMaxDims) {
+      Out.liveAttempt = true;
+      Out.flags = A->flags.loadRelaxed();
+      Req.funcIndex = Out.funcIndex;
+      Req.attemptToken = Out.attemptToken;
+      Req.generation = A->generation.loadRelaxed();
+      Req.numDims = A->numDims;
+      for (uint32_t I = 0; I < Req.numDims; ++I) {
+        Req.dims[I] = A->dims[I];
+        Req.versions[I] = A->versions[I];
+      }
+    }
+  }
+  requestAttemptUnlock(state_);
+  if (Out.liveAttempt) {
+    auto &Bucket =
+        state_->buckets[hashIdentity(Req.funcIndex, Req.dims, Req.numDims) %
+                        kEJitSharedCacheBuckets];
+    if (!bucketTryRead(Bucket)) {
+      Out.busy = true;
+      return Out;
+    }
+    Expected = 0;
+    if (!Bucket.observationLock.compareExchange(Expected, 1)) {
+      bucketReadRelease(Bucket);
+      Out.busy = true;
+      return Out;
+    }
+    Out.readers = Bucket.readers.loadAcquire();
+#ifndef EJIT_SRE_TASKPOOL_NO_RECLAIM
+    // Exclude this diagnostic's read token in the reclaiming build.
+    --Out.readers;
+#endif
+    for (const auto &Slot : Bucket.slots) {
+      if (Slot.state.loadRelaxed() !=
+              static_cast<uint32_t>(EJitSharedSlotState::Ready) ||
+          Slot.attemptToken != Req.attemptToken ||
+          Slot.generation != Req.generation ||
+          Slot.tier.loadRelaxed() != kEJitTierInstrumented ||
+          !slotIdentityMatches(Slot, Req.funcIndex, Req.dims, Req.numDims) ||
+          !slotVersionsMatch(Slot, Req.versions, Req.numDims))
+        continue;
+      Out.hasTier1 = true;
+      Out.limit = Slot.t1DispatchLimit.loadRelaxed();
+      Out.samples = Out.limit ? Slot.t1DispatchCount.loadRelaxed()
+                              : Slot.hitCount.loadRelaxed();
+      if (!Out.limit)
+        Out.limit = state_->tier2Threshold.loadAcquire();
+      break;
+    }
+    bucketObservationUnlock(Bucket);
+    bucketReadRelease(Bucket);
+  }
+  Out.busy =
+      state_->pgoActiveFunctions[Index].loadAcquire() != Encoded ||
+      state_->pgoActiveAttemptTokens[Index].loadAcquire() != Out.attemptToken;
+  return Out;
+}
+
 uint32_t EJitSharedTaskPool::sharedInitState() const {
   return state_ ? state_->initState.loadAcquire()
                 : static_cast<uint32_t>(EJitSharedInitState::Uninitialized);
@@ -5886,6 +6550,17 @@ void EJitSharedTaskPool::getDiagnostics(EJitSharedDiagnostics &out) const {
   out.queueDepth =
       state_->enqueuePos.loadRelaxed() - state_->dequeuePos.loadRelaxed();
   out.pendingCount = pendingCount();
+  out.attemptLiveCount = state_->attemptLiveCount.loadAcquire();
+  out.attemptCapacity = kEJitSharedRequestAttemptCapacity;
+  out.attemptHighWater = state_->attemptHighWater.loadRelaxed();
+  out.attemptRejectedFull = state_->attemptRejectedFull.loadRelaxed();
+  out.attemptRejectedBusy = state_->attemptRejectedBusy.loadRelaxed();
+  out.attemptRejectedStale = state_->attemptRejectedStale.loadRelaxed();
+  out.attemptRejectedToken = state_->attemptRejectedToken.loadRelaxed();
+  out.attemptResumed = state_->attemptResumed.loadRelaxed();
+  out.admissionWaiting = state_->admissionWaiting.loadAcquire();
+  out.attemptCoalesced = state_->attemptCoalesced.loadRelaxed();
+  out.admissionResumed = state_->admissionResumed.loadRelaxed();
   uint32_t ready = 0;
   for (uint32_t b = 0; b < kEJitSharedCacheBuckets; ++b)
     for (uint32_t s = 0; s < kEJitSharedCacheSlots; ++s)
@@ -5912,4 +6587,6 @@ void EJitSharedTaskPool::getDiagnostics(EJitSharedDiagnostics &out) const {
   out.tier1Compiles = state_->counters.tier1Compiles.loadRelaxed();
   out.tier2Compiles = state_->counters.tier2Compiles.loadRelaxed();
   out.profileMergeFails = state_->counters.profileMergeFails.loadRelaxed();
+  out.ownerPgoReady = ownerPgoReadyCount_.loadAcquire();
+  out.ownerPgoServiced = ownerPgoServiced_.loadRelaxed();
 }

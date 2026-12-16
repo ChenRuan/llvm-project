@@ -9,11 +9,14 @@
 
 #include "llvm/ExecutionEngine/EJIT/EJitPreparedCode.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
@@ -119,6 +122,66 @@ Error checkCandidateModule(const Module &M,
   return Error::success();
 }
 
+std::string globalReason(const GlobalVariable &GV, StringRef Why) {
+  StringRef Name = GV.getName();
+  auto Prefix = Name.take_front(EJitIdentityDiagnostic::MaxValueBytes);
+  std::string Out;
+  raw_string_ostream OS(Out);
+  OS << Why << ": @" << Prefix << (Prefix.size() == Name.size() ? "" : "...")
+     << " linkage=";
+  if (GV.hasExternalLinkage())
+    OS << "external";
+  else if (GV.hasPrivateLinkage())
+    OS << "private";
+  else if (GV.hasInternalLinkage())
+    OS << "internal";
+  else
+    OS << unsigned(GV.getLinkage());
+  OS << " constant=" << unsigned(GV.isConstant())
+     << " unnamed_addr=" << unsigned(GV.getUnnamedAddr())
+     << " tls=" << unsigned(GV.getThreadLocalMode())
+     << " addrspace=" << GV.getAddressSpace()
+     << " externally_initialized=" << unsigned(GV.isExternallyInitialized());
+  return Out;
+}
+
+// Visit edges, not just distinct values: repeated PHI operands and fan-out
+// must cost budget too. A visited set terminates loop-carried pointer flows.
+Error checkLookupUses(const GlobalVariable &GV, uint64_t &Nodes,
+                      uint32_t Limit) {
+  SmallVector<const Value *, 16> Work{&GV};
+  SmallPtrSet<const Value *, 32> Seen;
+  while (!Work.empty()) {
+    for (const Use &U : Work.pop_back_val()->uses()) {
+      if (++Nodes > Limit)
+        return exhausted(globalReason(GV, "lookup use budget exceeded"));
+      const User *Next = U.getUser();
+      if (const auto *L = dyn_cast<LoadInst>(Next))
+        if (L->isSimple())
+          continue;
+      const auto *Op = dyn_cast<Operator>(Next);
+      if (Op && Next->getType()->isPointerTy()) {
+        unsigned Code = Op->getOpcode();
+        if (((Code == Instruction::GetElementPtr ||
+              Code == Instruction::BitCast) &&
+             U.getOperandNo() == 0) ||
+            Code == Instruction::PHI ||
+            (Code == Instruction::Select && U.getOperandNo() != 0)) {
+          if (Seen.insert(Next).second)
+            Work.push_back(Next);
+          continue;
+        }
+      }
+      return independent(
+          globalReason(GV, (Twine("address-observable defined global: ") +
+                            (Op ? Instruction::getOpcodeName(Op->getOpcode())
+                                : "non-instruction user"))
+                               .str()));
+    }
+  }
+  return Error::success();
+}
+
 Error checkModule(const Module &M, StringRef Entry,
                   ArrayRef<EJitCodeBinding> Bindings,
                   const EJitPreparedCodeLimits &Limits) {
@@ -147,20 +210,30 @@ Error checkModule(const Module &M, StringRef Entry,
     if (++Nodes > NodeLimit)
       return exhausted("IR node budget exceeded");
     if (GV.isThreadLocal())
-      return independent("TLS cannot be shared by absolute binding");
+      return independent(
+          globalReason(GV, "TLS cannot be shared by absolute binding"));
     if (GV.getAddressSpace() != 0)
-      return independent("non-default global address space");
+      return independent(globalReason(GV, "non-default global address space"));
     if (GV.isDeclaration()) {
       if (!GV.use_empty() && !HasBinding(GV, false))
         return reject("unresolved external data binding");
-    } else if (!GV.isConstant() || !GV.hasLocalLinkage() ||
-               !GV.hasGlobalUnnamedAddr()) {
-      return independent("private state or address-observable defined global");
+    } else if (!GV.isConstant()) {
+      return independent(
+          globalReason(GV, "private state or unsupported defined global"));
     } else {
       TypeSize Bytes = M.getDataLayout().getTypeAllocSize(GV.getValueType());
       if (Bytes.isScalable() || Bytes.getFixedValue() > DataBytesLeft)
-        return exhausted("defined data budget exceeded");
+        return exhausted(globalReason(GV, "defined data budget exceeded"));
       DataBytesLeft -= Bytes.getFixedValue();
+      // Local unnamed_addr constants already promise insignificant identity.
+      // Only newly eligible definitions need a proof from their uses.
+      if (!GV.hasLocalLinkage() || !GV.hasGlobalUnnamedAddr()) {
+        if (GV.isExternallyInitialized() || GV.isDeclarationForLinker() ||
+            GV.hasAppendingLinkage() || GV.getName().starts_with("llvm."))
+          return independent(globalReason(GV, "unsupported defined global"));
+        if (Error E = checkLookupUses(GV, Nodes, NodeLimit))
+          return E;
+      }
     }
   }
   for (const Function &F : M) {
@@ -423,6 +496,47 @@ EJitIdentityDiagnostic explainIdentity(
 }
 } // namespace
 
+Expected<bool> llvm::ejit::EJitExternalizeBoundData(Module &M,
+                                                    const EJitCodeBinding &B) {
+  if (B.callable || !B.address || B.name.empty() ||
+      B.name.size() > EJitPreparedCodeLimits{}.maxIdentityBytes)
+    return reject("invalid AOT data registration");
+  GlobalValue *V = M.getNamedValue(B.name);
+  if (!V)
+    return false;
+  auto *G = dyn_cast<GlobalVariable>(V);
+  if (!G)
+    return reject("AOT data binding names a non-data symbol");
+  if (G->hasLocalLinkage()) {
+    StringRef Key = G->getName();
+    if (!Key.consume_front("ejit_static."))
+      return false;
+    auto [Base, Rest] = Key.split('.');
+    auto [Hash, Name] = Rest.split('.');
+    if (Base.empty() || Name.empty() || !Hash.consume_front("0x") ||
+        Hash.size() < 14 || Hash.size() > 16 ||
+        !llvm::all_of(Hash, [](char C) { return isHexDigit(C); }) ||
+        !llvm::all_of(Base, [](char C) { return isAlnum(C) || C == '_'; }))
+      return false;
+  }
+  if (G->isThreadLocal() || G->getAddressSpace() != 0 ||
+      G->getName().starts_with("llvm.") || G->hasAppendingLinkage())
+    return reject(globalReason(*G, "unsupported AOT data binding"));
+  if (G->isDeclaration())
+    return false;
+  const bool WasDSOLocal = G->isDSOLocal();
+  G->setInitializer(nullptr);
+  G->setLinkage(GlobalValue::ExternalLinkage);
+  G->setComdat(nullptr);
+  G->setSection("");
+  G->setVisibility(GlobalValue::DefaultVisibility);
+  G->setDLLStorageClass(GlobalValue::DefaultStorageClass);
+  G->setDSOLocal(WasDSOLocal);
+  G->setUnnamedAddr(GlobalValue::UnnamedAddr::None);
+  G->setExternallyInitialized(false);
+  return true;
+}
+
 bool EJitCodeBinding::operator==(const EJitCodeBinding &Other) const {
   return name == Other.name && address == Other.address &&
          callable == Other.callable;
@@ -529,7 +643,10 @@ bool EJitFinalCodeIdentity::equals(const EJitFinalCodeIdentity &Other) const {
 
 Expected<std::unique_ptr<EJitPreparedCode>> EJitPreparedCode::create(
     orc::ThreadSafeModule FinalModule, EJitCodeIdentityScope Scope,
-    ArrayRef<EJitCodeBinding> Bindings, const EJitPreparedCodeLimits &Limits) {
+    ArrayRef<EJitCodeBinding> Bindings, const EJitPreparedCodeLimits &Limits,
+    orc::ThreadSafeModule *IndependentModule) {
+  if (IndependentModule)
+    *IndependentModule = {};
   if (!FinalModule || Scope.entry.empty() || Scope.compilerPolicy.empty() ||
       Scope.bindingGeneration == 0 || Limits.maxModuleBytes == 0)
     return reject("missing module, entry, policy, generation or budget");
@@ -584,7 +701,14 @@ Expected<std::unique_ptr<EJitPreparedCode>> EJitPreparedCode::create(
     return Error::success();
   });
   if (Err)
-    return std::move(Err);
+    return handleErrors(std::move(Err), [&](const StringError &E) -> Error {
+      // Eligibility is not a failed optimization. Preserve the exact final IR
+      // for isolated emission, but never recover invalid IR or evade budgets.
+      if (IndependentModule &&
+          E.convertToErrorCode() == std::errc::operation_not_supported)
+        *IndependentModule = std::move(Result->module_);
+      return make_error<StringError>(E.getMessage(), E.convertToErrorCode());
+    });
   return std::move(Result);
 }
 
