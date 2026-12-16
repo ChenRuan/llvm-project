@@ -313,7 +313,9 @@ EJit::EJit(const Config &config) : config_(config) {
     if (config_.compileMode == CompileMode::Async) {
       if (config_.enablePgo || config_.enableProfileAudit)
         compileDriver_->sharedTaskPool()->setPgoEnabled(
-            true, kEJitRepresentativeDispatchQuota);
+            true, kEJitRepresentativeDispatchQuota,
+            EJIT_SRE_PGO_MAX_CONCURRENT_PROFILES,
+            EJitSharedTaskPool::DefaultSampleInterval);
       bool poolOk = compileDriver_->startSharedTaskPool();
       if (!poolOk) {
         // Distinguish "the engine failed to build on the winner" from a genuine

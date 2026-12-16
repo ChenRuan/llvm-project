@@ -305,6 +305,7 @@ private:
     std::string pgoName;
     uintptr_t profcAddr = 0;
     uintptr_t profdAddr = 0;
+    PgoCounterShards shards{};
   };
   std::unordered_map<uint64_t, std::vector<Tier1CounterInfo>> tier1Counters_;
   struct Tier1ProfileIdentity {
@@ -427,6 +428,7 @@ private:
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
   struct Tier1PeriodConstState {
     uintptr_t counterBase = 0;
+    PgoCounterShards shards{};
     uint64_t sampleStart = 0;
     std::vector<EJitPeriodConstLoadSite> sites;
   };

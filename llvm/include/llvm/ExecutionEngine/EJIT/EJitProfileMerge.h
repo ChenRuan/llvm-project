@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
@@ -59,6 +60,29 @@ namespace ejit {
 /// needed here, so this header stays independent of the queue header/layout.
 struct EJitCompileRequest;
 
+/// The original array remains the contention/reentry fallback. Each lane
+/// begins with an ownership word, then disjoint slices for the counter sets.
+struct PgoCounterShards {
+  uintptr_t first = 0;
+  uint32_t strideWords = 0;
+  uint32_t lanes = 0;
+  uint64_t sum(uint32_t index) const;
+};
+
+struct PgoCounterLayout {
+  static constexpr const char *Symbol = "__ejit_t1_counter_lanes";
+  uint32_t strideWords = 0;
+  uint32_t lanes = 0;
+  std::vector<std::pair<std::string, uint32_t>> offsets;
+
+  PgoCounterShards slice(uintptr_t base, StringRef name) const {
+    for (const auto &item : offsets)
+      if (item.first == name && base)
+        return {base + item.second * sizeof(uint64_t), strideWords, lanes};
+    return {};
+  }
+};
+
 /// A Tier-1 captured counter reference: the PGO function name (suffix of
 /// __profc_<pgoName>) and the raw addresses of the counter/data globals that
 /// captureCounterGlobals recorded + forced external.
@@ -66,6 +90,7 @@ struct PgoCounterRef {
   const char *pgoName = nullptr;
   uintptr_t profcAddr = 0; ///< __profc_<pgoName>: i64 counter array
   uintptr_t profdAddr = 0; ///< __profd_<pgoName>: __llvm_profile_data struct
+  PgoCounterShards shards{};
 };
 
 /// Aggregated value data for one official value site (kind =

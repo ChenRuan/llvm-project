@@ -167,6 +167,10 @@ ejit_status_t ejit_init(const ejit_config_t *config);
 /// with LLVMProfileData + LLVMInstrumentation (a build without PGO support
 /// treats this as ejit_init). PGO is off for plain ejit_init().
 ejit_status_t ejit_init_pgo(const ejit_config_t *config);
+/// After init, set the shared T1 sampling interval (1..256, default 10).
+/// Each published T1 starts with a sample. Other turns use AOT; they do
+/// not consume the 64-sample quota. 1 restores dense sampling.
+ejit_status_t ejit_pgo_set_sample_interval(uint32_t interval);
 /// Initialize with online PGO AND representative-PGO group sharing enabled.
 /// Additive, ABI-compatible entry point exactly like ejit_init_pgo (the public
 /// config struct keeps its layout, so an old caller is never over-read):

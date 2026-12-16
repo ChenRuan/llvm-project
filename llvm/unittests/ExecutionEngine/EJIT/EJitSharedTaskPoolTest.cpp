@@ -3832,7 +3832,8 @@ TEST_F(SharedTaskPoolTest, FourKAbiVersionAndRangeFieldSemantics) {
   // word lives in the bucket header padding, so the blob size and every slot
   // offset stay unchanged.
   // v32 adds exact candidate-budget rejection accounting to the shared blob.
-  EXPECT_EQ(kEJitSharedAbiVersion, 32u);
+  // v33 binds the per-slot T1 sampling phase across all producer cores.
+  EXPECT_EQ(kEJitSharedAbiVersion, 33u);
   EXPECT_EQ(offsetof(EJitSharedCacheBucket, observationLock), 12u);
   EXPECT_EQ(offsetof(EJitSharedCacheBucket, slots), 16u);
   EXPECT_TRUE(std::is_standard_layout<EJitSharedPoolSplit>::value);

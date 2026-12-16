@@ -892,6 +892,7 @@ TEST_F(EJitRepresentativeRuntimeTest,
 
   auto *ModePool = static_cast<EJitSharedTaskPool *>(ejit_representative_test_pool());
   ASSERT_NE(ModePool, nullptr);
+  EXPECT_EQ(ModePool->pgoSampleInterval(), 10u);
   EXPECT_EQ(ModePool->getSharedMode(), EJitCompileMode::Async);
   EXPECT_EQ(ModePool->pendingCount(), 0u);
 
@@ -1936,7 +1937,11 @@ TEST_F(EJitRepresentativeRuntimeTest,
   void *UnequalT1 = nullptr;
   auto Drive = [&](Matrix &Pointers, bool Rejoined) {
     unsigned Stable = 0;
-    for (unsigned Round = 0; Round != 8000; ++Round) {
+    // With one profile slot, 21 groups at 1/10 need at least 13,251
+    // rounds. Drive one interval per tick while retaining the 8s deadline.
+    const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    const unsigned Interval = Pool->pgoSampleInterval();
+    for (unsigned Round = 1; std::chrono::steady_clock::now() < Deadline; ++Round) {
       bool Complete = true;
       for (uint32_t Entry = 0; Entry < kPressureEntries; ++Entry) {
         for (uint32_t Cell = 0; Cell < kPressureCells; ++Cell) {
@@ -1972,7 +1977,8 @@ TEST_F(EJitRepresentativeRuntimeTest,
       Complete &= Pool->pendingCount() == 0 && Pool->liveRequestAttemptCount() == 0;
       Stable = Complete ? Stable + 1 : 0;
       if (Stable == 4) return true;
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      if (Round % Interval == 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return false;
   };
@@ -3068,7 +3074,8 @@ static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers,
   PP->setCodeSharingEnabled(true);
   OP->setPrepareCodeCallback(&crossCoreHostCodeAlreadyExecutable, nullptr);
   PP->setPrepareCodeCallback(&crossCoreHostCodeAlreadyExecutable, nullptr);
-  OP->setPgoEnabled(true, kQuota, 4);
+  OP->setPgoEnabled(true, kQuota, 4,
+                    PrivateEntries ? EJitSharedTaskPool::DefaultSampleInterval : 1);
   struct SlowCompiler {
     EJitCompileDriver *Driver;
     unsigned Calls = 0;

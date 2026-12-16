@@ -82,7 +82,8 @@ constexpr uint32_t kEJitSharedAbiMagic = 0x456A5370u; // "EjSp"
 /// v31 retains deferred sampling admissions and indexes live requests by
 /// function for exact-identity coalescing without a global hot-miss scan.
 /// v32 remembers exact candidate-budget rejections without retaining a borrow.
-constexpr uint32_t kEJitSharedAbiVersion = 32u;
+/// v33 shares the T1 sampling interval and per-publish sampling phase.
+constexpr uint32_t kEJitSharedAbiVersion = 33u;
 
 /// Sentinel "no core" id. Out of any plausible core-id range.
 constexpr uint32_t kEJitInvalidCoreId = 0xFFFFFFFFu;
@@ -94,6 +95,12 @@ class EJitCoreId {
 public:
   /// Identity of the core executing this call.
   static uint32_t current();
+
+#ifdef EJIT_SRE_SHARED_TASKPOOL_PLATFORM
+  // Private BSS at the same VA on each core. This is a placement hint only:
+  // sharing or aliasing the word cannot grant exclusive counter access.
+  static inline uint32_t profileCore = 0;
+#endif
 
 #ifndef EJIT_SRE_SHARED_TASKPOOL_PLATFORM
   /// Host/unit-test only: set the simulated current-core id for the calling

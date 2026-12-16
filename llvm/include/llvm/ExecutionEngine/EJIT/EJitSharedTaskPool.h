@@ -897,9 +897,28 @@ public:
                   : tier2Threshold_.loadRelaxed();
   }
 
+  static constexpr uint32_t DefaultSampleInterval = 10;
+  static constexpr uint32_t MaxSampleInterval = 256;
+
+  uint32_t pgoSampleInterval() const {
+    return state_ ? state_->pgoSampleInterval.loadAcquire()
+                  : pgoSampleInterval_.loadRelaxed();
+  }
+
+  bool setPgoSampleInterval(uint32_t Interval) {
+    if (!Interval || Interval > MaxSampleInterval || !state_ ||
+        state_->initState.loadAcquire() !=
+            static_cast<uint32_t>(EJitSharedInitState::Ready) ||
+        !state_->pgoEnabled.loadAcquire())
+      return false;
+    state_->pgoSampleInterval.storeRelease(Interval);
+    return true;
+  }
+
   void setPgoEnabled(
       bool enable, uint32_t threshold,
-      uint32_t maxConcurrentProfiles = EJIT_SRE_PGO_MAX_CONCURRENT_PROFILES) {
+      uint32_t maxConcurrentProfiles = EJIT_SRE_PGO_MAX_CONCURRENT_PROFILES,
+      uint32_t sampleInterval = 1) {
     if (state_ &&
         state_->initState.loadAcquire() ==
             static_cast<uint32_t>(EJitSharedInitState::Ready) &&
@@ -909,6 +928,8 @@ public:
         1u, std::min(maxConcurrentProfiles, kEJitSharedMaxConcurrentProfiles));
     pgoEnabled_.storeRelaxed(enable ? 1 : 0);
     tier2Threshold_.storeRelaxed(enable ? threshold : 0u);
+    sampleInterval = std::clamp(sampleInterval, 1u, MaxSampleInterval);
+    pgoSampleInterval_.storeRelaxed(sampleInterval);
     pgoMaxConcurrentProfiles_.storeRelaxed(maxConcurrentProfiles);
     if (!state_ || state_->initState.loadAcquire() !=
                        static_cast<uint32_t>(EJitSharedInitState::Ready))
@@ -918,6 +939,7 @@ public:
     // enabled flag also observes the matching threshold. Disable first when
     // turning PGO off so no new hit can arm a Tier-2 request.
     if (enable) {
+      state_->pgoSampleInterval.storeRelease(sampleInterval);
       state_->tier2Threshold.storeRelease(threshold);
       state_->pgoMaxActiveFunctions.storeRelease(maxConcurrentProfiles);
       state_->pgoEnabled.storeRelease(1);
@@ -1369,7 +1391,8 @@ private:
   friend struct EJitRuntimeDispatch;
   CompileOrGetResult tryCacheHitValidated(
       uint32_t funcIndex, const EJitDimPair *dims, uint32_t numDims,
-      const EJitBoundPtrDescriptor *boundPointers, uint32_t boundCount);
+      const EJitBoundPtrDescriptor *boundPointers, uint32_t boundCount,
+      bool *samplingHit = nullptr);
   CompileOrGetResult
   compileOrGetValidated(uint32_t funcIndex, const EJitDimPair *dims,
                         uint32_t numDims, void *fallback,
@@ -1389,6 +1412,7 @@ private:
 
   /// Result of a shared-cache lookup, including the cross-core fnPtr gate.
   struct SharedLookup {
+    bool sampling = false; // never install a raw T1 pointer in a bypass cache
     void *fnPtr = nullptr;
     /// Matched shared slot for post-validation diagnostics. A token-bearing
     /// hit keeps it stable; NO_RECLAIM marks it only after the outer seqlock
@@ -1403,6 +1427,7 @@ private:
     /// counters alive for profile synthesis, but route calls back to AOT until
     /// Tier-2 publication replaces the slot.
     bool pgoSamplingComplete = false;
+    bool pgoSamplingSkipped = false;
     /// EJIT_SRE_TASKPOOL_NO_RECLAIM only: a validated seqlock hit that holds NO
     /// read token. classifyHit() treats it as a CacheHit; bucketIndex is the
     /// out-of-range sentinel (kEJitSharedCacheBuckets) so the wrapper's
@@ -1528,6 +1553,7 @@ private:
   /// dispatch quota.
   enum class T1DispatchOutcome : uint8_t {
     NotApplicable,   ///< not a live observed Tier-1 publish.
+    Skipped,         ///< interval AOT turn, not an exhausted quota or a miss.
     Admitted,        ///< a real dispatch was granted below the limit.
     FinalAdmitted,   ///< the last allowed dispatch; quotaEnd was frozen.
     Exhausted,       ///< quota already closed; no Tier-1 dispatch granted.
@@ -1873,6 +1899,7 @@ private:
   // and state_->tier2Threshold are the cross-core source of truth.
   EJitAtomicU8 pgoEnabled_{0};
   EJitAtomicU32 tier2Threshold_{0};
+  EJitAtomicU32 pgoSampleInterval_{1};
   EJitAtomicU32 pgoMaxConcurrentProfiles_{1};
   // PGO (§6): Tier-2 requests are NOT held in a facade-local bypass. A hit that
   // crosses the threshold (on ANY producer core / facade) submits a fully

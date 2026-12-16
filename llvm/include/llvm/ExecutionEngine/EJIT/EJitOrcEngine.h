@@ -109,6 +109,7 @@ enum class CompileTier : uint8_t {
 };
 
 struct EJitFoldSnapshot;
+struct PgoCounterLayout;
 struct SpecializationContext {
   /// Override the init-selected optimizer for an explicitly traditional entry.
   bool traditionalVersion = false;
@@ -135,6 +136,8 @@ struct SpecializationContext {
   uint64_t samplingSessionId = 0;
   /// Optional owner-only capture at the real pre-instrumentation prefix.
   EJitCandidateCapture *candidateCapture = nullptr;
+  /// Only the real Tier-1 driver consumes the additional counter slices.
+  PgoCounterLayout *counterLayout = nullptr;
   /// Frozen representative profile retained through the whole Tier-2 transform.
   /// profileData/scalarValueSites below are compatibility views copied from it.
   EJitFrozenProfileBundle profileBundle;

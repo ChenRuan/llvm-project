@@ -411,6 +411,9 @@ struct EJitSharedCacheSlot {
   /// Independent attempts still observe their own quota, but do not need
   /// a reply from the representative owner.
   EJitAtomicU8 representativeT1;
+  /// Calls routed to AOT before the next sample, per physical T1 publish.
+  /// Uses the byte of padding before t1DispatchLimit.
+  EJitAtomicU8 t1SkipRemaining;
 
   /// Observed real Tier-1 dispatch boundary (v21, experimental sharing
   /// contract). These fields belong to the exact attempt that published this
@@ -729,7 +732,7 @@ struct alignas(kEJitSharedCacheLine) EJitSharedTaskPoolState {
   EJitAtomicU32 reservedPgoProgress[kEJitSharedMaxConcurrentProfiles];
   EJitAtomicU64 pgoCompletedFunctions;
   EJitAtomicU64 pgoDeferredMisses;
-  EJitAtomicU32 anyInstanceActivated; ///< Reserved; former stats-only latch.
+  EJitAtomicU32 pgoSampleInterval; ///< Shared across producers, 1 = dense.
 
   //--- flat dedup slots (own cache line). Each slot stores the exact claim
   //    (0 = free): the request-attempt token when that protocol is enabled,
