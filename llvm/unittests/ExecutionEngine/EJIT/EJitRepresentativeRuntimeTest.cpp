@@ -3240,11 +3240,16 @@ static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers,
   ::testing::Test::RecordProperty("physical_t2_objects", D.physicalCodeObjects);
   EXPECT_EQ(D.representativeSessions, Entries + 1u);
   EXPECT_EQ(D.representativeDispatches, (Entries + 1u) * kQuota);
-  unsigned CapturedFinals = 0;
+  unsigned CapturedFinals = 0, CapturedProfiles = 0;
   const auto Hashes = versionHashStats();
   for (unsigned I = 0; I < Hashes.count; ++I) {
     VersionHashRecord R;
     ASSERT_TRUE(getVersionHash(I, R));
+    if (R.tier == unsigned(CompileTier::Instrumented)) {
+      EXPECT_EQ(R.stage, VersionHashStage::Linked);
+      ++CapturedProfiles;
+      continue;
+    }
     if (R.tier != unsigned(CompileTier::PGOUse) ||
         (R.stage != VersionHashStage::Linked &&
          R.stage != VersionHashStage::Reused))
@@ -3256,7 +3261,17 @@ static void checkPgoFirst130EntriesSixCellsSixTrps(bool ConcurrentPeers,
     EXPECT_EQ(Snapshot->source, R.source);
     ++CapturedFinals;
   }
-  EXPECT_EQ(CapturedFinals, Identities);
+  // Compilation covers every identity even when diagnostic capture is full.
+  const uint64_t ExpectedRecords = Identities + D.representativeSessions;
+  EXPECT_EQ(Hashes.count, std::min<uint64_t>(ExpectedRecords, Hashes.capacity));
+  EXPECT_EQ(Hashes.full, ExpectedRecords - Hashes.count);
+  EXPECT_EQ(CapturedProfiles + CapturedFinals, Hashes.count);
+  EXPECT_LE(CapturedProfiles, D.representativeSessions);
+  EXPECT_GT(CapturedFinals, 0u);
+  if (!Hashes.full)
+    EXPECT_EQ(CapturedFinals, Identities);
+  ::testing::Test::RecordProperty("captured_finals", CapturedFinals);
+  ::testing::Test::RecordProperty("hash_capture_full", Hashes.full);
   EXPECT_EQ(foldSnapshotStats().dropped, 0u);
   EXPECT_EQ(D.physicalCodeObjects, Entries + 1u - PrivateEntries);
   EXPECT_EQ(D.bundlePublications, Entries + 1u);
@@ -3751,6 +3766,7 @@ void checkCandidateAotFallback(EJitCandidateLimits Limits,
                                bool MissingBinding = false) {
   CrossCoreReset Reset;
   initRuntimeOnce();
+  ASSERT_TRUE(reuseDiagnosticStore().configure("*", 2));
   auto *Rows = RepresentativeRuntime::rows();
   Rows[0].gain = 7;
   Rows[0].live[0] = Rows[0].live[1] = 0;
@@ -3870,6 +3886,44 @@ void checkCandidateAotFallback(EJitCandidateLimits Limits,
               OwnerMeta.candidateBudgetDefers + 1);
     std::printf("[BUDGET-SUPPRESSION] cell=0 trp=1 calls=10000 "
                 "new_attempts=0 reclassifications=0 lifecycle_retry=1\n");
+
+    // New lifecycles may retry, but must not restart the console flood.
+    for (unsigned Round = 0; Round != 5; ++Round) {
+      ASSERT_TRUE(
+          OP->setInstanceEnabled(RepresentativeRuntime::cellSlot(), 0, false));
+      ASSERT_TRUE(
+          OP->setInstanceEnabled(RepresentativeRuntime::cellSlot(), 0, true));
+      uint64_t Token = 0;
+      ASSERT_EQ(PP->compileOrGet(RepresentativeRuntime::funcIndex(), Dims, 2,
+                                 nullptr, nullptr, 0, &Token).status,
+                EJitCompileOrGetStatus::EnqueuedPending);
+      for (unsigned Wait = 0; Wait != 1000 && OP->liveRequestAttemptCount();
+           ++Wait)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      ASSERT_EQ(OP->liveRequestAttemptCount(), 0u);
+      const auto Meta = Owner.representativeDriverMetadataForTest();
+      EXPECT_EQ(Meta.candidateBudgetDefers, Round + 3u);
+      EXPECT_EQ(Meta.candidateBudgetLogs, std::min(Round + 3u, 4u));
+      uint64_t Next = OP->state()->nextAttemptToken.loadAcquire();
+      for (unsigned Retry = 0; Retry != 100; ++Retry)
+        ASSERT_EQ(PP->compileOrGet(RepresentativeRuntime::funcIndex(), Dims,
+                                   2, nullptr).status,
+                  EJitCompileOrGetStatus::PgoAdmissionDeferred);
+      EXPECT_EQ(OP->state()->nextAttemptToken.loadAcquire(), Next);
+    }
+    EJitReuseDiagnosticStore::ReasonSummary Summary;
+    ASSERT_TRUE(reuseDiagnosticStore().summarize(Summary));
+    uint64_t BudgetEvents = 0;
+    for (unsigned I = 0; I < Summary.count; ++I)
+      if (StringRef(Summary.reasons[I].stage) == "CANDIDATE" &&
+          (StringRef(Summary.reasons[I].reason) == "GROUP_BUDGET" ||
+           StringRef(Summary.reasons[I].reason) == "IDENTITY_BUDGET"))
+        BudgetEvents += Summary.reasons[I].observations;
+    EXPECT_EQ(BudgetEvents, 7u);
+    EJitReuseDiagnosticStore::Snapshot Snapshot;
+    ASSERT_TRUE(reuseDiagnosticStore().snapshot(Snapshot));
+    ASSERT_NE(Snapshot.count, 0u);
+    EXPECT_NE(Snapshot.records[Snapshot.count - 1].detail[0], '\0');
 
     EJitCandidateLimits Restored;
     Restored.maxGroups = 1;

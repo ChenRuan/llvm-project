@@ -954,17 +954,6 @@ void ejit_taskpool_print_stats() {
                 static_cast<unsigned long long>(s.compileFailed));
   EJIT_DIAG_RAW("  publishFailed    = %llu",
                 static_cast<unsigned long long>(s.publishFailed));
-  EJIT_DIAG_RAW("  instanceDisabled = %llu",
-                static_cast<unsigned long long>(s.instanceDisabled));
-  EJIT_DIAG_RAW(
-      "  instanceDisabledPreActivate  = %llu   (init->activate window)",
-      static_cast<unsigned long long>(s.instanceDisabledPreActivate));
-  EJIT_DIAG_RAW(
-      "  instanceDisabledPostActivate = %llu   (after first activate)",
-      static_cast<unsigned long long>(
-          s.instanceDisabled > s.instanceDisabledPreActivate
-              ? s.instanceDisabled - s.instanceDisabledPreActivate
-              : 0));
   EJIT_DIAG_RAW("  readyEntries     = %u", s.readyEntries);
   EJIT_DIAG_RAW("  pendingEntries   = %u", s.pendingEntries);
   EJIT_DIAG_RAW("  queueApproxSize  = %u", s.queueApproxSize);

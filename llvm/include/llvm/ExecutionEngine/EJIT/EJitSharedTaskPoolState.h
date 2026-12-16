@@ -543,11 +543,10 @@ struct EJitSharedCounters {
   EJitAtomicU64 queueFull;
   EJitAtomicU64 compileFailed;
   EJitAtomicU64 publishFailed;
+  // Reserved for shared ABI compatibility. Disabled calls must not contend
+  // on shared counters while every wrapper falls back to AOT.
   EJitAtomicU64 instanceDisabled;
-  EJitAtomicU64 instanceDisabledPreActivate; ///< Subset of instanceDisabled
-                                             ///< that occurred before the first
-                                             ///< setInstanceEnabled(true) —
-                                             ///< i.e. the init→activate window.
+  EJitAtomicU64 instanceDisabledPreActivate;
   EJitAtomicU64 executePrepareFailed;
   /// PGO (v7, EJIT_ONLINE_PGO.md §10): Tier-1/Tier-2 compile counts + profile
   /// synthesis failures. Zero when PGO is off; fields always present for ABI.
@@ -730,16 +729,7 @@ struct alignas(kEJitSharedCacheLine) EJitSharedTaskPoolState {
   EJitAtomicU32 reservedPgoProgress[kEJitSharedMaxConcurrentProfiles];
   EJitAtomicU64 pgoCompletedFunctions;
   EJitAtomicU64 pgoDeferredMisses;
-  EJitAtomicU32 anyInstanceActivated; ///< 1 once any instance first
-                                      ///< setInstanceEnabled(true); gates the
-                                      ///< instanceDisabledPreActivate counter.
-                                      ///< Reset on each (re)initialization.
-                                      ///< Stats-only: this field and the
-                                      ///< instanceDisabledPreActivate increment
-                                      ///< are read/written only under
-                                      ///< EJIT_STATS_ENABLE (see EJitStats.h);
-                                      ///< with stats off the acquire-load gate
-                                      ///< on the disabled path is compiled out.
+  EJitAtomicU32 anyInstanceActivated; ///< Reserved; former stats-only latch.
 
   //--- flat dedup slots (own cache line). Each slot stores the exact claim
   //    (0 = free): the request-attempt token when that protocol is enabled,
