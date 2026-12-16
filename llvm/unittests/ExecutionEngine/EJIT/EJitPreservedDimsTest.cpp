@@ -6,18 +6,18 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/AsmParser/Parser.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOptimizer.h"
 #include "llvm/ExecutionEngine/EJIT/EJitPreservedScalar.h"
 #include "llvm/ExecutionEngine/EJIT/EJitStructFieldPass.h"
-#include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/Support/Error.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/TargetSelect.h"
-#include "llvm/Support/Error.h"
 #include "llvm/Transforms/EmbeddedJIT/EJitFreeDim.h"
 #include "gtest/gtest.h"
 #include <cstdint>
@@ -79,7 +79,8 @@ static std::unique_ptr<Module> parse(LLVMContext &C, StringRef Body,
     @cfg = external global [6 x %Cfg], !ejit.metadata !0
   )") + Extra.str() + R"(
     define i32 @f(i64 %cell, i64 %trp, i32 %x) !ejit.metadata !3 {
-  )" + Body.str() + "\n}\n" + Metadata);
+  )" + Body.str() + "\n}\n" +
+                        Metadata);
 }
 
 static unsigned markedLoads(const Module &M) {
@@ -165,7 +166,8 @@ TEST_F(PreservedDimsTest, SixCellsTwentyEntriesAndSingleFieldDifference) {
       auto Spec = context(Cell);
       Spec.fnName = Name;
       replace(*M, R, Spec);
-      auto *Ret = cast<ReturnInst>(M->getFunction(Name)->back().getTerminator());
+      auto *Ret =
+          cast<ReturnInst>(M->getFunction(Name)->back().getTerminator());
       auto *V = dyn_cast<ConstantInt>(Ret->getReturnValue());
       ASSERT_NE(V, nullptr);
       EXPECT_EQ(V->getZExtValue(), Cell == 5 ? 9u : 7u);
@@ -221,7 +223,8 @@ TEST_F(PreservedDimsTest, PointerBaseAndUnboundedPointeeStayDynamic) {
     %p = getelementptr i32, ptr %base, i64 %cell
     %v = load i32, ptr %p, !ejit.period_const !7
     ret i32 %v
-  )", "@pointer = external global ptr, !ejit.metadata !0\n");
+  )",
+                 "@pointer = external global ptr, !ejit.metadata !0\n");
   ASSERT_TRUE(M);
   void *Pointer = Data;
   R.registerArray("cell", "pointer", &Pointer, 6);
@@ -249,12 +252,13 @@ TEST_F(PreservedDimsTest, HelperInferenceUsesAllDirectCallEdges) {
     %b = call i32 @helper(i64 %next)
     %r = add i32 %a, %b
     ret i32 %r
-  )", Helper);
+  )",
+                        Helper);
   ASSERT_TRUE(Conflict);
   replace(*Conflict, R, context());
   EXPECT_EQ(markedLoads(*Conflict), 1u);
-  auto Escaped = parse(C, Body, std::string(Helper) +
-                                     "@escape = global ptr @helper\n");
+  auto Escaped =
+      parse(C, Body, std::string(Helper) + "@escape = global ptr @helper\n");
   ASSERT_TRUE(Escaped);
   replace(*Escaped, R, context());
   EXPECT_EQ(markedLoads(*Escaped), 1u);
@@ -361,8 +365,8 @@ TEST_F(PreservedDimsTest, BorrowedBoundsAndLifecycleAreChecked) {
     auto M = parseIR(C, IR);
     ASSERT_TRUE(M);
     auto Spec = context();
-    Spec.boundPointers.push_back({Object, Case == 1 ? 4u : 8u, 3,
-                                  Case == 3 ? 3u : 2u});
+    Spec.boundPointers.push_back(
+        {Object, Case == 1 ? 4u : 8u, 3, Case == 3 ? 3u : 2u});
     if (Case == 2)
       Spec.dimensions.clear();
     if (Case == 4)
@@ -377,7 +381,11 @@ TEST_F(PreservedDimsTest, BorrowedBoundsAndLifecycleAreChecked) {
 }
 
 TEST_F(PreservedDimsTest, BigEndianFloatBitsAndNarrowIntegers) {
-  struct TestCase { const char *Type; uint64_t Bits; unsigned Bytes; };
+  struct TestCase {
+    const char *Type;
+    uint64_t Bits;
+    unsigned Bytes;
+  };
   const TestCase Cases[] = {{"double", UINT64_C(0x8000000000000000), 8},
                             {"double", UINT64_C(0x7ff8000000001234), 8},
                             {"float", UINT64_C(0x7fc00123), 4},
@@ -391,11 +399,14 @@ TEST_F(PreservedDimsTest, BigEndianFloatBitsAndNarrowIntegers) {
     const std::string IR = std::string(R"(
       target datalayout = "E-m:e-i64:64-i128:128-n32:64-S128"
       @cfg = external global [6 x i64], !ejit.metadata !0
-      define )") + Case.Type + R"( @f(i64 %cell, i64 %trp, i32 %x)
+      define )") + Case.Type +
+                           R"( @f(i64 %cell, i64 %trp, i32 %x)
           !ejit.metadata !3 {
         %p = getelementptr [6 x i64], ptr @cfg, i64 0, i64 %cell
-        %v = load )" + Case.Type + R"(, ptr %p, !ejit.period_const !7
-        ret )" + Case.Type + " %v\n}\n" + Metadata;
+        %v = load )" + Case.Type +
+                           R"(, ptr %p, !ejit.period_const !7
+        ret )" + Case.Type +
+                           " %v\n}\n" + Metadata;
     auto M = parseIR(C, IR);
     ASSERT_TRUE(M);
     replace(*M, Local, context());
@@ -503,7 +514,8 @@ TEST_F(PreservedDimsTest, LocalWitnessFoldsOnlyTheMarkedAddress) {
     %v = load i32, ptr %p, !ejit.period_const !7
     store i64 %slot, ptr @observed
     ret i32 %v
-  )", R"(
+  )",
+                 R"(
     @observed = external global i64
     declare i64 @__ejit_local_free_dim_v1_i64(i64) #0
     attributes #0 = { nounwind willreturn memory(none) "ejit.local_free_dim"="v1" }
@@ -532,7 +544,10 @@ TEST(EJitPreservedDimsNative, RealGenUseAndDynamicStores) {
   auto J = std::move(*JOrErr);
   if (!J->getTargetTriple().isOSBinFormatELF())
     GTEST_SKIP() << "The raw-LLJIT profile test currently requires an ELF host";
-  struct ConfigRow { uint32_t Gain; uint32_t Live[2]; } Rows[6] = {};
+  struct ConfigRow {
+    uint32_t Gain;
+    uint32_t Live[2];
+  } Rows[6] = {};
   for (auto &Row : Rows)
     Row.Gain = 7;
   PeriodArrayRegistry R;
@@ -540,7 +555,8 @@ TEST(EJitPreservedDimsNative, RealGenUseAndDynamicStores) {
   orc::SymbolMap Symbols;
   Symbols[J->mangleAndIntern("cfg")] = orc::ExecutorSymbolDef(
       orc::ExecutorAddr::fromPtr(Rows), JITSymbolFlags::Exported);
-  cantFail(J->getMainJITDylib().define(orc::absoluteSymbols(std::move(Symbols))));
+  cantFail(
+      J->getMainJITDylib().define(orc::absoluteSymbols(std::move(Symbols))));
 
   auto TC = std::make_unique<LLVMContext>();
   auto T1 = parse(*TC, DynamicBody);
@@ -610,8 +626,8 @@ TEST(EJitPreservedDimsNative, RealGenUseAndDynamicStores) {
   SmallVector<PgoCounterRef, 4> Counters;
   for (const std::string &Name : Names)
     Counters.push_back({Name.c_str(),
-        cantFail(J->lookup("__profc_" + Name)).getValue(),
-        cantFail(J->lookup("__profd_" + Name)).getValue()});
+                        cantFail(J->lookup("__profc_" + Name)).getValue(),
+                        cantFail(J->lookup("__profd_" + Name)).getValue()});
   Spec.profileData = synthesizeProfileBuffer(Counters);
   ASSERT_FALSE(Spec.profileData.empty());
   Spec.tier = CompileTier::PGOUse;
@@ -623,7 +639,7 @@ TEST(EJitPreservedDimsNative, RealGenUseAndDynamicStores) {
   auto &FinalJD = cantFail(J->createJITDylib("final"));
   FinalJD.addToLinkOrder(J->getMainJITDylib());
   cantFail(J->addIRModule(FinalJD,
-      orc::ThreadSafeModule(std::move(T2), std::move(TC))));
+                          orc::ThreadSafeModule(std::move(T2), std::move(TC))));
   Fn RunT2 = cantFail(J->lookup(FinalJD, "f")).toPtr<Fn>();
   ASSERT_TRUE(SawT2);
   ASSERT_TRUE(T2Entries.has_value());

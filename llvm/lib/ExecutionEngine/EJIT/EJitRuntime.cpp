@@ -13,9 +13,10 @@
 #include "llvm/ExecutionEngine/EJIT/EJitOrcEngine.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRegistrationStore.h"
 #include "llvm/ExecutionEngine/EJIT/EJitRegistryEntry.h" // ejit_reg_entry_t layout
-#include "llvm/ExecutionEngine/EJIT/EJitRuntimeState.h"
 #include "llvm/ExecutionEngine/EJIT/EJitReuseDiagnostics.h"
+#include "llvm/ExecutionEngine/EJIT/EJitRuntimeState.h"
 #include "llvm/ExecutionEngine/EJIT/EJitTaskPoolTypes.h" // EJitDimPair layout
+#include "llvm/ExecutionEngine/EJIT/EJitVersionHashes.h"
 // Build-time-generated: EJIT_GIT_COMMIT / EJIT_GIT_BRANCH (git HEAD of the
 // llvm-project source tree). Lives in the LLVMEJIT build directory.
 #include "EJitVersion.h"
@@ -143,8 +144,15 @@ static_assert(std::is_standard_layout<ejit_config_t>::value,
 // group opt-in; the group admission gate still rejects a configuration that
 // cannot satisfy the V1 policy (async + normal online PGO).
 static ejit_status_t ejitInitImpl(const ejit_config_t *config, bool forcePgo,
-                                  bool forceRepresentative = false) {
+                                  bool forceRepresentative = false,
+                                  bool preserveDimensions = false) {
   if (gEJIT) {
+    if (gEJIT->preservesDimensions() !=
+            (preserveDimensions || forceRepresentative) ||
+        gEJIT->usesRepresentativeSharing() != forceRepresentative) {
+      EJIT_DIAG("init rejected: dimension preservation policy differs");
+      return EJIT_ERR_INVALID_PARAM;
+    }
     EJIT_DIAG("already initialized, returning OK");
     return EJIT_OK;
   }
@@ -169,6 +177,8 @@ static ejit_status_t ejitInitImpl(const ejit_config_t *config, bool forcePgo,
     cfg.enablePgo = true;
     cfg.enableRepresentativeSharing = true;
   }
+  cfg.preserveDimensions = preserveDimensions || forceRepresentative;
+  cfg.enableVersionHashes = preserveDimensions;
 
   gEJIT = new (std::nothrow) EJit(cfg);
   if (!gEJIT) {
@@ -191,9 +201,10 @@ static ejit_status_t ejitInitImpl(const ejit_config_t *config, bool forcePgo,
   }
 
   bindDumpSharedStateFromRuntime();
-  EJIT_DIAG("initialized: mode=%d opt=%d pgo=%d static_registry=%d",
-            (int)cfg.compileMode, (int)cfg.optLevel, (int)cfg.enablePgo,
-            (int)cfg.forceStaticRegistry);
+  EJIT_DIAG(
+      "initialized: mode=%d opt=%d pgo=%d static_registry=%d preserved_dims=%d",
+      (int)cfg.compileMode, (int)cfg.optLevel, (int)cfg.enablePgo,
+      (int)cfg.forceStaticRegistry, (int)cfg.preserveDimensions);
   return EJIT_OK;
 }
 
@@ -210,6 +221,26 @@ ejit_status_t ejit_init_pgo(const ejit_config_t *config) {
 ejit_status_t ejit_init_representative(const ejit_config_t *config) {
   return ejitInitImpl(config, /*forcePgo=*/true, /*forceRepresentative=*/true);
 }
+
+ejit_status_t ejit_init_pgo_preserved(const ejit_config_t *config) {
+  return ejitInitImpl(config, /*forcePgo=*/true, /*forceRepresentative=*/false,
+                      /*preserveDimensions=*/true);
+}
+
+int ejit_version_hash_enable(int enabled) {
+  return configureVersionHashes(enabled != 0) ? 0 : -1;
+}
+
+void ejit_print_version_hashes(const char *name, uint32_t start,
+                               uint32_t limit) {
+  printVersionHashes(name, start, limit);
+}
+
+void ejit_print_version_hash_summary(const char *name) {
+  printVersionHashSummary(name);
+}
+
+void ejit_version_hash_reset(void) { resetVersionHashes(); }
 
 void ejit_shutdown(void) {
   EJIT_DIAG("shutting down");

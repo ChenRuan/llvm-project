@@ -8,10 +8,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ExecutionEngine/EJIT/EJitPreparedCode.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ExecutionEngine/EJIT/EJitVersionCodeHash.h"
+#include "llvm/ExecutionEngine/EJIT/EJitVersionHashes.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/Instructions.h"
@@ -725,8 +728,12 @@ struct EJitPreparedCodeEmitter::Impl {
   BucketHash hash;
   uint64_t nextId = 1;
   bool linking = false;
+  bool ownsEpoch = false;
   Stats stats;
   std::vector<Record> records;
+  // Owner-serialized. Entries exist only for captured physical objects; the
+  // store validates the sequence against the current capture after a reset.
+  DenseMap<uint64_t, uint64_t> physicalHashSequences;
   Impl(orc::LLJIT &J, uint64_t Epoch, EJitPreparedCodeLimits Limits,
        BucketHash Hash)
       : jit(J), epoch(Epoch), limits(Limits),
@@ -741,7 +748,8 @@ EJitPreparedCodeEmitter::EJitPreparedCodeEmitter(orc::LLJIT &J,
 EJitPreparedCodeEmitter::~EJitPreparedCodeEmitter() = default;
 
 Expected<EJitPreparedCodeEmitter::LinkedCode>
-EJitPreparedCodeEmitter::link(std::unique_ptr<EJitPreparedCode> Prepared) {
+EJitPreparedCodeEmitter::link(std::unique_ptr<EJitPreparedCode> Prepared,
+                              const SpecializationContext *HashCtx) {
   if (!Prepared || !P->epoch || P->linking)
     return reject("missing prepared module/owner epoch or reentrant emission");
   P->linking = true;
@@ -759,6 +767,8 @@ EJitPreparedCodeEmitter::link(std::unique_ptr<EJitPreparedCode> Prepared) {
   for (const auto &R : P->records)
     if (R.bucket == Bucket && R.identity.equals(ID)) {
       ++P->stats.reused;
+      if (HashCtx)
+        recordVersionReuse(*Prepared, *HashCtx, R.codeId, R.fn);
       return LinkedCode{R.codeId, R.fn, true};
     }
   uint64_t Bytes = ID.storageBytes();
@@ -772,19 +782,54 @@ EJitPreparedCodeEmitter::link(std::unique_ptr<EJitPreparedCode> Prepared) {
   // A physical JD has no logical cacheKey owner. Removing the first logical
   // member must never remove code still used by another member.
   std::string JDName = "spec_t2_shared_" + std::to_string(P->epoch) + "_" +
-                       std::to_string(CodeID);
+                       std::to_string(CodeID) + "_attempt_" +
+                       std::to_string(nextVersionCodeAttempt());
   auto &ES = P->jit.getExecutionSession();
-  if (ES.getJITDylibByName(JDName)) {
+  orc::JITDylib *NewReservation = nullptr;
+  auto *Physical = ES.runSessionLocked([&]() -> orc::JITDylib * {
+    if (ES.getJITDylibByName(JDName))
+      return nullptr;
+    if (!P->ownsEpoch) {
+      // The stable name protects ownership; the physical JD's unique attempt
+      // suffix protects diagnostic correlation. Neither is a logical cache key.
+      auto Name = "spec_t2_owner_" + std::to_string(P->epoch);
+      if (ES.getJITDylibByName(Name))
+        return nullptr;
+      NewReservation = &ES.createBareJITDylib(std::move(Name));
+      P->ownsEpoch = true;
+    }
+    return &ES.createBareJITDylib(std::move(JDName));
+  });
+  if (!Physical) {
     ++P->stats.failed;
     return reject("physical owner epoch/JITDylib name already in use");
   }
   // LLJIT::createJITDylib adds process/platform default links. They would
   // resolve undeclared backend libcalls outside the compared binding list.
   // A bare JD contains only this module and its exact absolute bindings.
-  auto &JD = ES.createBareJITDylib(std::move(JDName));
+  auto &JD = *Physical;
+  uint64_t HashSequence = 0;
   auto Fail = [&](Error E) -> Expected<LinkedCode> {
     ++P->stats.failed;
-    return joinErrors(std::move(E), ES.removeJITDylib(JD));
+    if (HashSequence) {
+      discardPendingVersionIR(JD.getName());
+      VersionMachineHashes Failed;
+      Failed.rawStatus = Failed.execStatus = Failed.normStatus =
+          static_cast<uint32_t>(VersionHashStatus::LinkFailed);
+      // The graph plugin may already have reported the same failure. Store
+      // accounting counts a transition to Failed only once per sequence.
+      completeVersionHash(HashSequence, Failed, VersionHashStage::Failed);
+    }
+    if (auto Cleanup = ES.removeJITDylib(JD))
+      return joinErrors(std::move(E), std::move(Cleanup));
+    // Roll back a first emission that left no physical object. After any
+    // success the reservation stays with the session, just like its code.
+    if (NewReservation) {
+      if (auto Cleanup = ES.removeJITDylib(*NewReservation))
+        return joinErrors(std::move(E), std::move(Cleanup));
+      P->ownsEpoch = false;
+    }
+    return E;
   };
   orc::SymbolMap Symbols;
   for (const auto &B : ID.bindings_) {
@@ -799,6 +844,10 @@ EJitPreparedCodeEmitter::link(std::unique_ptr<EJitPreparedCode> Prepared) {
       return Fail(std::move(E));
   // IR identity was taken after ALL transforms. Adding to IRCompileLayer
   // creates claims from that same module, without another IRTransform pass.
+  if (HashCtx)
+    HashSequence = Prepared->module_.withModuleDo([&](const Module &M) {
+      return captureVersionIR(M, *HashCtx, JD.getName());
+    });
   if (auto E = P->jit.getIRCompileLayer().add(JD, std::move(Prepared->module_)))
     return Fail(std::move(E));
   auto Address = P->jit.lookup(JD, ID.scope_.entry);
@@ -808,9 +857,28 @@ EJitPreparedCodeEmitter::link(std::unique_ptr<EJitPreparedCode> Prepared) {
     return Fail(reject("materialization returned a null entry"));
   void *Fn = Address->toPtr<void *>();
   P->records.push_back({std::move(ID), Bucket, CodeID, Fn});
+  if (HashSequence) {
+    discardPendingVersionIR(JD.getName());
+    // Also bounded by the physical-object budget checked above.
+    P->physicalHashSequences.try_emplace(CodeID, HashSequence);
+  }
   ++P->stats.codeObjects;
   P->stats.identityBytes += Bytes;
   return LinkedCode{CodeID, Fn, false};
+}
+
+void EJitPreparedCodeEmitter::recordVersionReuse(
+    EJitPreparedCode &Prepared, const SpecializationContext &Ctx,
+    uint64_t CodeId, void *Fn) {
+  const uint64_t Source = P->physicalHashSequences.lookup(CodeId);
+  const std::string JD =
+      "reuse_attempt_" + std::to_string(nextVersionCodeAttempt());
+  const uint64_t Member = Prepared.module_.withModuleDo(
+      [&](const Module &M) { return captureVersionIR(M, Ctx, JD); });
+  if (!Member)
+    return;
+  discardPendingVersionIR(JD);
+  completeVersionHashReuse(Member, Source, Fn);
 }
 
 EJitPreparedCodeEmitter::Stats EJitPreparedCodeEmitter::stats() const {

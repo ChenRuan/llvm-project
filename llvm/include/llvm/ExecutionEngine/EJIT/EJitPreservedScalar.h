@@ -1,4 +1,5 @@
-//===-- EJitPreservedScalar.h - Bounded target-byte reads ---------*- C++ -*-===//
+//===-- EJitPreservedScalar.h - Bounded target-byte reads ---------*- C++
+//-*-===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -36,8 +37,7 @@ inline bool readPreservedScalar(const uint8_t *Data, uint64_t Size,
   if (!Data || !Bytes || Bytes > 8 || Offset > Size || Bytes > Size - Offset)
     return false;
   const uintptr_t Base = reinterpret_cast<uintptr_t>(Data);
-  if (Offset > UINTPTR_MAX - Base ||
-      Bytes - 1 > UINTPTR_MAX - (Base + Offset))
+  if (Offset > UINTPTR_MAX - Base || Bytes - 1 > UINTPTR_MAX - (Base + Offset))
     return false;
   uint64_t Bits = 0;
   for (unsigned I = 0; I != Bytes; ++I) {

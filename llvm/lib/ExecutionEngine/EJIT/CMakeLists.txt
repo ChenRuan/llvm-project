@@ -85,6 +85,8 @@ set(EJIT_SOURCES
   EJitOrcEngine.cpp
   EJitPreparedCode.cpp
   EJitRepresentativeGroup.cpp
+  EJitVersionHashes.cpp
+  EJitVersionCodeHash.cpp
   EJitLinkDiagPlugin.cpp
   EJitLinkOptimizationPlugin.cpp
   EJitLibcallStubs.cpp

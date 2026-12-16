@@ -180,6 +180,18 @@ ejit_status_t ejit_init_pgo(const ejit_config_t *config);
 /// any group, queue or sampling side effect. Failed initialization does not
 /// silently fall back to ordinary per-request PGO.
 ejit_status_t ejit_init_representative(const ejit_config_t *config);
+
+/// Independent online PGO with dimension arguments preserved. Enables bounded
+/// worker-local IR/machine-code hashes; does not enable version sharing.
+ejit_status_t ejit_init_pgo_preserved(const ejit_config_t *config);
+/// Call on the compiler core. Enable before compilation; zero stops capture.
+int ejit_version_hash_enable(int enabled);
+/// Print a page of records (0/null filter means all; limit 0 means 128).
+void ejit_print_version_hashes(const char *name, uint32_t start,
+                               uint32_t limit);
+void ejit_print_version_hash_summary(const char *name);
+/// Clear diagnostic records only. In-flight callbacks from before reset expire.
+void ejit_version_hash_reset(void);
 void ejit_shutdown(void);
 
 // Symbol registration for bare-metal (no dlsym)

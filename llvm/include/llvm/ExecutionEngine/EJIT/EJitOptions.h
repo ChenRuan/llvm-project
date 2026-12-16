@@ -54,6 +54,9 @@ struct Config {
   uint32_t representativeMaxReelections = 2;
   /// Failed member final transforms may retry this many times after the first.
   uint32_t representativeMaxFinalRetries = 2;
+  /// Keep dimension arguments live; specialize only authorized load results.
+  bool preserveDimensions = false;
+  bool enableVersionHashes = false;
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
   /// Build-option-gated runtime sampling. This reuses the temporary
   /// instrumented tier but does not require profile-guided optimization.
@@ -63,6 +66,19 @@ struct Config {
   bool enableProfileAudit = false;
 #endif
 };
+
+/// The worker compiles for every attached peer. Preserve the original digest
+/// for ordinary mode; diagnostic collection does not affect compatibility.
+inline uint64_t sharedCompilePolicyFingerprint(uint64_t Functions,
+                                               uint64_t Lifecycles,
+                                               const Config &Cfg) {
+  const uint64_t Legacy = Functions * 0x9e3779b97f4a7c15ULL ^ Lifecycles;
+  constexpr uint64_t PreservedTag = 0x505245535F44494DULL; // "PRES_DIM"
+  const auto Preserved =
+      Cfg.preserveDimensions || Cfg.enableRepresentativeSharing;
+  return Legacy ^ (Preserved ? PreservedTag : 0) ^
+         (Cfg.enableRepresentativeSharing ? 0x5245505F53484152ULL : 0);
+}
 
 } // namespace ejit
 } // namespace llvm

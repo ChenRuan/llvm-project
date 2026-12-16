@@ -8,15 +8,16 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ExecutionEngine/EJIT/EJitPreparedCode.h"
-#include "llvm/ExecutionEngine/EJIT/EJitOrcEngine.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOptimizer.h"
+#include "llvm/ExecutionEngine/EJIT/EJitOrcEngine.h"
+#include "llvm/ExecutionEngine/EJIT/EJitVersionHashes.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h"
 #include "llvm/ExecutionEngine/Orc/ObjectTransformLayer.h"
-#include <algorithm>
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
@@ -28,6 +29,7 @@
 #include "llvm/Support/Threading.h"
 #include "llvm/Transforms/EmbeddedJIT/EJitPasses.h"
 #include "gtest/gtest.h"
+#include <algorithm>
 
 using namespace llvm;
 using namespace llvm::ejit;
@@ -1061,6 +1063,114 @@ TEST_F(PreparedCodeNative, ExactHitSkipsClaimsTransformsAndCodegen) {
   EXPECT_EQ(reinterpret_cast<int (*)(int)>(B.fn)(35), 42);
 }
 
+TEST_F(PreparedCodeNative, DuplicateOwnerEpochRejectsBeforeCaptureOrEmission) {
+  resetVersionHashes();
+  ASSERT_TRUE(configureVersionHashes(true));
+  auto Restore = make_scope_exit([] {
+    configureVersionHashes(false);
+    resetVersionHashes();
+  });
+  SpecializationContext Ctx;
+  Ctx.fnName = "f";
+  Ctx.tier = CompileTier::PGOUse;
+  auto First = std::make_unique<EJitPreparedCodeEmitter>(*J, 23);
+  const auto A = cantFail(First->link(prepared(Simple), &Ctx));
+  const auto Rows = versionHashStats().count;
+  ASSERT_EQ(Rows, 1u);
+  auto TryDuplicate = [&] {
+    EJitPreparedCodeEmitter Duplicate(*J, 23);
+    auto Rejected = Duplicate.link(prepared(Simple), &Ctx);
+    ASSERT_FALSE(static_cast<bool>(Rejected));
+    EXPECT_NE(toString(Rejected.takeError()).find("owner epoch"),
+              std::string::npos);
+    EXPECT_EQ(Duplicate.stats().codeObjects, 0u);
+    EXPECT_EQ(versionHashStats().count, Rows);
+    EXPECT_EQ(Objects, 1u);
+    EXPECT_EQ(reinterpret_cast<int (*)(int)>(A.fn)(35), 42);
+  };
+  TryDuplicate();
+  First.reset(); // LLJIT still owns the first function and its reservation.
+  TryDuplicate();
+}
+
+TEST_F(PreparedCodeNative, PreparedHashesDistinguishEmissionReuseAndReset) {
+  auto *Layer = dyn_cast<orc::ObjectLinkingLayer>(&J->getObjLinkingLayer());
+  if (!Layer || !J->getTargetTriple().isOSBinFormatELF())
+    GTEST_SKIP() << "Requires sized ELF entry symbols and JITLink";
+  addVersionHashPlugin(*Layer);
+  resetVersionHashes();
+  ASSERT_TRUE(configureVersionHashes(true));
+  auto Restore = make_scope_exit([] {
+    configureVersionHashes(false);
+    resetVersionHashes();
+  });
+  EJitPreparedCodeEmitter E(*J, 1);
+  SpecializationContext Ctx;
+  Ctx.fnName = "f";
+  Ctx.tier = CompileTier::PGOUse;
+  Ctx.cacheKey = 1;
+  Ctx.dimensions = {{"cell", 1}};
+  const auto A = cantFail(E.link(prepared(Simple), &Ctx));
+  ASSERT_FALSE(A.reused);
+  VersionHashRecord Source, Alias;
+  ASSERT_TRUE(getVersionHash(0, Source));
+  ASSERT_EQ(Source.stage, VersionHashStage::Linked);
+  ASSERT_TRUE(Source.machine.valid);
+  ASSERT_GT(Source.machine.entryBytes, 0u);
+  ASSERT_EQ(Source.machine.entryAddress, reinterpret_cast<uintptr_t>(A.fn));
+  // Fresh, live native RX allocation, still owned by this test's LLJIT.
+  EXPECT_EQ(Source.machine.entryRaw,
+            SHA256::hash({static_cast<const uint8_t *>(A.fn),
+                          static_cast<size_t>(Source.machine.entryBytes)}));
+  Ctx.cacheKey = 2;
+  Ctx.dimensions.front().cellIdx = 2;
+  EXPECT_TRUE(cantFail(E.link(prepared(Simple), &Ctx)).reused);
+  ASSERT_TRUE(getVersionHash(1, Alias));
+  ASSERT_EQ(Alias.stage, VersionHashStage::Reused);
+  EXPECT_EQ(Alias.reusedFrom, Source.sequence);
+  EXPECT_EQ(Alias.key, 2u);
+  EXPECT_EQ(Alias.dims[0], 2u);
+  EXPECT_EQ(Alias.machine.entryRaw, Source.machine.entryRaw);
+  EXPECT_EQ(Alias.machine.codeRaw, Source.machine.codeRaw);
+  EXPECT_EQ(Alias.irRaw, Source.irRaw);
+  VersionHashRecord Unclaimed;
+  EXPECT_FALSE(findVersionHash(Alias.dylib, Unclaimed));
+  resetVersionHashes();
+  auto Member = prepared(Simple);
+  E.recordVersionReuse(*Member, Ctx, A.codeId, A.fn);
+  ASSERT_TRUE(getVersionHash(0, Alias));
+  EXPECT_EQ(Alias.stage, VersionHashStage::Unavailable);
+  EXPECT_FALSE(Alias.machine.valid);
+  EXPECT_EQ(Objects, 1u);
+  EXPECT_EQ(UnexpectedTransforms, 0u);
+}
+
+TEST_F(PreparedCodeNative, DisabledPreparedHashesDoNotInventSourceAfterArming) {
+  resetVersionHashes();
+  ASSERT_TRUE(configureVersionHashes(false));
+  auto Restore = make_scope_exit([] {
+    configureVersionHashes(false);
+    resetVersionHashes();
+  });
+  EJitPreparedCodeEmitter E(*J, 1);
+  SpecializationContext Ctx;
+  Ctx.fnName = "f";
+  Ctx.tier = CompileTier::PGOUse;
+  auto A = cantFail(E.link(prepared(Simple), &Ctx));
+  EXPECT_TRUE(cantFail(E.link(prepared(Simple), &Ctx)).reused);
+  EXPECT_EQ(versionHashStats().count, 0u);
+  ASSERT_TRUE(configureVersionHashes(true));
+  auto Member = prepared(Simple);
+  E.recordVersionReuse(*Member, Ctx, A.codeId, A.fn);
+  VersionHashRecord Alias;
+  ASSERT_TRUE(getVersionHash(0, Alias));
+  EXPECT_EQ(Alias.stage, VersionHashStage::Unavailable);
+  EXPECT_EQ(Alias.reusedFrom, 0u);
+  EXPECT_FALSE(Alias.machine.valid);
+  EXPECT_EQ(Objects, 1u);
+  EXPECT_EQ(UnexpectedTransforms, 0u);
+}
+
 TEST_F(PreparedCodeNative, AotBoundConstLookupPreservesObjectIdentity) {
   const uint32_t AotTable[] = {7, 11, 19, 23};
   const uint32_t OtherTable[] = {7, 11, 19, 23};
@@ -1276,9 +1386,27 @@ TEST_F(PreparedCodeNative, LinkFailureDoesNotPoisonIdentityOrConsumeBudget) {
   EJitPreparedCodeLimits Limits;
   Limits.maxCodeObjects = 1;
   EJitPreparedCodeEmitter E(*J, 1, Limits);
-  auto Failed = E.link(prepared(IR));
+  if (auto *Layer = dyn_cast<orc::ObjectLinkingLayer>(&J->getObjLinkingLayer()))
+    addVersionHashPlugin(*Layer);
+  resetVersionHashes();
+  ASSERT_TRUE(configureVersionHashes(true));
+  auto Restore = make_scope_exit([] {
+    configureVersionHashes(false);
+    resetVersionHashes();
+  });
+  SpecializationContext Ctx;
+  Ctx.fnName = "f";
+  Ctx.tier = CompileTier::PGOUse;
+  auto Failed = E.link(prepared(IR), &Ctx);
   ASSERT_FALSE(static_cast<bool>(Failed));
   consumeError(Failed.takeError());
+  EXPECT_EQ(versionHashStats().failed, 1u);
+  VersionHashRecord Row, Other;
+  ASSERT_TRUE(getVersionHash(0, Row));
+  EXPECT_EQ(Row.stage, VersionHashStage::Failed);
+  EXPECT_FALSE(findVersionHash(Row.dylib, Other));
+  EXPECT_EQ(J->getExecutionSession().getJITDylibByName("spec_t2_owner_1"),
+            nullptr);
   EXPECT_EQ(E.stats().codeObjects, 0u);
   EXPECT_EQ(E.stats().identityBytes, 0u);
   auto Good = cantFail(E.link(prepared(Simple)));

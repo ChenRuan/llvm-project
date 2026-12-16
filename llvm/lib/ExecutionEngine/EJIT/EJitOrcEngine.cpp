@@ -11,10 +11,10 @@
 #include "llvm/ExecutionEngine/EJIT/EJitLinkDiagPlugin.h"
 #include "llvm/ExecutionEngine/EJIT/EJitLinkOptimizationPlugin.h"
 #include "llvm/ExecutionEngine/EJIT/EJitOptimizer.h"
-#include "llvm/Transforms/EmbeddedJIT/EJitFreeDim.h"
-#include "llvm/ExecutionEngine/EJIT/EJitRuntimeState.h"
 #include "llvm/ExecutionEngine/EJIT/EJitReuseDiagnostics.h"
+#include "llvm/ExecutionEngine/EJIT/EJitRuntimeState.h"
 #include "llvm/ExecutionEngine/EJIT/EJitStructFieldPass.h"
+#include "llvm/ExecutionEngine/EJIT/EJitVersionHashes.h"
 #include "llvm/ExecutionEngine/Orc/Core.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h"
@@ -32,6 +32,7 @@
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Triple.h"
+#include "llvm/Transforms/EmbeddedJIT/EJitFreeDim.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include <cstdlib>
 #include <cstring>
@@ -256,6 +257,7 @@ static void isolateSpecializationEntry(Module &M, StringRef EntryName) {
 }
 
 struct EJitOrcEngine::Impl {
+  bool ownsVersionHashCapture = false;
 #ifdef EJIT_SRE_CODE_POOL
   /// Final Baseline/Tier-2 code stays near AOT .text; temporary instrumented
   /// Tier-1 code uses the previous dynamic SRE allocation path. Both outlive
@@ -788,7 +790,10 @@ bool printDumpedModule(const char *) { return false; }
 } // namespace llvm
 
 EJitOrcEngine::EJitOrcEngine() : P(std::make_unique<Impl>()) {}
-EJitOrcEngine::~EJitOrcEngine() = default;
+EJitOrcEngine::~EJitOrcEngine() {
+  if (P->ownsVersionHashCapture)
+    releaseAutomaticVersionHashes();
+}
 
 Expected<std::unique_ptr<EJitOrcEngine>>
 EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
@@ -801,6 +806,12 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
                     config.dumpJITDir.empty() ? "(off)"
                                               : config.dumpJITDir.c_str());
   auto engine = std::unique_ptr<EJitOrcEngine>(new EJitOrcEngine());
+  if (config.enableVersionHashes) {
+    if (!acquireAutomaticVersionHashes())
+      return make_error<StringError>("version hash storage allocation failed",
+                                     inconvertibleErrorCode());
+    engine->P->ownsVersionHashCapture = true;
+  }
   engine->P->periodReg = &periodReg;
   engine->P->runtimeState = &runtimeState;
   engine->P->bindRepresentativeData = config.enableRepresentativeSharing;
@@ -923,6 +934,10 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
           &engine->P->J->getObjLinkingLayer()))
     OLL->addPlugin(std::make_shared<EJitLinkDiagPlugin>());
 
+  if (auto *OLL = dyn_cast<orc::ObjectLinkingLayer>(
+          &engine->P->J->getObjLinkingLayer()))
+    addVersionHashPlugin(*OLL);
+
   // Override the default error reporter (logErrorsToStdErr → errs() →
   // raw_fd_ostream) with a bare-metal-safe version using EJIT_DIAG.  On
   // SRE / bare-metal the default reporter crashes because raw_fd_ostream
@@ -938,7 +953,7 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
   // Physical representative sharing requires raw dimension arguments to stay
   // live. Only period_const load results may specialize; freezing the cell itself
   // would make otherwise equivalent members different executable programs.
-  if (config.enableRepresentativeSharing)
+  if (config.enableRepresentativeSharing || config.preserveDimensions)
     engine->P->optimizer = std::make_unique<EJitOptimizer>(
         periodReg, true, engine->P->optimizerTM.get());
   else
@@ -974,12 +989,14 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
       [engine = engine.get()](orc::ThreadSafeModule TSM,
                               orc::MaterializationResponsibility &R)
           -> Expected<orc::ThreadSafeModule> {
-        TSM.withModuleDo([engine](Module &M) {
+        TSM.withModuleDo([engine, &R](Module &M) {
           LLVM_DEBUG(dbgs() << "ejit-orc-engine: JIT transform on "
                             << M.getName() << "\n");
           const SpecializationContext *ctx = engine->P->activeCtx;
-          if (!ctx)
+          if (!ctx) {
+            discardPendingVersionIR(R.getTargetJITDylib().getName());
             return;
+          }
 
 #ifdef EJIT_DUMP_SUPPORT
           // Dump pre-optimization IR (before the JIT pipeline runs).
@@ -996,6 +1013,7 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
 
           engine->P->ordinaryPipelines.fetchAdd(1);
           engine->P->optimizer->runPipeline(M, *ctx);
+          captureVersionIR(M, *ctx, R.getTargetJITDylib().getName());
 
 #ifdef EJIT_DUMP_SUPPORT
           // Dump post-optimization IR.
@@ -1500,6 +1518,7 @@ Error EJitOrcEngine::loadNormalizedModule(orc::ThreadSafeModule Module,
   // would be needed for reclaimable memory managers (§5 JD lifecycle).
   auto it = P->specDylibs.find(cacheKey);
   if (it != P->specDylibs.end()) {
+    discardPendingVersionIR(it->second->getName());
     if (auto Err = P->J->getExecutionSession().removeJITDylib(*it->second))
       return Err;
     P->specDylibs.erase(it);
@@ -1511,7 +1530,8 @@ Error EJitOrcEngine::loadNormalizedModule(orc::ThreadSafeModule Module,
           : P->activeCtx && P->activeCtx->tier == CompileTier::PGOUse ? "t2"
                                                                       : "base";
   auto JDOrErr = P->J->createJITDylib("spec_" + std::string(TierTag) + "_" +
-                                      std::to_string(cacheKey));
+                                      std::to_string(cacheKey) + "_attempt_" +
+                                      std::to_string(nextVersionCodeAttempt()));
   if (!JDOrErr) {
     EJIT_DIAG("loadBitcode FAIL key=0x%016lx: create JITDylib error", cacheKey);
     return JDOrErr.takeError();
@@ -1610,10 +1630,17 @@ Error EJitOrcEngine::loadNormalizedModule(orc::ThreadSafeModule Module,
                         P->J->getExecutionSession().removeJITDylib(*JDOrErr));
   }
 
+  uint64_t HashSequence = 0;
+  if (Optimized && P->activeCtx)
+    HashSequence = captureVersionIR(M, *P->activeCtx, JDOrErr->getName());
   Error AddError =
       Optimized ? P->J->getIRCompileLayer().add(*JDOrErr, std::move(Module))
                 : P->J->addIRModule(*JDOrErr, std::move(Module));
   if (AddError) {
+    if (HashSequence) {
+      discardPendingVersionIR(JDOrErr->getName());
+      completeVersionHash(HashSequence, {}, VersionHashStage::Failed);
+    }
     EJIT_DIAG("loadBitcode FAIL key=0x%016lx: add IR module error", cacheKey);
     return joinErrors(std::move(AddError),
                       P->J->getExecutionSession().removeJITDylib(*JDOrErr));
@@ -1638,6 +1665,7 @@ Expected<void *> EJitOrcEngine::lookup(uint64_t cacheKey,
 
   auto addr = P->J->lookup(*it->second, name);
   if (!addr) {
+    failPendingVersionIR(it->second->getName());
     EJIT_DIAG("lookup FAIL key=0x%016lx name=%s: symbol not found", cacheKey,
               name.c_str());
     return addr.takeError();

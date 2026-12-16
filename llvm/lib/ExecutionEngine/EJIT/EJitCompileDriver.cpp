@@ -1803,7 +1803,7 @@ void *EJitCompileDriver::sharePhysicalTier2(
     // The representative emits the generation's first physical object. It is
     // linked through the SAME emitter every member reuses from, so the physical
     // object count is real and the stored identity is comparable.
-    auto Linked = Emitter->link(std::move(*Prepared));
+    auto Linked = Emitter->link(std::move(*Prepared), &Ctx);
     if (!Linked) {
       const std::string ErrorText = toString(Linked.takeError());
       logReuseFailure(*Request, FuncName,
@@ -1877,6 +1877,7 @@ void *EJitCompileDriver::sharePhysicalTier2(
                 static_cast<unsigned long long>(G.generation), CacheKey);
       return nullptr;
     }
+    Emitter->recordVersionReuse(**Prepared, Ctx, Decision.codeId, Decision.fn);
     EJIT_DIAG("ejit_diag stage=%s outcome=%s reason=%s group=%llu generation=%llu "
               "attempt=%llu key=0x%016lx code_id=%llu fn=%p",
               ejitRepresentativeDiagStageToken(
@@ -1927,7 +1928,7 @@ void *EJitCompileDriver::sharePhysicalTier2(
       }
     }
   }
-  auto Linked = Emitter->link(std::move(*Prepared));
+  auto Linked = Emitter->link(std::move(*Prepared), &Ctx);
   if (!Linked) {
     const std::string ErrorText = toString(Linked.takeError());
     logReuseFailure(*Request, FuncName, "LINK_FAILED", ErrorText,
@@ -1980,9 +1981,9 @@ bool EJitCompileDriver::startSharedTaskPool() {
   // Publish this core's funcIndex/dimType registration digest so a peer with a
   // divergent mapping is cleanly rejected at attach (spec §11), never silently
   // running against mismatched indices.
-  sharedPool_.setRegistrationFingerprint(
-      EJitFuncRegistry::instance().fingerprint() * 0x9e3779b97f4a7c15ULL ^
-      EJitLifecycleRegistry::instance().fingerprint());
+  sharedPool_.setRegistrationFingerprint(sharedCompilePolicyFingerprint(
+      EJitFuncRegistry::instance().fingerprint(),
+      EJitLifecycleRegistry::instance().fingerprint(), config_));
   // V1 representative sharing needs the observed Tier-1 dispatch contract: the
   // group quota must be owned by a REAL committed dispatch, which requires the
   // request-attempt protocol (otherwise the pool never arms a slot's
@@ -2015,7 +2016,9 @@ bool EJitCompileDriver::startSharedTaskPool() {
     EJIT_DIAG("shared taskpool init FAILED: ABI mismatch (magic/version/size)");
     return false;
   case EJitSharedTaskPool::InitResult::FingerprintMismatch:
-    EJIT_DIAG("shared taskpool init FAILED: registration fingerprint mismatch");
+    EJIT_DIAG("shared taskpool init FAILED: registration or compile policy "
+              "fingerprint mismatch (local preserved_dims=%u)",
+              unsigned(config_.preserveDimensions));
     return false;
   case EJitSharedTaskPool::InitResult::PolicyMismatch:
     EJIT_DIAG("shared taskpool init FAILED: representative policy mismatch");

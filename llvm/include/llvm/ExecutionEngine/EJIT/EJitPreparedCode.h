@@ -29,6 +29,7 @@ namespace orc {
 class LLJIT;
 }
 namespace ejit {
+struct SpecializationContext;
 
 /// All effective bindings, including backend-synthesized libcalls. The caller
 /// must resolve these before preparing IR; this path has no process fallback.
@@ -273,7 +274,13 @@ public:
   /// The pointer is LINKED, not a publication/execute-permission certificate.
   /// On SRE it may still be RW/NX. The existing codeReady/flush/range and peer
   /// preparation path must succeed before any logical cache/icache publication.
-  Expected<LinkedCode> link(std::unique_ptr<EJitPreparedCode> Prepared);
+  Expected<LinkedCode> link(std::unique_ptr<EJitPreparedCode> Prepared,
+                            const SpecializationContext *HashCtx = nullptr);
+  /// Owner-only diagnostic after a settled reuse decision. No object is
+  /// emitted.
+  void recordVersionReuse(EJitPreparedCode &Prepared,
+                          const SpecializationContext &Ctx, uint64_t CodeId,
+                          void *Fn);
   Stats stats() const;
 
   /// Exact full-identity compare of the object already stored under \p CodeId
