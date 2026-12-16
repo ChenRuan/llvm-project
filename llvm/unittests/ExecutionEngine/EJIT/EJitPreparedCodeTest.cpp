@@ -425,6 +425,55 @@ TEST(EJitCandidateDirectory, BindingsSchemaCollisionAndBudgetsAreExact) {
   EXPECT_EQ(ByteBounded.identityBytes(), 0u);
 }
 
+static void checkFullCandidateDirectory(bool ExhaustGroups) {
+  auto TSM = parse("define i32 @f() { ret i32 7 }");
+  PgoFunctionSchema Schema{"f", 1, 2, 1, 0, 0, 0};
+  TSM.withModuleDo([&](Module &M) {
+    EJitCandidateDirectory Probe;
+    cantFail(Probe.classify(M, scope(), {}, {Schema}));
+    const uint64_t Bytes = Probe.identityBytes();
+    ASSERT_GT(Bytes, 0u);
+    EJitCandidateLimits Limits;
+    Limits.maxGroups = ExhaustGroups ? 1 : 2;
+    Limits.maxIdentityBytes = ExhaustGroups ? 2 * Bytes : Bytes;
+    EJitCandidateDirectory D(Limits);
+    auto First = cantFail(D.classify(M, scope(), {}, {Schema}));
+    EXPECT_FALSE(First.existing);
+    EXPECT_EQ(D.groupCount(), 1u);
+    EXPECT_EQ(D.identityBytes(), Bytes);
+
+    auto Other = Schema;
+    ++Other.funcHash;
+    auto Full = D.classify(M, scope(), {}, {Other});
+    ASSERT_FALSE(static_cast<bool>(Full));
+    const std::string Reason =
+        ExhaustGroups ? "group count" : "total identity bytes";
+    EXPECT_EQ(
+        toString(Full.takeError()),
+        "prepared-code: candidate directory budget exceeded: " + Reason +
+            ", groups=1, maxGroups=" + std::to_string(Limits.maxGroups) +
+            ", identityBytes=" + std::to_string(Bytes) +
+            ", maxIdentityBytes=" + std::to_string(Limits.maxIdentityBytes) +
+            ", requestedBytes=" + std::to_string(Bytes));
+    EXPECT_EQ(D.groupCount(), 1u);
+    EXPECT_EQ(D.identityBytes(), Bytes);
+
+    auto Hit = cantFail(D.classify(M, scope(), {}, {Schema}));
+    EXPECT_TRUE(Hit.existing);
+    EXPECT_EQ(Hit.groupId, First.groupId);
+    EXPECT_EQ(D.groupCount(), 1u);
+    EXPECT_EQ(D.identityBytes(), Bytes);
+  });
+}
+
+TEST(EJitCandidateDirectory, ExactGroupLimitKeepsExistingMatch) {
+  checkFullCandidateDirectory(/*ExhaustGroups=*/true);
+}
+
+TEST(EJitCandidateDirectory, ExactIdentityByteLimitKeepsExistingMatch) {
+  checkFullCandidateDirectory(/*ExhaustGroups=*/false);
+}
+
 TEST(EJitCandidateDirectory,
      HundredEntriesKeepExactHitsAfterConfiguredGroupLimit) {
   constexpr unsigned Entries = 100, Versions = 10;

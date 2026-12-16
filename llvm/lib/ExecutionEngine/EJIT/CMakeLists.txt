@@ -95,6 +95,8 @@ set(EJIT_SOURCES
   EJitModuleLoader.cpp
   EJitRegistrationStore.cpp
   EJitStructFieldPass.cpp
+  EJitFieldFoldSupport.cpp
+  EJitPreservedFieldPass.cpp
   EJitOptimizer.cpp
   EJitProfileMerge.cpp
   EJitCodePool.cpp

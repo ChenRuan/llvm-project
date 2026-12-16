@@ -10,6 +10,7 @@
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
 #include "llvm/ExecutionEngine/EJIT/EJitPreparedCode.h"
 #include "llvm/ExecutionEngine/EJIT/EJitStructFieldPass.h"
+#include "llvm/ExecutionEngine/EJIT/EJitPreservedFieldPass.h"
 #ifdef EJIT_SRE_PGO_VALUE_PROFILE
 #include "llvm/ExecutionEngine/EJIT/EJitValueProfile.h"
 #endif
@@ -1003,22 +1004,28 @@ void EJitOptimizer::runStructFieldPass(
   SmallVector<EJitLocalWitnessPeriod, 4> LocalPeriods;
   for (const auto &Dim : ctx.dimensions)
     LocalPeriods.push_back({Dim.periodName, Dim.cellIdx});
-  EJitStructFieldPass structField(registry_, BoundPointers, ctx.fnName, LocalPeriods);
-  if (ctx.candidateCapture)
-    structField.frozenCapture = &ctx.candidateCapture->frozen;
-  if (preserveDimensions_)
-    structField.setPreservedDimensions(ctx);
-  structField.initFromModule(M);
-  for (Function &F : M.functions())
-    if (!F.isDeclaration()) {
-      // This pass is invoked directly rather than through a pass manager.
-      // Honor its invalidation result: in particular LastRunTrackingAnalysis
-      // must not tell the next InstCombine that no IR changed since its run.
-      PreservedAnalyses PA = structField.run(F, FAM_);
-      FAM_.invalidate(F, PA);
-    }
-  if (preserveDimensions_)
+  auto Run = [&](auto &Pass) {
+    if (ctx.candidateCapture)
+      Pass.frozenCapture = &ctx.candidateCapture->frozen;
+    Pass.initFromModule(M);
+    for (Function &F : M.functions())
+      if (!F.isDeclaration()) {
+        // This pass is invoked directly rather than through a pass manager.
+        // Honor its invalidation result: in particular LastRunTrackingAnalysis
+        // must not tell the next InstCombine that no IR changed since its run.
+        PreservedAnalyses PA = Pass.run(F, FAM_);
+        FAM_.invalidate(F, PA);
+      }
+  };
+  if (preserveDimensions_) {
+    EJitPreservedFieldPass Pass(registry_, BoundPointers, ctx.fnName, LocalPeriods);
+    Pass.setPreservedDimensions(ctx);
+    Run(Pass);
     clearAnalyses();
+  } else {
+    EJitStructFieldPass Pass(registry_, BoundPointers, ctx.fnName, LocalPeriods);
+    Run(Pass);
+  }
 }
 
 FunctionPassManager &

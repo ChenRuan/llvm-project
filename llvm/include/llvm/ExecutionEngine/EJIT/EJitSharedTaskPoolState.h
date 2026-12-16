@@ -202,6 +202,7 @@ enum EJitRequestAttemptFlag : uint32_t {
   EJitAttemptHoldsAdmission = 1u << 7,
   EJitAttemptRepresentativeT1 = 1u << 8,
   EJitAttemptWaitingAdmission = 1u << 9,
+  EJitAttemptBudgetRejected = 1u << 10,
 };
 
 enum class EJitRequestAttemptReason : uint32_t {
@@ -214,10 +215,12 @@ enum class EJitRequestAttemptReason : uint32_t {
   GenerationChanged = 6,
   Shutdown = 7,
   PublishFailure = 8,
+  CandidateBudget = 9,
 };
 
 /// One live logical request. All fields are read or written while attemptLock
-/// is held; token is cleared last when the record is retired.
+/// is held; token is cleared last when the record is retired. A zero-token
+/// BudgetRejected record retains only identity metadata, never a source lease.
 struct EJitSharedRequestAttempt {
   EJitAtomicU64 token;
   EJitAtomicU32 generation;
@@ -756,6 +759,9 @@ struct alignas(kEJitSharedCacheLine) EJitSharedTaskPoolState {
   EJitAtomicU64 attemptRejectedToken;
   EJitAtomicU64 attemptResumed;
   EJitAtomicU64 attemptCoalesced;
+  EJitAtomicU64 candidateBudgetSuppressed;
+  EJitAtomicU64 candidateBudgetEvicted;
+  EJitAtomicU32 candidateBudgetRetained;
   EJitAtomicU64 admissionResumed;
   EJitAtomicU32 admissionWaiting;
   uint32_t attemptFunctionHeads[kEJitSharedMaxFuncIndex]; ///< attemptLock

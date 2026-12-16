@@ -485,6 +485,10 @@ EJitCompileDriver::representativeDriverMetadataForTest() const {
 }
 
 void EJitCompileDriver::setCandidateLimitsForTest(EJitCandidateLimits Limits) {
+  if (sharedPool_.isOwner() && !sharedPool_.clearCandidateBudgetRejections()) {
+    assert(false && "candidate resource reset requires a quiescent owner");
+    return;
+  }
   lockRepGroups();
   candidateDirectory_ = std::make_unique<EJitCandidateDirectory>(Limits);
   unlockRepGroups();
@@ -937,6 +941,13 @@ bool EJitCompileDriver::classifyRepresentativeRequest(const EJitCompileRequest &
                   (Route == CandidateAdmissionRoute::Independent &&
                    Req.boundCount != 0));
   unlockRepGroups();
+  if (Current && Route == CandidateAdmissionRoute::AotFallback &&
+      (CandidateReason == EJitRepresentativeDiagReason::GroupBudget ||
+       CandidateReason == EJitRepresentativeDiagReason::IdentityBudget ||
+       CandidateReason == EJitRepresentativeDiagReason::IRBudget)) {
+    sharedPool_.rejectCandidateBudget(Req.attemptToken);
+    EJIT_DIAG_RAW("[REUSE_BUDGET] %s", CandidateDetail.c_str());
+  }
   if (SupersededBorrow && SupersededBorrow != Req.attemptToken)
     sharedPool_.completeRequestBorrow(SupersededBorrow);
   if (Current && !KeepBorrow) sharedPool_.completeRequestBorrow(Req.attemptToken);
@@ -1331,9 +1342,8 @@ EJitCompileDriver::admitSamplingRequest(uint32_t funcIndex,
       Reason = Candidate->second.reason;
       if (AotFallback && Candidate->second.finalReadPending)
         RetainedToken = Candidate->second.request.attemptToken;
-      // Neither independent fallback nor an AOT budget decision owns a
-      // long-lived group entry. Removing it here keeps repeated misses bounded
-      // and forces any later lifecycle to classify its own exact attempt.
+      // Budget rejections are remembered by the shared request identity, not
+      // by an owner-private candidate binding or a retained source borrow.
       if (Candidate->second.route != CandidateAdmissionRoute::Group)
         candidateBindings_.erase(Candidate);
     }

@@ -11,9 +11,20 @@ The baseline itself does not enable representative sharing.
 | Independent, preserved dimensions | `ejit_init_pgo_preserved(cfg)` | Separate member objects |
 | Representative sharing | `ejit_init_representative(cfg)` | Reuse only after exact final identity comparison |
 
-For the representative run, call `ejit_version_hash_enable(1)` on the compiler
-core before compilation. The preserved entry enables capture automatically on
-the worker. Use identical product inputs, optimization level, diagnostic
+Both entries enable diagnostic hash capture when the compiler owner's engine
+is created. Peers do not create an engine. Ordinary init and ordinary PGO init
+do not arm capture. To suppress it for the current engine lifetime, call
+`ejit_version_hash_enable(0)` on the compiler core after init. Repeating the
+same init does not re-arm capture. After shutdown, the first new automatic
+owner enables it again.
+
+Hashes neither invalidate compiled code nor establish equality for merging.
+Before changing a folded configuration field or replacing its pointer binding,
+deactivate every affected instance and wait for outstanding uses to drain.
+Update the configuration, then reactivate those instances. This lifecycle,
+not a hash change, causes the runtime to reconsider the updated configuration.
+
+Use identical product inputs, optimization level, diagnostic
 settings and warmup boundaries. Representative PGO and independent PGO collect
 profiles differently, so this is not a pure machine-code-layout-only experiment.
 
@@ -27,6 +38,39 @@ ejit_print_version_hashes("entry_name", 0, 128);
 
 See `EJIT_VERSION_HASH_DIAGNOSTICS.md` for capacity, normalization limits and
 paging. Existing `REUSE_DIAG` interfaces still explain sharing decisions.
+
+## Candidate budget fallback
+
+`GROUP_BUDGET` is a rejected classification, not a compiled version. The
+candidate directory defaults remain 4096 groups and 16 MiB of identity data;
+either bound can reject a new group. `[REUSE_BUDGET]` prints which bound was
+reached, current use, limits and the requested identity size. Exact matches
+to existing groups are still admitted when the directory is full.
+
+An exact rejected request stays on AOT without repeatedly entering the worker
+queue. The rejection includes function, dimensions, configuration generations
+and bound-pointer descriptors. It retains no source lease or PGO admission.
+Deactivation/configuration change or owner reinitialization permits a fresh
+attempt. The test-only capacity-reset hook requires a quiescent owner; this
+patch does not add a product API for changing directory limits while running.
+
+On core 6, `ejit_taskpool_print_stats()` includes:
+
+```text
+candidate_budget retained=1 suppressed=10000 evicted=0
+```
+
+`suppressed` counts avoided retries, not compilation failures or new versions.
+Records reuse otherwise-free slots in the bounded request table. Active work
+has priority and can evict a rejection if no other free slot remains; `evicted`
+makes this loss of suppression visible. The default 8192-slot table covers
+130 x 6 x 6 rejected identities without eviction. A budget rejection still
+means that member has no JIT version; this fix does not enlarge memory budgets
+or silently switch to independent compilation.
+
+This change uses shared-pool ABI 32. Rebuild/relink the EJIT package consistently
+on all participating cores and restart; do not mix it with an ABI-31 image.
+Clang, AOT wrappers, C initialization signatures and lipo roots are unchanged.
 
 ## Interpret physical and logical records
 

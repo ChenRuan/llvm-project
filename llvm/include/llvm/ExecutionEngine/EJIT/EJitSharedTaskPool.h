@@ -69,6 +69,8 @@ struct EJitSharedDiagnostics {
   uint64_t attemptRejectedToken, attemptResumed;
   uint32_t admissionWaiting;
   uint64_t attemptCoalesced, admissionResumed;
+  uint64_t candidateBudgetSuppressed, candidateBudgetEvicted;
+  uint32_t candidateBudgetRetained;
   uint64_t cacheHits;
   uint64_t asyncEnqueues;
   uint64_t asyncCompiles;
@@ -1073,6 +1075,13 @@ public:
                             bool *busy = nullptr) const;
   /// Owner acknowledgement after the last compiler read of a logical source.
   bool completeRequestBorrow(uint64_t token);
+  /// Remember a terminal budget rejection after this attempt releases its
+  /// lease.
+  bool rejectCandidateBudget(uint64_t token);
+#ifdef EJIT_SRE_TASKPOOL_TESTING
+  /// Test resource reset; requires a quiescent owner with no live attempts.
+  bool clearCandidateBudgetRejections();
+#endif
   /// Keep only the source borrow after successful no-code prefix classification.
   void finishCandidateClassification(uint64_t token);
   /// Owner-only: reuse a retained member's borrow for its final Tier-2 read.
@@ -1665,7 +1674,8 @@ private:
   uint64_t beginRequestAttempt(const EJitCompileRequest &req,
                                bool samplingPending,
                                bool enqueuePeerCandidate = false,
-                               bool *coalesced = nullptr);
+                               bool *coalesced = nullptr,
+                               bool *budgetRejected = nullptr);
   bool parkRequestAdmission(uint64_t token);
   bool serviceDeferredAdmission();
   bool markRequestAttemptQueued(uint64_t token);

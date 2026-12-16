@@ -1607,7 +1607,7 @@ bool attemptIdentityMatchesLocked(const EJitSharedRequestAttempt &Attempt,
   return true;
 }
 
-void retireAttemptLocked(EJitSharedTaskPoolState *State,
+void unlinkAttemptLocked(EJitSharedTaskPoolState *State,
                          EJitSharedRequestAttempt &A) {
   const uint32_t F = A.funcIndex.loadRelaxed();
   if (F < kEJitSharedMaxFuncIndex) {
@@ -1618,6 +1618,29 @@ void retireAttemptLocked(EJitSharedTaskPoolState *State,
     if (*Link) *Link = A.nextForFunction;
   }
   A.nextForFunction = 0;
+}
+
+void clearBudgetRejectionLocked(EJitSharedTaskPoolState *State,
+                                EJitSharedRequestAttempt &A) {
+  unlinkAttemptLocked(State, A);
+  A.flags.storeRelaxed(0);
+  A.boundCount = 0;
+  for (auto &Bound : A.boundPointers)
+    Bound = {};
+  State->candidateBudgetRetained.storeRelaxed(
+      State->candidateBudgetRetained.loadRelaxed() - 1);
+}
+
+void retireAttemptLocked(EJitSharedTaskPoolState *State,
+                         EJitSharedRequestAttempt &A) {
+  const bool KeepRejection =
+      (A.flags.loadRelaxed() &
+       (EJitAttemptBudgetRejected | EJitAttemptCancelRequested)) ==
+          EJitAttemptBudgetRejected &&
+      A.terminalReason.loadRelaxed() ==
+          static_cast<uint32_t>(EJitRequestAttemptReason::CandidateBudget);
+  if (!KeepRejection)
+    unlinkAttemptLocked(State, A);
   if (A.flags.loadRelaxed() & EJitAttemptWaitingAdmission)
     State->admissionWaiting.storeRelaxed(State->admissionWaiting.loadRelaxed() - 1);
   const uint32_t Write = State->attemptHistoryWrite.loadRelaxed();
@@ -1632,10 +1655,16 @@ void retireAttemptLocked(EJitSharedTaskPoolState *State,
   if (Count < kEJitSharedRequestHistoryCapacity)
     State->attemptHistoryCount.storeRelaxed(Count + 1);
 
-  A.boundCount = 0;
-  for (EJitBoundPtrDescriptor &Bound : A.boundPointers)
-    Bound = {};
-  A.flags.storeRelaxed(0);
+  if (KeepRejection) {
+    State->candidateBudgetRetained.storeRelaxed(
+        State->candidateBudgetRetained.loadRelaxed() + 1);
+  } else {
+    A.boundCount = 0;
+    for (EJitBoundPtrDescriptor &Bound : A.boundPointers)
+      Bound = {};
+  }
+  A.fallbackPtr = 0;
+  A.flags.storeRelaxed(KeepRejection ? EJitAttemptBudgetRejected : 0u);
   A.token.storeRelease(0);
   const uint32_t Live = State->attemptLiveCount.loadRelaxed();
   if (Live)
@@ -1652,8 +1681,11 @@ void maybeRetireAttemptLocked(EJitSharedTaskPoolState *State,
 uint64_t EJitSharedTaskPool::beginRequestAttempt(const EJitCompileRequest &Req,
                                                  bool SamplingPending,
                                                  bool EnqueuePeerCandidate,
-                                                 bool *Coalesced) {
+                                                 bool *Coalesced,
+                                                 bool *BudgetRejected) {
   if (Coalesced) *Coalesced = false;
+  if (BudgetRejected)
+    *BudgetRejected = false;
   if (!state_ || state_->requestAttemptsEnabled.loadAcquire() == 0)
     return 0;
 
@@ -1685,7 +1717,7 @@ uint64_t EJitSharedTaskPool::beginRequestAttempt(const EJitCompileRequest &Req,
         return 0;
       }
   }
-  if (Coalesced) {
+  if (Coalesced || BudgetRejected) {
     // Retained waiters have no coarse inFlight claim: that claim must remain
     // available for another identity's T2. Compare only this function's chain.
     const uint32_t F = stripReqTier(Req.funcIndex);
@@ -1694,10 +1726,18 @@ uint64_t EJitSharedTaskPool::beginRequestAttempt(const EJitCompileRequest &Req,
          Link;
          Link = state_->requestAttempts[Link - 1].nextForFunction) {
       const auto &A = state_->requestAttempts[Link - 1];
-      if ((A.flags.loadRelaxed() & (EJitAttemptBorrowPending |
-                                    EJitAttemptCancelRequested)) !=
-              EJitAttemptBorrowPending ||
-          !attemptIdentityMatchesLocked(A, Req) || A.boundCount != Req.boundCount)
+      const uint32_t Flags = A.flags.loadRelaxed();
+      const bool Rejected =
+          BudgetRejected &&
+          (Flags & (EJitAttemptBudgetRejected | EJitAttemptCancelRequested)) ==
+              EJitAttemptBudgetRejected &&
+          decodeReqTier(Req.funcIndex) != kEJitTierPgoUse;
+      const bool Pending =
+          Coalesced &&
+          (Flags & (EJitAttemptBorrowPending | EJitAttemptCancelRequested)) ==
+              EJitAttemptBorrowPending;
+      if ((!Rejected && !Pending) || !attemptIdentityMatchesLocked(A, Req) ||
+          A.boundCount != Req.boundCount)
         continue;
       bool SameBounds = true;
       for (uint32_t I = 0; I < Req.boundCount; ++I) {
@@ -1710,24 +1750,36 @@ uint64_t EJitSharedTaskPool::beginRequestAttempt(const EJitCompileRequest &Req,
         SameBounds &= Found;
       }
       if (!SameBounds) continue;
-      state_->attemptCoalesced.fetchAdd(1);
-      *Coalesced = true;
+      if (Rejected) {
+        state_->candidateBudgetSuppressed.fetchAdd(1);
+        *BudgetRejected = true;
+      } else {
+        state_->attemptCoalesced.fetchAdd(1);
+        *Coalesced = true;
+      }
       requestAttemptUnlock(state_);
       return 0;
     }
   }
   EJitSharedRequestAttempt *Free = nullptr;
+  EJitSharedRequestAttempt *RejectedVictim = nullptr;
   if (state_->attemptLiveCount.loadRelaxed() < kEJitSharedRequestAttemptCapacity) {
     const uint32_t Start = state_->attemptFreeCursor.loadRelaxed();
     for (uint32_t I = 0; I < kEJitSharedRequestAttemptCapacity; ++I) {
       const uint32_t Index = (Start + I) % kEJitSharedRequestAttemptCapacity;
       if (!state_->requestAttempts[Index].token.loadRelaxed()) {
+        if (state_->requestAttempts[Index].flags.loadRelaxed() &
+            EJitAttemptBudgetRejected) {
+          if (!RejectedVictim)
+            RejectedVictim = &state_->requestAttempts[Index];
+          continue;
+        }
         Free = &state_->requestAttempts[Index];
-        state_->attemptFreeCursor.storeRelaxed(
-            (Index + 1) % kEJitSharedRequestAttemptCapacity);
         break;
       }
     }
+    if (!Free)
+      Free = RejectedVictim;
   }
   if (!Free) {
     state_->attemptRejectedFull.fetchAdd(1);
@@ -1749,6 +1801,13 @@ uint64_t EJitSharedTaskPool::beginRequestAttempt(const EJitCompileRequest &Req,
     return 0;
   }
 
+  if (Free->flags.loadRelaxed() & EJitAttemptBudgetRejected) {
+    clearBudgetRejectionLocked(state_, *Free);
+    state_->candidateBudgetEvicted.fetchAdd(1);
+  }
+  state_->attemptFreeCursor.storeRelaxed(
+      (static_cast<uint32_t>(Free - state_->requestAttempts) + 1) %
+      kEJitSharedRequestAttemptCapacity);
   Free->generation.storeRelaxed(Req.generation);
   Free->funcIndex.storeRelaxed(stripReqTier(Req.funcIndex));
   uint32_t Flags = EJitAttemptBorrowPending | EJitAttemptPublicationPending |
@@ -1920,6 +1979,44 @@ bool EJitSharedTaskPool::markRequestAttemptQueued(uint64_t Token) {
   return true;
 }
 
+bool EJitSharedTaskPool::rejectCandidateBudget(uint64_t Token) {
+  if (!state_ || !isOwner_ || !Token)
+    return false;
+  requestAttemptLock(state_);
+  auto *A = findAttemptLocked(state_, Token);
+  bool Current =
+      A && !(A->flags.loadRelaxed() & EJitAttemptCancelRequested) &&
+      A->generation.loadRelaxed() == state_->generation.loadAcquire();
+  for (uint32_t I = 0; Current && I < A->numDims; ++I)
+    Current = A->versions[I] ==
+              instanceVersion(A->dims[I].dimType, A->dims[I].instanceId);
+  if (Current) {
+    A->flags.storeRelaxed(A->flags.loadRelaxed() | EJitAttemptBudgetRejected);
+    A->terminalReason.storeRelaxed(
+        static_cast<uint32_t>(EJitRequestAttemptReason::CandidateBudget));
+  }
+  requestAttemptUnlock(state_);
+  return Current;
+}
+
+#ifdef EJIT_SRE_TASKPOOL_TESTING
+bool EJitSharedTaskPool::clearCandidateBudgetRejections() {
+  if (!state_ || !isOwner_)
+    return false;
+  requestAttemptLock(state_);
+  if (state_->attemptLiveCount.loadRelaxed()) {
+    requestAttemptUnlock(state_);
+    return false;
+  }
+  for (auto &A : state_->requestAttempts)
+    if (!A.token.loadRelaxed() &&
+        (A.flags.loadRelaxed() & EJitAttemptBudgetRejected))
+      clearBudgetRejectionLocked(state_, A);
+  requestAttemptUnlock(state_);
+  return true;
+}
+#endif
+
 bool EJitSharedTaskPool::completeRequestBorrow(uint64_t Token) {
   if (!state_ || !Token) return false;
   requestAttemptLock(state_);
@@ -1927,8 +2024,12 @@ bool EJitSharedTaskPool::completeRequestBorrow(uint64_t Token) {
   const bool Pending = A && (A->flags.loadRelaxed() & EJitAttemptBorrowPending);
   if (Pending) {
     A->flags.storeRelaxed(A->flags.loadRelaxed() & ~EJitAttemptBorrowPending);
-    A->boundCount = 0;
-    for (auto &D : A->boundPointers) D = EJitBoundPtrDescriptor{};
+    // Budget tombstones compare descriptor values but never dereference them.
+    if (!(A->flags.loadRelaxed() & EJitAttemptBudgetRejected)) {
+      A->boundCount = 0;
+      for (auto &D : A->boundPointers)
+        D = EJitBoundPtrDescriptor{};
+    }
     maybeRetireAttemptLocked(state_, *A);
   }
   requestAttemptUnlock(state_);
@@ -2290,10 +2391,21 @@ void EJitSharedTaskPool::cancelAttemptsForInstance(uint32_t DimType,
   requestAttemptLock(state_);
   for (EJitSharedRequestAttempt &A : state_->requestAttempts) {
     const uint64_t Token = A.token.loadRelaxed();
-    if (!Token)
+    if (!Token) {
+      if (A.flags.loadRelaxed() & EJitAttemptBudgetRejected)
+        for (uint32_t I = 0; I < A.numDims; ++I)
+          if (A.dims[I].dimType == DimType &&
+              A.dims[I].instanceId == InstanceId) {
+            clearBudgetRejectionLocked(state_, A);
+            break;
+          }
       continue;
+    }
     for (uint32_t I = 0; I < A.numDims; ++I)
       if (A.dims[I].dimType == DimType && A.dims[I].instanceId == InstanceId) {
+        // Retirement can race the cancellation below after releasing the lock.
+        A.flags.storeRelaxed(A.flags.loadRelaxed() &
+                             ~EJitAttemptBudgetRejected);
         Tokens[Count++] = Token;
         break;
       }
@@ -4181,6 +4293,9 @@ void initSharedStorage(EJitSharedTaskPoolState *st, uint32_t mode,
   st->attemptRejectedToken.storeRelaxed(0);
   st->attemptResumed.storeRelaxed(0);
   st->attemptCoalesced.storeRelaxed(0);
+  st->candidateBudgetSuppressed.storeRelaxed(0);
+  st->candidateBudgetEvicted.storeRelaxed(0);
+  st->candidateBudgetRetained.storeRelaxed(0);
   st->admissionResumed.storeRelaxed(0);
   st->admissionWaiting.storeRelaxed(0);
   for (uint32_t &Head : st->attemptFunctionHeads) Head = 0;
@@ -5373,8 +5488,14 @@ EJitSharedTaskPool::compileOrGetValidated(
     }
     Req.funcIndex = encodeReqTier(funcIndex, kEJitTierCandidate);
     bool Coalesced = false;
-    const uint64_t Token = beginRequestAttempt(Req, true, true, &Coalesced);
+    bool BudgetRejected = false;
+    const uint64_t Token =
+        beginRequestAttempt(Req, true, true, &Coalesced, &BudgetRejected);
     if (!Token) {
+      if (BudgetRejected) {
+        R.status = EJitCompileOrGetStatus::PgoAdmissionDeferred;
+        return R;
+      }
       if (Coalesced) {
         EJIT_STAT_INC(state_->counters.alreadyPending);
         R.status = EJitCompileOrGetStatus::AlreadyPending;
@@ -5392,8 +5513,13 @@ EJitSharedTaskPool::compileOrGetValidated(
   }
   if (TrackAttempt) {
     bool Coalesced = false;
+    bool BudgetRejected = false;
     Req.attemptToken = beginRequestAttempt(Req, pgoForRequest, false,
-                                           &Coalesced);
+                                           &Coalesced, &BudgetRejected);
+    if (BudgetRejected) {
+      R.status = EJitCompileOrGetStatus::PgoAdmissionDeferred;
+      return R;
+    }
     if (Coalesced) {
       EJIT_STAT_INC(state_->counters.alreadyPending);
       R.status = EJitCompileOrGetStatus::AlreadyPending;
@@ -6560,6 +6686,10 @@ void EJitSharedTaskPool::getDiagnostics(EJitSharedDiagnostics &out) const {
   out.attemptResumed = state_->attemptResumed.loadRelaxed();
   out.admissionWaiting = state_->admissionWaiting.loadAcquire();
   out.attemptCoalesced = state_->attemptCoalesced.loadRelaxed();
+  out.candidateBudgetSuppressed =
+      state_->candidateBudgetSuppressed.loadRelaxed();
+  out.candidateBudgetEvicted = state_->candidateBudgetEvicted.loadRelaxed();
+  out.candidateBudgetRetained = state_->candidateBudgetRetained.loadRelaxed();
   out.admissionResumed = state_->admissionResumed.loadRelaxed();
   uint32_t ready = 0;
   for (uint32_t b = 0; b < kEJitSharedCacheBuckets; ++b)
