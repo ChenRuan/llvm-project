@@ -493,10 +493,24 @@ ejit_status_t ejit_vp_get_stats(ejit_vp_stats_t *out);
 /// core and are never copied into shared taskpool memory.
 void ejit_dump_func(const char *name);
 
+/// Format-selective capture, with the same name/"*"/NULL semantics as above.
+/// Set before compilation: IR-only skips diagnostic assembly generation;
+/// ASM-only skips IR text rendering. Existing saved entries are not regenerated.
+/// ASM requires the existing backend support (EJIT_DUMP_ASM on trimmed builds).
+void ejit_dump_func_ir(const char *name);
+void ejit_dump_func_asm(const char *name);
+
 /// Print the saved worker-local IR+ASM for \p name through the platform log.
 /// Passing NULL or "" prints every entry saved on the calling core. A
 /// non-worker core reports which worker owns the latest matching capture.
 void ejit_print_dumped(const char *name);
+
+/// Print only IR or only ASM for ALL entries saved on the calling worker core.
+/// No arguments, no compilation, no change to the capture filter. As with the
+/// old dump, each function keeps its latest captured Baseline/T2, not all
+/// versions. ASM is diagnostic re-emission, not disassembly of linked bytes.
+void dump_all_ir(void);
+void dump_all_asm(void);
 
 /// Print the complete specialization module captured for \p name, including
 /// all retained function definitions in that module. Passing NULL or ""

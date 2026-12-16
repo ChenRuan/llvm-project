@@ -16,6 +16,9 @@ public:
   void setPreservedDimensions(const SpecializationContext &Ctx);
   void initFromModule(Module &M);
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+  // Terminal phase: no field-witness evaluation may run after roots lose their
+  // provenance. Remaining dynamic field accesses keep their runtime semantics.
+  bool materializeStablePointerRoots(Module &M);
 
   // Final rejection counts for the most recent function run, not probe attempts.
   const StringMap<uint64_t> &preservedRejections() const {
@@ -45,6 +48,10 @@ private:
   std::optional<uint8_t> preservedGlobalInstance(
       const GlobalVariable &GV, const GVPeriodInfo &Info) const;
   void initPreservedDimensions(Module &M);
+  bool isRegisteredPointerRootLoad(const LoadInst *LI) const;
+  bool canMaterializePointerRoot(LoadInst *LI, const DataLayout &DL) const;
+  bool isAuthorizedPreservedLoad(LoadInst *LI, const DataLayout &DL,
+                                 const EJitFreeDimAssumptions &Assumed) const;
   Constant *tryReplacePreservedLoad(LoadInst *LI, const DataLayout &DL);
   Constant *tryReplacePreservedLoadImpl(
       LoadInst *LI, const DataLayout &DL,

@@ -644,6 +644,69 @@ TEST(EJitFinalCodeIdentity, NormalizesOnlyDisplayNamesAndModulePaths) {
   EXPECT_TRUE(A->identity().equals(B->identity()));
 }
 
+TEST(EJitFinalCodeIdentity, FinalPreservedRootsKeepCaptureAndExactIdentity) {
+  alignas(64) uint32_t First[48] = {}, Second[48] = {};
+  void *Slot = First;
+  const char *IR = R"(
+    @cfg = external global ptr, !ejit.metadata !0
+    define i32 @f(i8 %cell, i16 %slot) !ejit.metadata !2 {
+      %root = load ptr, ptr @cfg
+      %c = zext i8 %cell to i64
+      %row = mul i64 %c, 8
+      %s = and i16 %slot, 7
+      %wide = zext i16 %s to i64
+      %idx = add i64 %row, %wide
+      %p = getelementptr i32, ptr %root, i64 %idx
+      %v = load i32, ptr %p, !ejit.period_const !7
+      ret i32 %v
+    }
+    !0 = !{!1}
+    !1 = !{!"ejit_group_indexed", !"cell", i32 0}
+    !2 = !{!3, !4}
+    !3 = !{!"ejit_entry"}
+    !4 = !{!"ejit_dim", !"cell", i32 0}
+    !7 = !{}
+  )";
+  auto Run = [&](uint8_t Cell, void *Pointee) {
+    Slot = Pointee;
+    PeriodArrayRegistry Registry;
+    Registry.registerArray("cell", "cfg", &Slot, 0);
+    EXPECT_TRUE(Registry.registerPointerPeriodBounds("cfg", Slot, sizeof(First)));
+    EJitOptimizer O(Registry, true);
+    EJitCandidateDirectory Directory;
+    EJitCandidateCapture Capture(Directory, scope(), {}, {true, 256});
+    auto TSM = parse(IR);
+    TSM.withModuleDo([&](Module &M) {
+      SpecializationContext X;
+      X.fnName = "f";
+      X.tier = CompileTier::PGOUse;
+      X.dimensions.push_back({"cell", Cell});
+      X.candidateCapture = &Capture;
+      O.runPipeline(M, X);
+      EXPECT_EQ(Capture.frozen.count, 1u);
+      EXPECT_EQ(Capture.frozen.omitted, 0u);
+      unsigned Fields = 0;
+      for (BasicBlock &BB : *M.getFunction("f"))
+        for (Instruction &I : BB)
+          if (auto *LI = dyn_cast<LoadInst>(&I)) {
+            EXPECT_TRUE(LI->getType()->isIntegerTy(32));
+            ++Fields;
+          }
+      EXPECT_EQ(Fields, 1u);
+      EXPECT_FALSE(M.getFunction("f")->getArg(0)->use_empty());
+      EXPECT_FALSE(verifyModule(M, &errs()));
+      O.clearAnalyses();
+    });
+    return cantFail(EJitPreparedCode::create(std::move(TSM), scope(), {}));
+  };
+  auto A = Run(0, First);
+  auto Same = Run(5, First);
+  auto Different = Run(5, Second);
+  ASSERT_TRUE(A && Same && Different);
+  EXPECT_TRUE(A->identity().equals(Same->identity()));
+  EXPECT_FALSE(A->identity().equals(Different->identity()));
+}
+
 TEST(EJitFinalCodeIdentity, FrozenProvenanceDoesNotChangeIdentity) {
   auto A = prepare(Simple);
   auto B = prepare(R"(
@@ -654,6 +717,116 @@ TEST(EJitFinalCodeIdentity, FrozenProvenanceDoesNotChangeIdentity) {
     !0 = !{i64 999, !"diagnostic-only"}
   )");
   EXPECT_TRUE(A->identity().equals(B->identity()));
+}
+
+static void checkFieldWitnessSixCellsSixTrps(bool HelperReturn) {
+  struct Row { uint32_t Value[6]; };
+  alignas(64) Row Rows[13]{};
+  void *Left = Rows;
+  void *Right = Rows + 6; // Deliberately adjacent registered objects.
+  const char *IR = R"(
+    @cfg = external global ptr, !ejit.metadata !0
+    @other = external global ptr, !ejit.metadata !0
+    define i32 @f(i8 %cell, i8 %trp, i1 %choose) !ejit.metadata !2 {
+      %a = load ptr, ptr @cfg
+      %b = load ptr, ptr @other
+      %root = select i1 %choose, ptr %a, ptr %b
+      %c = zext i8 %cell to i64
+      %t = zext i8 %trp to i64
+      %p = getelementptr [6 x i32], ptr %root, i64 %c, i64 %t
+      %v = load i32, ptr %p, !ejit.period_const !7
+      ret i32 %v
+    }
+    !0 = !{!1, !8}
+    !1 = !{!"ejit_group_indexed", !"cell", i32 0}
+    !2 = !{!3, !4, !5}
+    !3 = !{!"ejit_entry"}
+    !4 = !{!"ejit_dim", !"cell", i32 0}
+    !5 = !{!"ejit_dim", !"trp", i32 1}
+    !7 = !{}
+    !8 = !{!"ejit_pointer_layout", i64 24, !9}
+    !9 = !{i64 0, i64 24}
+  )";
+  for (bool DifferentMembers : {false, true}) {
+    for (unsigned C = 0; C != 6; ++C)
+      for (unsigned T = 0; T != 6; ++T)
+        Rows[C].Value[T] = Rows[C + 6].Value[T] =
+            37 + (DifferentMembers ? C * 6 + T : 0);
+    std::vector<std::unique_ptr<EJitPreparedCode>> Groups;
+    for (uint8_t Cell = 0; Cell != 6; ++Cell)
+      for (uint8_t Trp = 0; Trp != 6; ++Trp) {
+        SCOPED_TRACE(::testing::Message() << DifferentMembers << ','
+                     << unsigned(Cell) << ',' << unsigned(Trp));
+        PeriodArrayRegistry Registry;
+        Registry.registerArray("cell", "cfg", &Left, 0);
+        Registry.registerArray("cell", "other", &Right, 0);
+        ASSERT_TRUE(Registry.registerPointerPeriodBounds("cfg", Left, 6 * sizeof(Row)));
+        ASSERT_TRUE(Registry.registerPointerPeriodBounds("other", Right, 6 * sizeof(Row)));
+        EJitOptimizer O(Registry, true);
+        EJitCandidateDirectory Directory;
+        EJitCandidateCapture Capture(Directory, scope(), {}, {true, 256});
+        auto TSM = parse(IR);
+        TSM.withModuleDo([&](Module &M) {
+          if (HelperReturn) {
+            auto &C = M.getContext();
+            auto *Entry = M.getFunction("f");
+            GetElementPtrInst *Old = nullptr;
+            for (BasicBlock &BB : *Entry)
+              for (Instruction &I : BB)
+                if (I.getName() == "p") Old = cast<GetElementPtrInst>(&I);
+            ASSERT_NE(Old, nullptr);
+            auto *Helper = Function::Create(
+                FunctionType::get(PointerType::getUnqual(C),
+                    {Type::getInt8Ty(C), Type::getInt8Ty(C)}, false),
+                GlobalValue::InternalLinkage, "get_cfg", M);
+            Helper->addFnAttr(Attribute::NoInline);
+            IRBuilder<> H(BasicBlock::Create(C, "entry", Helper));
+            auto *Root = H.CreateLoad(PointerType::getUnqual(C),
+                                      M.getGlobalVariable("cfg"));
+            auto *CI = H.CreateZExt(Helper->getArg(0), H.getInt64Ty());
+            auto *TI = H.CreateZExt(Helper->getArg(1), H.getInt64Ty());
+            H.CreateRet(H.CreateGEP(Old->getSourceElementType(), Root, {CI, TI}));
+            IRBuilder<> B(Old);
+            Old->replaceAllUsesWith(B.CreateCall(
+                Helper, {Entry->getArg(0), Entry->getArg(1)}));
+            Old->eraseFromParent();
+          }
+          SpecializationContext X;
+          X.fnName = "f";
+          X.tier = CompileTier::PGOUse;
+          X.dimensions.push_back({"cell", Cell});
+          X.dimensions.push_back({"trp", Trp});
+          X.candidateCapture = &Capture;
+          O.runPipeline(M, X);
+          EXPECT_GE(Capture.frozen.count, 1u);
+          EXPECT_EQ(Capture.frozen.omitted, 0u);
+          for (BasicBlock &BB : *M.getFunction("f"))
+            for (Instruction &I : BB)
+              EXPECT_FALSE(isa<LoadInst>(I));
+          auto *V = dyn_cast<ConstantInt>(cast<ReturnInst>(
+              M.getFunction("f")->back().getTerminator())->getReturnValue());
+          ASSERT_NE(V, nullptr);
+          EXPECT_EQ(V->getZExtValue(), Rows[Cell].Value[Trp]);
+          EXPECT_FALSE(verifyModule(M, &errs()));
+          O.clearAnalyses();
+        });
+        auto Code = cantFail(EJitPreparedCode::create(std::move(TSM), scope(), {}));
+        ASSERT_TRUE(Code);
+        bool Found = false;
+        for (const auto &Group : Groups)
+          Found |= Group->identity().equals(Code->identity());
+        if (!Found) Groups.push_back(std::move(Code));
+      }
+    EXPECT_EQ(Groups.size(), DifferentMembers ? 36u : 1u);
+  }
+}
+
+TEST(EJitFinalCodeIdentity, SelectFieldWitnessSixCellsSixTrps) {
+  checkFieldWitnessSixCellsSixTrps(false);
+}
+
+TEST(EJitFinalCodeIdentity, HelperReturnWitnessSixCellsSixTrps) {
+  checkFieldWitnessSixCellsSixTrps(true);
 }
 
 TEST(EJitFinalCodeIdentity, RetainsConstantsHelperBodiesAndSemanticMetadata) {
@@ -684,6 +857,62 @@ TEST(EJitFinalCodeIdentity, RetainsConstantsHelperBodiesAndSemanticMetadata) {
     auto B = prepare(Pair[1]);
     ASSERT_TRUE(A && B);
     EXPECT_FALSE(A->identity().equals(B->identity()));
+  }
+}
+
+static void checkConstantCodeIdentities(StringRef First, StringRef Different) {
+  std::string Same =
+      "source_filename = \"another-cell.c\"\n" + First.str();
+  auto A = prepare(First);
+  auto B = prepare(Same);
+  auto C = prepare(Different);
+  ASSERT_TRUE(A && B && C);
+  EXPECT_TRUE(A->identity().equals(B->identity()));
+  EXPECT_FALSE(A->identity().equals(C->identity()));
+
+  EJitCandidateDirectory Directory({}, collideCandidateHash);
+  auto FirstCandidate = captureCandidate(Directory, First, {});
+  auto SameCandidate = captureCandidate(Directory, Same, {});
+  auto DifferentCandidate = captureCandidate(Directory, Different, {});
+  EXPECT_FALSE(FirstCandidate.existing);
+  EXPECT_TRUE(SameCandidate.existing);
+  EXPECT_EQ(FirstCandidate.groupId, SameCandidate.groupId);
+  EXPECT_FALSE(DifferentCandidate.existing);
+  EXPECT_NE(FirstCandidate.groupId, DifferentCandidate.groupId);
+  EXPECT_EQ(Directory.groupCount(), 2u);
+}
+
+TEST(EJitFinalCodeIdentity, PointerConstantsRemainExactInFinalAndCandidateCode) {
+  const char *Pairs[][2] = {
+      {"define ptr @f() { ret ptr null }",
+       "define ptr @f() { ret ptr inttoptr (i64 4096 to ptr) }"},
+      {"define ptr @f() { ret ptr inttoptr (i64 4096 to ptr) }",
+       "define ptr @f() { ret ptr inttoptr (i64 8192 to ptr) }"},
+      {"define ptr @f() { ret ptr inttoptr (i64 4096 to ptr) }",
+       "define ptr @f() { ret ptr inttoptr (i64 4294971392 to ptr) }"}};
+  for (const auto &Pair : Pairs) {
+    SCOPED_TRACE(Pair[1]);
+    checkConstantCodeIdentities(Pair[0], Pair[1]);
+  }
+}
+
+TEST(EJitFinalCodeIdentity, WideIntegerHighBitsRemainInFinalAndCandidateCode) {
+  const unsigned Cases[][2] = {
+      {65, 64}, {127, 64}, {127, 126}, {128, 64}, {128, 127}};
+  for (const auto &Case : Cases) {
+    const unsigned Width = Case[0], Bit = Case[1];
+    SCOPED_TRACE(Width);
+    SCOPED_TRACE(Bit);
+    APInt Low(Width, 7);
+    APInt High = Low;
+    High.setBit(Bit);
+    ASSERT_EQ(Low.trunc(64), High.trunc(64));
+    ASSERT_NE(Low, High);
+    std::string Ty = "i" + std::to_string(Width);
+    std::string Prefix = "define " + Ty + " @f() { ret " + Ty + " ";
+    checkConstantCodeIdentities(
+        Prefix + llvm::toString(Low, 10, false) + " }",
+        Prefix + llvm::toString(High, 10, false) + " }");
   }
 }
 

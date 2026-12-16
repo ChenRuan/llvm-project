@@ -15,8 +15,9 @@ It cannot fall through to ordinary pointer-root replacement.
 Both use `EJitFieldFoldSupport` and the private field-fold utilities for metadata,
 borrowed views, address evaluation, authorization and memory checks. Audit
 instrumentation and representative frozen-value recording remain shared.
-Pass placement, repetition, analysis invalidation and folding budgets are
-unchanged. There is no new runtime option, SDK binding or Clang flag.
+Pass placement, repetition and analysis invalidation are unchanged. Inference
+now follows the entry's direct-call region; unrelated module size no longer
+disables it. There is no new runtime option, SDK binding or Clang flag.
 
 Direct C++ pass users that previously called `setPreservedDimensions` on
 `EJitStructFieldPass` must use `EJitPreservedFieldPass` instead, then set the
@@ -26,10 +27,11 @@ initialization API is unchanged.
 ## What Is Specialized
 
 Only authorized loads are evaluated using the current member's dimension
-identity. Stores, call arguments, pointer roots and other live uses retain their
-original runtime values. Equal optimized results may share code; different
-results remain independent. A dimension-dependent address is not, by itself,
-a reason to retain an authorized scalar load.
+identity. Dimension arguments are not substituted in stores, addresses or calls.
+Values derived from explicitly authorized loads may become constants, including
+pointer values. Equal optimized results may share code; different results remain
+independent. A dimension-dependent address is not, by itself, a reason to retain
+an authorized load.
 
 The built-in `static` period is dimensionless. A scalar object registered with
 `ejit_group static` and the static-variable registry can supply an authorized
@@ -42,9 +44,13 @@ lifecycle dependency.
 
 A registered static pointer can supply an authorized field in its first
 pointee element. Its pointer layout, complete access range, alias restrictions
-and registration shape must still validate. The pass does not replace the
-root pointer load. Unregistered roots and unsupported or unauthorized fields
-remain live; missing metadata is not permission to read arbitrary storage.
+and registration shape must still validate. An unmarked root pointer load stays
+live; pointee field-offset metadata does not authorize replacing the root. An
+explicitly marked pointer-slot load can itself fold, including to null, without
+reading the pointee. Pointer results use actual dimension facts, not a free-dim
+representative index. Integers through 128 bits and native integral pointers
+are now supported alongside float/double. Unregistered roots and unsupported or
+unauthorized fields remain live; missing metadata does not authorize a read.
 
 The first-element root case may use the existing registered readable-prefix
 contract when no extent is available. This is not permission for an indirect
@@ -90,10 +96,17 @@ Useful reasons include:
 | `witness-endian-mismatch` | Host pointer bytes cannot be interpreted using this target's endianness. |
 | `outside-preserved-closure` | This helper is not in the proven closed call region. |
 | `phi-values-differ` | Reachable incoming witnesses do not produce one common constant. |
-| `module-exceeds-function-budget` | Module-wide inference stopped before load evaluation. |
+| `unsupported-integer-width` | This materializer supports integers through 128 bits. |
+| `unsupported-pointer-layout` | Pointer size/address space/integrality is not supported by the runtime reader. |
+| `unsupported-vector-type` / `unsupported-scalar-type` | The value needs a different materializer; this is not a runtime enable switch. |
+| `pointer-root-value-not-authorized` | Pointee field metadata alone cannot freeze the pointer slot. |
 
-`init` reports whole-module inference failures separately, including invalid
-context, entry contracts and call/argument budgets. These limits are unchanged.
+`init` reports invalid contexts and missing/non-closed entry contracts separately.
+The previous whole-module function/call/argument vetoes have been removed.
+Helper inference is bounded locally: an exhausted helper keeps unproved facts
+dynamic without discarding established entry or sibling facts. Foreign callers
+and recursive cycles cannot supply an all-caller proof. Old logs containing
+`module-exceeds-function-budget` describe the prior policy, not an SDK limit.
 Use the existing final period-constant audit to measure actual pipeline removal.
 
 ## Hashes and Lifecycle

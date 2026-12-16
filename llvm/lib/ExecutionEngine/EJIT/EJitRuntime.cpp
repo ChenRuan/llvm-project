@@ -1311,6 +1311,30 @@ void ejit_print_dumped(const char *name) {
 #endif
 }
 
+void ejit_dump_func_ir(const char *name) {
+#ifdef EJIT_DUMP_SUPPORT
+  setDumpFuncFilter(name ? name : "", DumpFormat::IR);
+#endif
+}
+
+void ejit_dump_func_asm(const char *name) {
+#ifdef EJIT_DUMP_SUPPORT
+  setDumpFuncFilter(name ? name : "", DumpFormat::Assembly);
+#endif
+}
+
+void dump_all_ir(void) {
+#ifdef EJIT_DUMP_SUPPORT
+  (void)printDumped(nullptr, DumpFormat::IR);
+#endif
+}
+
+void dump_all_asm(void) {
+#ifdef EJIT_DUMP_SUPPORT
+  (void)printDumped(nullptr, DumpFormat::Assembly);
+#endif
+}
+
 void ejit_print_dumped_module(const char *name) {
 #ifdef EJIT_DUMP_SUPPORT
   EJIT_DIAG_RAW("print_dumped_module name=%s",

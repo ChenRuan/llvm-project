@@ -18,12 +18,17 @@ struct PreservedPointerWitness {
   uintptr_t address = 0;
   const DenseMap<const Value *, const Value *> *pointerInputs = nullptr;
   const char **rejection = nullptr;
+  const Function *entry = nullptr;
+  const GlobalVariable *legacyPointerRoot = nullptr;
 };
 
 inline constexpr unsigned kMaxPhiWitnesses = 16;
 inline constexpr unsigned kMaxPhiWitnessNodes = 64;
 
 Function *getDirectCallee(CallBase &CB);
+
+const Value *getSelectedWitnessInput(const Value *V,
+                                    const EJitFreeDimAssumptions &Assumed);
 
 std::optional<APInt>
 evalWithAssumed(const Value *V, const EJitFreeDimAssumptions &Assumed,
@@ -81,7 +86,8 @@ bool collectPhiWitnesses(
     const Value *V, SmallPtrSetImpl<const Value *> &Active,
     SmallPtrSetImpl<const Value *> &Visited,
     SmallVectorImpl<const PHINode *> &Phis, unsigned &Witnesses,
-    unsigned Depth = 0);
+    unsigned Depth = 0, bool AllowPointerPhis = false,
+    SmallVectorImpl<const SelectInst *> *Selects = nullptr);
 
 Constant *
 tryReplacePeriodPointerBase(LoadInst *LI, const GVPeriodMap &gvMap,
