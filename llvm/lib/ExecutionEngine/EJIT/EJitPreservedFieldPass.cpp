@@ -858,11 +858,23 @@ Constant *EJitPreservedFieldPass::tryReplacePreservedLoadImpl(
           Registered->arraySize != Info.arraySize)
         return Reject("registration-shape-mismatch");
       TypeSize Stride = DL.getTypeAllocSize(AT->getElementType());
-      if (Stride.isScalable() ||
-          !detail::fitsPreservedElement(Offset, Bytes, Stride.getFixedValue(),
-                                        Info.arraySize, *Instance))
+      if (Stride.isScalable())
         return Reject("untracked-element-or-out-of-bounds");
       Base = static_cast<const uint8_t *>(Registered->baseAddr);
+      if (!detail::fitsPreservedElement(Offset, Bytes, Stride.getFixedValue(),
+                                        Info.arraySize, *Instance)) {
+        PreservedPointerWitness Witness{preservedArgs_.values,
+                                        preservedDimensions_};
+        Witness.root = GV;
+        Witness.address = reinterpret_cast<uintptr_t>(Base);
+        Witness.pointerInputs = &preservedPointerInputs_;
+        Witness.entry = Entry;
+        if (!matchesFlattenedPreservedArrayRow(
+                LI->getPointerOperand(), Info.periodName, Offset,
+                Stride.getFixedValue(), Extent.getFixedValue(), Bytes, DL,
+                *AddressFacts, Witness))
+          return Reject("untracked-element-or-out-of-bounds");
+      }
     } else {
       if (*Instance != 0)
         return Reject("untracked-static-instance");

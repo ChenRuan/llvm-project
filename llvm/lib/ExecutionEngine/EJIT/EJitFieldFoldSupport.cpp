@@ -1446,29 +1446,15 @@ preservedAffineIndex(const Value *V, const Argument *Dimension,
   return R;
 }
 
-static bool
-matchesFlattenedPreservedRow(const AbsoluteGEPChain &Chain, StringRef Period,
-                             uintptr_t Base, uintptr_t Target, uint64_t Stride,
-                             uint64_t AccessSize, const DataLayout &DL,
-                             const EJitFreeDimAssumptions &Assumed,
-                             const PreservedPointerWitness *Witness) {
-  if (!Witness || !Witness->entry || !Base || !Stride || Target < Base ||
-      Chain.RootAddress.getZExtValue() != Base)
+static bool matchesFlattenedRow(
+    ArrayRef<const GEPOperator *> LeafToRoot, const Argument *Dim,
+    uint64_t Instance, uint64_t Relative, uint64_t Stride, uint64_t AccessSize,
+    const DataLayout &DL, const EJitFreeDimAssumptions &Assumed,
+    const EJitFreeDimAssumptions &Invariant, std::optional<uint64_t> ArrayBytes) {
+  if (!Stride || AccessSize > Stride - Relative % Stride)
     return false;
-  auto ArgIndex = getMatchingBoundEntryDimensionArg(*Witness->entry, Period);
-  if (!ArgIndex)
-    return false;
-  const Argument *Dim = Witness->entry->getArg(*ArgIndex);
-  auto Fact = Witness->dimensions.find(Dim);
-  if (Fact == Witness->dimensions.end())
-    return false;
-  EJitFreeDimAssumptions Invariant;
-  Invariant.values = Witness->dimensions;
-  Invariant.phiInputs = Assumed.phiInputs;
-  Invariant.selectInputs = Assumed.selectInputs;
-  Invariant.values.erase(Dim);
   APInt Scale(64, 0), Offset(64, 0), RowSpan(64, 0), MaxOffset(64, 0);
-  for (const GEPOperator *GEP : Chain.LeafToRoot) {
+  for (const GEPOperator *GEP : LeafToRoot) {
     SmallMapVector<Value *, APInt, 4> Variables;
     APInt Constant(64, 0);
     if (!GEP->collectOffset(DL, 64, Variables, Constant) ||
@@ -1485,11 +1471,11 @@ matchesFlattenedPreservedRow(const AbsoluteGEPChain &Chain, StringRef Period,
       if (Coefficient.isNegative())
         return false;
       auto Affine =
-          preservedAffineIndex(Index, Dim, Assumed, Invariant, Fact->second);
+          preservedAffineIndex(Index, Dim, Assumed, Invariant, Instance);
       if (!Affine)
         return false;
       APInt MaxIndex =
-          APInt(64, Affine->Scale).umul_ov(APInt(64, Fact->second), Overflow);
+          APInt(64, Affine->Scale).umul_ov(APInt(64, Instance), Overflow);
       if (Overflow)
         return false;
       MaxIndex = MaxIndex.uadd_ov(APInt(64, Affine->MaxOffset), Overflow);
@@ -1530,16 +1516,72 @@ matchesFlattenedPreservedRow(const AbsoluteGEPChain &Chain, StringRef Period,
   }
   // A matching bounded inner index is required: cell*2 alone must not invent
   // a two-element row and bypass the existing cross-member lifecycle check.
-  if (Scale.isZero() || RowSpan != Scale || Scale.urem(Stride) != 0 ||
-      MaxOffset.uge(Scale) ||
-      AccessSize > Scale.getZExtValue() - MaxOffset.getZExtValue())
+  if (RowSpan.isZero() || RowSpan.urem(Stride) != 0)
+    return false;
+  // A direct array has a known extent. The entire row must fit, not just
+  // its slot-zero witness (e.g. row 4 of 7 elements in an array of 30).
+  const uint64_t Span = RowSpan.getZExtValue();
+  if (ArrayBytes && Instance >= *ArrayBytes / Span)
+    return false;
+  if (!Dim) {
+    // Ordinary specialization already substituted the dimension. Require the
+    // zero witness and the maximum column to name this row's two endpoints.
+    if (!ArrayBytes || !Scale.isZero() || Offset.getZExtValue() != Relative)
+      return false;
+    const uint64_t Start = Instance * Span;
+    return Relative >= Start && Relative - Start < Stride &&
+           MaxOffset.getZExtValue() == Start + (Span - Stride) + Relative % Stride;
+  }
+  if (RowSpan != Scale || MaxOffset.uge(Scale) ||
+      AccessSize > Span - MaxOffset.getZExtValue())
     return false;
   bool Overflow = false;
-  APInt Expected = Scale.umul_ov(APInt(64, Fact->second), Overflow);
+  APInt Expected = Scale.umul_ov(APInt(64, Instance), Overflow);
   if (Overflow)
     return false;
   Expected = Expected.uadd_ov(Offset, Overflow);
-  return !Overflow && Expected.getZExtValue() == Target - Base;
+  return !Overflow && Expected.getZExtValue() == Relative;
+}
+
+static bool
+matchesFlattenedPreservedRow(const AbsoluteGEPChain &Chain, StringRef Period,
+                             uintptr_t Base, uintptr_t Target, uint64_t Stride,
+                             uint64_t AccessSize, const DataLayout &DL,
+                             const EJitFreeDimAssumptions &Assumed,
+                             const PreservedPointerWitness *Witness,
+                             std::optional<uint64_t> ArrayBytes = std::nullopt) {
+  if (!Witness || !Witness->entry || !Base || Target < Base ||
+      Chain.RootAddress.getZExtValue() != Base)
+    return false;
+  auto ArgIndex = getMatchingBoundEntryDimensionArg(*Witness->entry, Period);
+  if (!ArgIndex)
+    return false;
+  const Argument *Dim = Witness->entry->getArg(*ArgIndex);
+  auto Fact = Witness->dimensions.find(Dim);
+  if (Fact == Witness->dimensions.end())
+    return false;
+  EJitFreeDimAssumptions Invariant;
+  Invariant.values = Witness->dimensions;
+  Invariant.phiInputs = Assumed.phiInputs;
+  Invariant.selectInputs = Assumed.selectInputs;
+  Invariant.values.erase(Dim);
+  return matchesFlattenedRow(Chain.LeafToRoot, Dim, Fact->second, Target - Base,
+                             Stride, AccessSize, DL, Assumed, Invariant,
+                             ArrayBytes);
+}
+
+bool matchesFlattenedPreservedArrayRow(
+    const Value *Ptr, StringRef Period, uint64_t Offset, uint64_t Stride,
+    uint64_t Extent, uint64_t Bytes, const DataLayout &DL,
+    const EJitFreeDimAssumptions &Assumed, const PreservedPointerWitness &Witness) {
+  const uintptr_t Base = Witness.address;
+  if (!Base || Extent > UINTPTR_MAX - Base || Offset >= Extent)
+    return false;
+  auto Chain = collectAbsoluteGEPChain(Ptr, DL, Assumed, &Witness);
+  return Chain && matchesFlattenedPreservedRow(
+                      *Chain, Period, Base, Base + Offset, Stride, Bytes, DL,
+                      Assumed, &Witness, Extent) &&
+         absoluteGEPChainFitsObject(Ptr, DL, Assumed, Base, Extent, &Witness);
 }
 
 // Retain a fixed outer-element selector, not just a nonzero result obtained
@@ -2102,13 +2144,19 @@ static Constant *tryReplaceLocalWitnessGEP(
   uint64_t Relative = 0;
   if (Target % LI->getAlign().value() ||
       Target % DL.getABITypeAlign(LI->getType()).value() ||
-      !absoluteRangeContains(SelectedBase, SelectedSize, Target,
-                             Size.getFixedValue(), Relative) ||
       !absoluteRangeContains(Base, Object->size, Target, Size.getFixedValue(),
                              Relative) ||
       !absoluteFieldAuthorized(GV, Info, Fields, Relative, Size.getFixedValue(),
                                DL))
     return Fail("invalid-witness-field-range-or-alignment");
+  uint64_t WithinElement = 0;
+  if (!absoluteRangeContains(SelectedBase, SelectedSize, Target,
+                             Size.getFixedValue(), WithinElement) &&
+      !(Info.isArray && KnownCell &&
+        matchesFlattenedRow(Chain, nullptr, *KnownCell, Relative, SelectedSize,
+                            Size.getFixedValue(), DL, Assumed,
+                            EJitFreeDimAssumptions(), Object->size)))
+    return Fail("untracked-cell-identity");
   return createConstantFromMemory(reinterpret_cast<const void *>(Target),
                                   LI->getType(), DL);
 }

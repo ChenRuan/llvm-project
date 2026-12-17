@@ -30,7 +30,7 @@ enum Kind {
   PointerArray, HelperInteger, HelperPointer, DimPhi, DimSelect,
   SlotLocal, SlotPhi, SlotPhiDifferent, Flattened, Unmarked,
   Volatile, NestedUnmarked, AbsoluteStatic, RowPointer, HelperInline, Atomic,
-  StaticSymbol
+  StaticSymbol, FlatArray
 };
 static const char *Names[] = {
   "array-control", "pointer-control", "absolute-array", "integer-pointer",
@@ -39,7 +39,7 @@ static const char *Names[] = {
   "slot-phi-different", "flattened-cell-slot", "unmarked-control",
   "volatile-control", "nested-unmarked", "absolute-static",
   "row-pointer-control", "helper-inline-control", "atomic-control",
-  "static-symbol-control"
+  "static-symbol-control", "flattened-direct-array"
 };
 
 struct Fixture {
@@ -63,8 +63,9 @@ struct Fixture {
   bool nested() const { return K == NestedPointer || K == NestedUnmarked; }
   bool slots() const {
     return K == SlotLocal || K == SlotPhi || K == SlotPhiDifferent || K == Flattened ||
-           K == RowPointer;
+           K == RowPointer || K == FlatArray;
   }
+  unsigned arraySize() const { return pointer() ? 0 : K == FlatArray ? 30 : 6; }
   bool pointer() const {
     return K == Pointer || K == IntegerPointer || nested() || K == Flattened ||
            K == RowPointer;
@@ -82,7 +83,8 @@ struct Fixture {
     raw_string_ostream O(Text);
     O << "%R = type { [5 x i32] }\n@seen = external global i8\n"
          "@seen_slot = external global i16\n@cfg = external global ";
-    O << (pointer() ? "ptr" : K == PointerArray ? "[6 x ptr]"
+    O << (pointer() ? "ptr" : K == FlatArray ? "[30 x i32]"
+                            : K == PointerArray ? "[6 x ptr]"
                             : slots() ? "[6 x %R]" : "[6 x i32]");
     O << ", !ejit.metadata !0\n"
          "declare void @touch_a()\ndeclare void @touch_b()\n"
@@ -143,10 +145,13 @@ struct Fixture {
                " call void @touch_a()\n br label %join\nno:\n"
                " call void @touch_b()\n br label %join\njoin:\n"
                " %chosen = phi i64 [%si, %yes], [1, %no]\n";
-        if (K == Flattened)
-          O << " %scaled = mul i64 %ci, 5\n %index = add i64 %scaled, %si\n"
-               " %field = getelementptr i32, ptr %root, i64 %index\n";
-        else if (K == RowPointer)
+        if (K == Flattened || K == FlatArray) {
+          O << " %scaled = mul i64 %ci, 5\n %index = add i64 %scaled, %si\n";
+          if (K == FlatArray)
+            O << " %field = getelementptr inbounds [30 x i32], ptr @cfg, i64 0, i64 %index\n";
+          else
+            O << " %field = getelementptr i32, ptr %root, i64 %index\n";
+        } else if (K == RowPointer)
           O << " %field = getelementptr %R, ptr %root, i64 %ci, i32 0, i64 %si\n";
         else
           O << " %field = getelementptr [6 x %R], ptr @cfg, i64 0, i64 %ci, i32 0, i64 "
@@ -172,6 +177,8 @@ struct Fixture {
     if (K != Unmarked && K != NestedUnmarked) {
       if (pointer())
         O << ", !2";
+      else if (K == FlatArray)
+        O << ", !20";
       else
         for (unsigned S = 0; S != (slots() ? 5u : (K == AbsoluteStatic || K == StaticSymbol) ? 6u : 1u); ++S)
           O << ", !" << 20 + S;
@@ -180,7 +187,7 @@ struct Fixture {
     if (K == AbsoluteStatic || K == StaticSymbol)
       O << "!\"ejit_group\", !\"static\"";
     else
-      O << "!\"ejit_group_indexed\", !\"cell\", i32 " << (pointer() ? 0 : 6);
+      O << "!\"ejit_group_indexed\", !\"cell\", i32 " << arraySize();
     O << "}\n!2 = !{!\"ejit_pointer_layout\", i64 " << (nested() ? 8 : K == RowPointer ? 20 : 4)
       << ", !40";
     if (K == RowPointer) O << ", !41, !42, !43, !44";
@@ -299,7 +306,7 @@ static void checkScenario(Kind K, unsigned Cell, bool Preserve,
   if (K == AbsoluteStatic || K == StaticSymbol)
     R.registerStaticVar("cfg", F.Values.data());
   else
-    R.registerArray(Period.str(), "cfg", F.binding(), F.pointer() ? 0 : 6);
+    R.registerArray(Period.str(), "cfg", F.binding(), F.arraySize());
   if (F.pointer() && !F.nested() && Bounded)
     ASSERT_TRUE(R.registerPointerPeriodBounds("cfg", F.Root,
                                               K == Flattened && FlatWidth == 10
@@ -395,6 +402,16 @@ TEST(EJitPreservedAddress,
             for (StringRef Period : {StringRef("cell"), StringRef("trp")})
               checkScenario(Flattened, Cell, Preserve, Level, false, Width,
                             Bounded, Period);
+}
+
+TEST(EJitPreservedAddress, DirectFlattenedArrayMatchesOrdinary) {
+  for (auto Level : {ejit::OptimizationLevel::L2, ejit::OptimizationLevel::L3})
+    for (unsigned Cell : {0u, 2u, 5u})
+      for (bool Preserve : {false, true})
+        for (bool BigEndian : {false, true})
+          for (StringRef Period : {StringRef("cell"), StringRef("trp")})
+            checkScenario(FlatArray, Cell, Preserve, Level, BigEndian, 5, true,
+                          Period);
 }
 
 TEST(EJitPreservedAddress, FlattenedByteArithmeticMatchesElementAddressing) {
@@ -510,7 +527,8 @@ TEST(EJitPreservedAddress, StableRootRefreshDoesNotFreezeLiveCellAddress) {
 
 static void checkRejection(
     Kind K, unsigned Cell,
-    function_ref<void(Module &, Fixture &, PeriodArrayRegistry &)> Change) {
+    function_ref<void(Module &, Fixture &, PeriodArrayRegistry &)> Change,
+    bool Preserve = true) {
   for (auto Level : {ejit::OptimizationLevel::L2, ejit::OptimizationLevel::L3}) {
     Fixture F(K);
     LLVMContext C;
@@ -520,7 +538,7 @@ static void checkRejection(
     M->setDataLayout("e-p:64:64-i64:64-n8:16:32:64-S128");
     M->setTargetTriple(Triple("aarch64-unknown-linux-gnu"));
     PeriodArrayRegistry R;
-    R.registerArray("cell", "cfg", F.binding(), F.pointer() ? 0 : 6);
+    R.registerArray("cell", "cfg", F.binding(), F.arraySize());
     if (F.nested() || K == PointerArray)
       ASSERT_TRUE(R.registerPointerPeriodBounds("leaf", F.Values.data(), sizeof(F.Values)));
     Change(*M, F, R);
@@ -529,7 +547,7 @@ static void checkRejection(
     Spec.fnName = "probe";
     Spec.dimensions.push_back({"cell", static_cast<uint8_t>(Cell)});
     Spec.optLevel = Level;
-    EJitOptimizer Opt(R, true);
+    EJitOptimizer Opt(R, Preserve);
     Opt.runPipeline(*M, Spec);
     ASSERT_FALSE(verifyModule(*M, &errs()));
     EXPECT_GE(countFieldLoads(*M), 1u);
@@ -836,6 +854,33 @@ TEST(EJitPreservedAddress, RejectsInferredCrossCellStride) {
     auto *GEP = cast<GetElementPtrInst>(named(M, "field"));
     IRBuilder<> B(GEP);
     GEP->setOperand(1, B.CreateMul(GEP->getOperand(1), B.getInt64(2)));
+  });
+}
+
+TEST(EJitPreservedAddress, DirectFlattenedArrayRequiresCompleteMatchingRow) {
+  auto Reject = [](unsigned Cell, auto Change) {
+    for (bool Preserve : {false, true})
+      checkRejection(FlatArray, Cell, Change, Preserve);
+  };
+  // The slot-zero witness fits at 28, but the rest of row [28, 35) does not.
+  Reject(4, [](Module &M, Fixture &, PeriodArrayRegistry &) {
+    for (StringRef Name : {"scaled", "mod"}) {
+      auto *I = named(M, Name);
+      I->setOperand(1, ConstantInt::get(I->getType(), 7));
+    }
+  });
+  Reject(2, [](Module &M, Fixture &, PeriodArrayRegistry &) {
+    auto *Mod = named(M, "mod");
+    Mod->setOperand(1, ConstantInt::get(Mod->getType(), 6));
+  });
+  Reject(2, [](Module &M, Fixture &, PeriodArrayRegistry &) {
+    auto *Mod = named(M, "mod");
+    Mod->setOperand(0, named(M, "raw")); // No free-dim witness.
+  });
+  Reject(2, [](Module &M, Fixture &, PeriodArrayRegistry &) {
+    auto *GEP = cast<GetElementPtrInst>(named(M, "field"));
+    IRBuilder<> B(GEP);
+    GEP->setOperand(2, B.CreateAdd(GEP->getOperand(2), B.getInt64(5)));
   });
 }
 

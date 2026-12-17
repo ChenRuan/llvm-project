@@ -22,6 +22,11 @@ struct PreservedPointerWitness {
   const GlobalVariable *legacyPointerRoot = nullptr;
 };
 
+bool matchesFlattenedPreservedArrayRow(
+    const Value *Ptr, StringRef Period, uint64_t Offset, uint64_t Stride,
+    uint64_t Extent, uint64_t Bytes, const DataLayout &DL,
+    const EJitFreeDimAssumptions &Assumed, const PreservedPointerWitness &Witness);
+
 inline constexpr unsigned kMaxPhiWitnesses = 16;
 inline constexpr unsigned kMaxPhiWitnessNodes = 64;
 
