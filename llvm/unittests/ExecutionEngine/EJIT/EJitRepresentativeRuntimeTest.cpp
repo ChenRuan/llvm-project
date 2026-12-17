@@ -3712,6 +3712,9 @@ void checkSelectiveRuntime(bool Sharing, bool Preserved) {
     EXPECT_FALSE(Owner.representativeSharingActive());
     EXPECT_EQ(Owner.pipelineStats().candidate, 0u);
   }
+  EJitCoreId::setCurrentForTest(6);
+  OP->ownerShutdown();
+  EXPECT_FALSE(Owner.hasTier1StateForTest());
 }
 
 TEST(EJitSelectiveRuntime, MixedRepresentativeAndTraditional64CellTrp) {
@@ -3766,6 +3769,18 @@ TEST(EJitSelectiveRuntime, OptimizerChoiceIsPerRequestAndPreservedIRIsDistinct) 
   EXPECT_NE(IR[0], IR[1]);
   EXPECT_NE(IR[1].find("ret i32 8"), std::string::npos);
   (*Engine)->setActiveContext(nullptr);
+
+  // A compile-time preserved default must not override either ordinary route.
+  C.preserveDimensions = false;
+  EJitRuntimeState OrdinaryState;
+  auto Ordinary = EJitOrcEngine::Create(C, OrdinaryState.getRegistry(), OrdinaryState);
+  ASSERT_TRUE(bool(Ordinary)) << toString(Ordinary.takeError());
+  Spec.traditionalVersion = false;
+  (*Ordinary)->setActiveContext(&Spec);
+  auto Prepared = (*Ordinary)->prepareFinalCode(BC, 4, Spec.fnName, Scope);
+  ASSERT_TRUE(bool(Prepared)) << toString(Prepared.takeError());
+  EXPECT_EQ((*Prepared)->identity().canonicalIR(), IR[1]);
+  (*Ordinary)->setActiveContext(nullptr);
 }
 
 TEST(EJitSelectiveRuntime, ContradictoryPoliciesRejectPeerAttach) {

@@ -1603,28 +1603,29 @@ EJitGroupHandle EJitCompileDriver::repGroupFor(uint32_t funcIndex,
   return G;
 }
 
-bool EJitCompileDriver::bindRepresentativeTier1(
-    const EJitCompileRequest *Request, uint64_t CacheKey,
-    const EJitRepresentativeSession **OutSession) {
-  if (OutSession)
-    *OutSession = nullptr;
+EJitGroupHandle EJitCompileDriver::bindRepresentativeTier1(
+    const EJitCompileRequest *Request) {
   if (!repGroups_ || !Request || Request->attemptToken == 0)
-    return false;
+    return {};
   const uint32_t FuncIdx = stripReqTier(Request->funcIndex);
   if (!representativeEntryEnabled(FuncIdx))
-    return false;
+    return {};
   const uint64_t GroupKey =
       candidateGroupKey(FuncIdx, Request->dims, Request->numDims);
-  const EJitGroupHandle G =
-      repGroupFor(FuncIdx, Request->dims, Request->numDims);
-  if (!G.valid())
-    return false;
+  if (GroupKey == 0 || GroupKey == UINT64_MAX)
+    return {};
   lockRepGroups();
+  auto It = repGroupHandles_.find(GroupKey);
+  if (It == repGroupHandles_.end() || !It->second.valid()) {
+    unlockRepGroups();
+    return {};
+  }
+  const EJitGroupHandle G = It->second;
   const EJitRepresentativeSession *Live =
       repGroups_->currentRepresentative(G);
   if (!Live) {
     unlockRepGroups();
-    return false;
+    return {};
   }
   // The Tier-1 request must be the representative member's own cell: compare
   // the full dispatch identity (funcIdx + every dim instance), so a different
@@ -1633,7 +1634,7 @@ bool EJitCompileDriver::bindRepresentativeTier1(
       requestLogicalKey(FuncIdx, Request->dims, Request->numDims);
   if (Live->logicalKey != LogicalKey) {
     unlockRepGroups();
-    return false;
+    return {};
   }
   RepTier1Binding *Binding = nullptr;
   for (RepTier1Binding &B : repTier1Bindings_)
@@ -1654,7 +1655,7 @@ bool EJitCompileDriver::bindRepresentativeTier1(
     // competing sampling session; the group owns exactly one, so the older
     // binding is kept and this request is refused a shared profile.
     unlockRepGroups();
-    return false;
+    return {};
   }
   Binding->requestAttemptToken = Request->attemptToken;
   Binding->requestGeneration = Request->generation;
@@ -1662,8 +1663,6 @@ bool EJitCompileDriver::bindRepresentativeTier1(
   Binding->logicalKey = LogicalKey;
   Binding->candidateGroupKey = GroupKey;
   Binding->lastProgressAt = ejit_taskpool_trace_now();
-  if (OutSession)
-    *OutSession = &Binding->session;
   EJIT_DIAG("representative group %llu gen %llu: Tier-1 request attempt %llu "
             "bound to sampling session %llu",
             static_cast<unsigned long long>(G.groupId),
@@ -1671,7 +1670,7 @@ bool EJitCompileDriver::bindRepresentativeTier1(
             static_cast<unsigned long long>(Request->attemptToken),
             static_cast<unsigned long long>(Binding->session.samplingSessionId));
   unlockRepGroups();
-  return true;
+  return G;
 }
 
 bool EJitCompileDriver::dispatchObserverThunk(
@@ -2175,9 +2174,16 @@ void EJitCompileDriver::releaseJitEngine() {
   }
   pendingVpSamples_.clear();
   tier1Vp_.clear();
+#endif
+  // These maps also exist without value profiling. Nothing from a previous
+  // engine may supply counter addresses or a frozen profile after re-election.
   tier1Counters_.clear();
   tier1ProfileIdentities_.clear();
   frozenProfileBundles_.clear();
+#if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
+  tier1PeriodConst_.clear();
+  pendingTier1PeriodConstKey_ = 0;
+  hasPendingTier1PeriodConstKey_ = false;
 #endif
   if (!jitEngine_)
     return;
@@ -2575,6 +2581,7 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
       }
 #endif
       Tier1ProfileIdentity &Identity = tier1ProfileIdentities_[cacheKey];
+      Identity = {};
       // Production join (experimental sharing contract, ABI v21): capture the
       // exact Tier-1 attempt/generation that the Tier-2 bundle is later
       // validated against. Kept in one helper so the observed-dispatch
@@ -2613,19 +2620,13 @@ void *EJitCompileDriver::compileCold(uint64_t cacheKey, uint32_t tier,
       // representative session only if it is the representative member's own
       // cell; bind the pool's attempt identity to the group session here, so
       // the later Tier-2 request can be proven to belong to it.
-      {
-        const EJitRepresentativeSession *RepSession = nullptr;
-        if (bindRepresentativeTier1(request, cacheKey, &RepSession) &&
-            RepSession) {
-          if (!sharedPool_.markRequestAttemptRepresentativeT1(*request))
-            return nullptr;
-          Identity.representativeAttemptToken = request->attemptToken;
-          Identity.generation = request->generation;
-          Identity.groupId = repGroupFor(stripReqTier(request->funcIndex),
-                                         request->dims, request->numDims)
-                                 .groupId;
-          Identity.groupGeneration = RepSession->generation;
-        }
+      if (const auto Group = bindRepresentativeTier1(request); Group.valid()) {
+        if (!sharedPool_.markRequestAttemptRepresentativeT1(*request))
+          return nullptr;
+        Identity.representativeAttemptToken = request->attemptToken;
+        Identity.generation = request->generation;
+        Identity.groupId = Group.groupId;
+        Identity.groupGeneration = Group.generation;
       }
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
       ctx.profileAuditOnly = !config_.enablePgo;

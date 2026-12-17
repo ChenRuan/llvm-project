@@ -302,8 +302,8 @@ struct EJitOrcEngine::Impl {
     lastOptimizer = optimizer.get();
     if (Ctx.traditionalVersion && preservesDimensions) {
       if (!traditionalOptimizer)
-        traditionalOptimizer =
-            std::make_unique<EJitOptimizer>(*periodReg, optimizerTM.get());
+        traditionalOptimizer = std::make_unique<EJitOptimizer>(
+            *periodReg, /*PreserveDimensions=*/false, optimizerTM.get());
       lastOptimizer = traditionalOptimizer.get();
     }
     return *lastOptimizer;
@@ -1009,12 +1009,8 @@ EJitOrcEngine::Create(const Config &config, PeriodArrayRegistry &periodReg,
   // would make otherwise equivalent members different executable programs.
   engine->P->preservesDimensions =
       config.enableRepresentativeSharing || config.preserveDimensions;
-  if (engine->P->preservesDimensions)
-    engine->P->optimizer = std::make_unique<EJitOptimizer>(
-        periodReg, true, engine->P->optimizerTM.get());
-  else
-    engine->P->optimizer = std::make_unique<EJitOptimizer>(
-        periodReg, engine->P->optimizerTM.get());
+  engine->P->optimizer = std::make_unique<EJitOptimizer>(
+      periodReg, engine->P->preservesDimensions, engine->P->optimizerTM.get());
 
   engine->P->lastOptimizer = engine->P->optimizer.get();
 

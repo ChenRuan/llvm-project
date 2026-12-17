@@ -178,6 +178,17 @@ public:
   /// registration test prove both the legacy Open phase and taskpool Frozen
   /// rejection without relying on an ORC lookup side effect.
   size_t stagedUserSymbolCountForTest() const { return userSymbols_.size(); }
+
+  /// Inspect only after the owner worker has stopped.
+  bool hasTier1StateForTest() const {
+#if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE)
+    if (!tier1PeriodConst_.empty() || hasPendingTier1PeriodConstKey_ ||
+        pendingTier1PeriodConstKey_)
+      return true;
+#endif
+    return !tier1Counters_.empty() || !tier1ProfileIdentities_.empty() ||
+           !frozenProfileBundles_.empty();
+  }
 #endif
 
 private:
@@ -282,11 +293,9 @@ private:
   /// group owns the group/sampling session; this is the one production place
   /// where the two identities are joined, so a later Tier-2 request can be
   /// proven to belong to the exact sampling session that produced the bundle.
-  /// Returns false (with no bound session) for an unknown group or for a
-  /// Tier-1 request that is NOT the group's representative member.
-  bool bindRepresentativeTier1(const EJitCompileRequest *Request,
-                               uint64_t CacheKey,
-                               const EJitRepresentativeSession **OutSession);
+  /// Snapshot the bound group and generation under repGroupLock_. Return an
+  /// invalid handle if the request is not the group's representative.
+  EJitGroupHandle bindRepresentativeTier1(const EJitCompileRequest *Request);
   // Async compiler will be added in EJitAsyncCompiler phase
 
   /// Cold compile path (decode → verify active → load bitcode → JIT compile).
