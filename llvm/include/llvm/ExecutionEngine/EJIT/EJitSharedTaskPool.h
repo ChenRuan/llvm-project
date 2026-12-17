@@ -919,10 +919,13 @@ public:
       bool enable, uint32_t threshold,
       uint32_t maxConcurrentProfiles = EJIT_SRE_PGO_MAX_CONCURRENT_PROFILES,
       uint32_t sampleInterval = 1) {
-    if (state_ &&
+    // A new facade is bound before attach validates the owner's policy. Stage
+    // election inputs locally; only a live owner can change the shared knobs.
+    const bool LiveOwner =
+        isOwner_ && state_ &&
         state_->initState.loadAcquire() ==
-            static_cast<uint32_t>(EJitSharedInitState::Ready) &&
-        state_->requestAttemptsEnabled.loadAcquire() != 0)
+            static_cast<uint32_t>(EJitSharedInitState::Ready);
+    if (LiveOwner && state_->requestAttemptsEnabled.loadAcquire() != 0)
       return;
     maxConcurrentProfiles = std::max(
         1u, std::min(maxConcurrentProfiles, kEJitSharedMaxConcurrentProfiles));
@@ -931,8 +934,7 @@ public:
     sampleInterval = std::clamp(sampleInterval, 1u, MaxSampleInterval);
     pgoSampleInterval_.storeRelaxed(sampleInterval);
     pgoMaxConcurrentProfiles_.storeRelaxed(maxConcurrentProfiles);
-    if (!state_ || state_->initState.loadAcquire() !=
-                       static_cast<uint32_t>(EJitSharedInitState::Ready))
+    if (!LiveOwner)
       return;
 
     // Publish the threshold before enabling so a peer that acquires the

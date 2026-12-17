@@ -67,8 +67,8 @@ struct Config {
 #endif
 };
 
-/// The worker compiles for every attached peer. Preserve the original digest
-/// for ordinary mode; diagnostic collection does not affect compatibility.
+/// The worker compiles for every attached peer. Distinguish baseline,
+/// audit-only and online PGO; worker-local hash capture is not a policy.
 inline uint64_t sharedCompilePolicyFingerprint(uint64_t Functions,
                                                uint64_t Lifecycles,
                                                const Config &Cfg) {
@@ -76,7 +76,11 @@ inline uint64_t sharedCompilePolicyFingerprint(uint64_t Functions,
   constexpr uint64_t PreservedTag = 0x505245535F44494DULL; // "PRES_DIM"
   const auto Preserved =
       Cfg.preserveDimensions || Cfg.enableRepresentativeSharing;
-  return Legacy ^ (Preserved ? PreservedTag : 0) ^
+  constexpr uint64_t OnlinePgoTag = 0x50474F5F4F4E4C4EULL;
+  constexpr uint64_t AuditOnlyTag = 0x50474F5F41554454ULL;
+  const uint64_t Profile = Cfg.enablePgo ? OnlinePgoTag
+                                         : (Cfg.enableProfileAudit ? AuditOnlyTag : 0);
+  return Legacy ^ Profile ^ (Preserved ? PreservedTag : 0) ^
          (Cfg.enableRepresentativeSharing ? 0x5245505F53484152ULL : 0);
 }
 

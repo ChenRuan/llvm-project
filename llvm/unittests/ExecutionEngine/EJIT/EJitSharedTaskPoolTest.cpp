@@ -531,7 +531,9 @@ protected:
       return sharedCompilePolicyFingerprint(Functions, Lifecycles, Cfg);
     };
     const uint64_t Legacy = Functions * 0x9e3779b97f4a7c15ULL ^ Lifecycles;
-    EXPECT_EQ(Fingerprint(Config{}), Legacy);
+    Config Baseline;
+    Baseline.enableProfileAudit = false;
+    EXPECT_EQ(Fingerprint(Baseline), Legacy);
     EJitSharedTaskPool Owner, Peer;
     Owner.bind(state_.get());
     Owner.setCompiler(&mockCompile, nullptr);
@@ -3115,6 +3117,51 @@ TEST_F(SharedTaskPoolTest, PreservedOwnerRejectsOrdinaryPeer) {
 TEST_F(SharedTaskPoolTest, OrdinaryOwnerRejectsPreservedPeer) {
   checkCompilePolicyAttach(false, true,
                            EJitSharedTaskPool::InitResult::FingerprintMismatch);
+}
+
+TEST_F(SharedTaskPoolTest, PeerInitCannotChangeOwnerProfilePolicy) {
+  using Result = EJitSharedTaskPool::InitResult;
+  Config Baseline;
+  Baseline.enableProfileAudit = false;
+  Config Audit = Baseline, Online = Baseline;
+  Audit.enableProfileAudit = true;
+  Online.enablePgo = true;
+  const auto Fingerprint = [](const Config &C) {
+    return sharedCompilePolicyFingerprint(12, 34, C);
+  };
+  for (const Config *C : {&Baseline, &Audit, &Online}) {
+    EJitCoreId::setCurrentForTest(0);
+    EJitSharedTaskPool Owner;
+    Owner.bind(state_.get());
+    Owner.setCompiler(&mockCompile, nullptr);
+    Owner.setMode(EJitCompileMode::Async);
+    Owner.setRegistrationFingerprint(Fingerprint(*C));
+    const bool Sampling = C->enablePgo || C->enableProfileAudit;
+    Owner.setPgoEnabled(Sampling, 64, 2, 2);
+    ASSERT_EQ(Owner.init(), Result::BecameOwner);
+    const auto Epoch = state_->dispatchEpoch.loadAcquire();
+    const auto Drains = state_->icacheDrainSeq.loadAcquire();
+    const auto Interval = Owner.pgoSampleInterval();
+    const auto Limit = state_->pgoMaxActiveFunctions.loadAcquire();
+    for (const Config *P : {&Baseline, &Audit, &Online}) {
+      EJitCoreId::setCurrentForTest(1);
+      EJitSharedTaskPool Peer;
+      Peer.bind(state_.get());
+      Peer.setPgoEnabled(P->enablePgo || P->enableProfileAudit, 32, 1, 10);
+      Peer.setRegistrationFingerprint(Fingerprint(*P));
+      EXPECT_EQ(Peer.init(), P == C ? Result::AttachedReady
+                                    : Result::FingerprintMismatch);
+      Peer.ownerShutdown();
+      EXPECT_EQ(Owner.isPgoEnabled(), Sampling);
+      EXPECT_EQ(Owner.tier2Threshold(), Sampling ? 64u : 0u);
+      EXPECT_EQ(Owner.pgoSampleInterval(), Interval);
+      EXPECT_EQ(state_->pgoMaxActiveFunctions.loadAcquire(), Limit);
+      EXPECT_EQ(state_->dispatchEpoch.loadAcquire(), Epoch);
+      EXPECT_EQ(state_->icacheDrainSeq.loadAcquire(), Drains);
+    }
+    EJitCoreId::setCurrentForTest(0);
+    Owner.ownerShutdown();
+  }
 }
 
 // 三 — a peer whose registration fingerprint differs is cleanly rejected and

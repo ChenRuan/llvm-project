@@ -4752,18 +4752,15 @@ EJitSharedTaskPool::InitResult EJitSharedTaskPool::init() {
 }
 
 void EJitSharedTaskPool::ownerShutdown() {
+  // Also invoked by the destructor of a peer whose attach was rejected.
+  if (!state_ || !isOwner_)
+    return;
   // Disarm this core's L0: its entries hold code pointers about to become
   // invalid. Peers stay armed but cannot match after the epoch bump below.
   gEJitL0State = nullptr;
-  if (state_) {
-    state_->dispatchEpoch.fetchAdd(1);
-    // Empty every core's inline cache: its cells point at the generation being
-    // torn down and carry no epoch to invalidate against. The cells are shared,
-    // so zeroing them here retires them everywhere.
-    icacheDrainAll("owner-shutdown");
-  }
-  if (!state_ || !isOwner_)
-    return;
+  state_->dispatchEpoch.fetchAdd(1);
+  // Inline-cache cells have no epoch and must be cleared explicitly.
+  icacheDrainAll("owner-shutdown");
   EJIT_DIAG("shared taskpool owner shutdown begin");
   // Signal the worker loop to exit, then join it BEFORE returning state to
   // Uninitialized so no worker can touch owner-private state afterwards.
