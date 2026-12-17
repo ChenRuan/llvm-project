@@ -1987,14 +1987,42 @@ TEST(EJitAsan, InitAsanForcesEntryMode) {
   // The use gate, observable through the public surface: this variant's
   // runtime registers the pool's ASAN callbacks, so the synchronous dump is
   // served on the owner core. Plain ejit_init leaves the feature compiled-in
-  // but inert, and an already-initialized runtime ignores a later
-  // ejit_init_asan (the mode is fixed at the first init).
+  // but inert.
   ASSERT_EQ(ejit_init_asan(nullptr), EJIT_OK);
   EXPECT_EQ(ejit_asan_dump(), EJIT_OK);
   ejit_shutdown();
   ASSERT_EQ(ejit_init(nullptr), EJIT_OK);
   EXPECT_EQ(ejit_asan_dump(), EJIT_ERR_NOT_ACTIVE);
-  EXPECT_EQ(ejit_init_asan(nullptr), EJIT_OK);
-  EXPECT_EQ(ejit_asan_dump(), EJIT_ERR_NOT_ACTIVE);
+  ejit_shutdown();
+}
+
+TEST(EJitAsan, InitFamilyIsMutuallyExclusive) {
+  // The first successful init fixes the boot's mode; a later DIFFERENT entry
+  // point is a caller error, never a silent no-op. Otherwise e.g.
+  // ejit_init_pgo followed by ejit_init_asan would return OK while the
+  // requested ASAN diagnostics never appear (the PGO tier flow stays armed).
+  ASSERT_EQ(ejit_init_pgo(nullptr), EJIT_OK);
+  EXPECT_EQ(ejit_init_asan(nullptr), EJIT_ERR_INVALID_PARAM);
+  EXPECT_EQ(ejit_init(nullptr), EJIT_ERR_INVALID_PARAM);
+  EXPECT_EQ(ejit_init_pgo(nullptr), EJIT_OK); // same mode: still OK
+  ejit_shutdown();
+
+  ASSERT_EQ(ejit_init_asan(nullptr), EJIT_OK);
+  EXPECT_EQ(ejit_init_pgo(nullptr), EJIT_ERR_INVALID_PARAM);
+  EXPECT_EQ(ejit_init(nullptr), EJIT_ERR_INVALID_PARAM);
+  EXPECT_EQ(ejit_asan_dump(), EJIT_OK); // the ASAN mode survived intact
+  ejit_shutdown();
+}
+
+TEST(EJitAsan, AsanModeKeepsTieringUnarmed) {
+  // The zero-tiering invariant, observable through the public surface: the
+  // sample-interval entry arms nothing itself, it only succeeds when the
+  // pool's PGO tier flow was armed at init — which ASAN mode must never do.
+  ASSERT_EQ(ejit_init_asan(nullptr), EJIT_OK);
+  EXPECT_EQ(ejit_pgo_set_sample_interval(4), EJIT_ERR_NOT_ACTIVE);
+  ejit_shutdown();
+
+  ASSERT_EQ(ejit_init_pgo(nullptr), EJIT_OK); // control: PGO init arms it
+  EXPECT_EQ(ejit_pgo_set_sample_interval(4), EJIT_OK);
   ejit_shutdown();
 }

@@ -154,13 +154,22 @@ static ejit_status_t ejitInitImpl(const ejit_config_t *config, bool forcePgo,
                                   bool preserveDimensions = false,
                                   bool forceAsan = false) {
   if (gEJIT) {
-    if (gEJIT->preservesDimensions() !=
-            (preserveDimensions || forceRepresentative) ||
-        gEJIT->usesRepresentativeSharing() != forceRepresentative) {
-      EJIT_DIAG("init rejected: dimension preservation policy differs");
+    // The init family is mutually exclusive: the first successful init fixes
+    // the boot's mode (plain / PGO / representative / preserved / ASAN), and
+    // a later different entry point is a caller error, not a silent no-op —
+    // otherwise e.g. ejit_init_pgo followed by ejit_init_asan would report
+    // OK while the requested ASAN diagnostics never appear.
+    const bool SameMode =
+        gEJIT->usesPgo() == forcePgo &&
+        gEJIT->usesRepresentativeSharing() == forceRepresentative &&
+        gEJIT->preservesDimensions() ==
+            (preserveDimensions || forceRepresentative) &&
+        gEJIT->usesAsan() == forceAsan;
+    if (!SameMode) {
+      EJIT_DIAG("init rejected: mode differs from the first init");
       return EJIT_ERR_INVALID_PARAM;
     }
-    EJIT_DIAG("already initialized, returning OK");
+    EJIT_DIAG("already initialized with the same mode, returning OK");
     return EJIT_OK;
   }
 
