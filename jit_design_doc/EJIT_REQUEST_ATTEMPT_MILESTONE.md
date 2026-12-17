@@ -1,11 +1,9 @@
 # Request-attempt lifecycle milestone
 
-Status: experimental first runtime-integration milestone for PR230. The code is
-default-off and is not yet enabled by `EJitCompileDriver` or a public C API.
-Tests opt in through `EJitSharedTaskPool::setRequestAttemptsEnabled` before
-owner initialization. This milestone does not implement representative group
-selection, collector sessions, `ProfileBundle`, prepared-code reuse, or shared
-logical aliases.
+Status: the original PR230 milestone is integrated. The public
+`ejit_init_representative` entry opts into sharing. For that mode,
+`EJitCompileDriver` enables request attempts before shared-pool initialization.
+Ordinary PGO does not opt into representative sharing.
 
 ## Identity and capacity
 
@@ -19,7 +17,8 @@ claim and allow R2 for the same function in the same owner generation, while a
 delayed R1 queue item, compiler return, or publication callback can only clear
 R1's token. It cannot clear R2.
 
-ABI v20 also records the originating token in every published cache slot.
+Shared-pool ABI v33 retains the originating token in each published cache
+slot (introduced in v20).
 Tier-2 reacquires that exact slot and validates token, generation, dimensions,
 versions, admission ownership and the stored bound descriptors under one cold
 claim operation. A stale cell cannot borrow another cell's active attempt.
@@ -27,8 +26,9 @@ claim operation. A stale cell cannot borrow another cell's active attempt.
 Live records and completion history have independent fixed capacities. A
 finished attempt immediately leaves the live table and writes a bounded
 diagnostic tombstone. Retained history never consumes live admission. The live
-table defaults to 256 entries and history to 64; exhaustion falls back to AOT
-without an independent compile or retry loop.
+table defaults to 8,192 entries (`EJIT_SRE_REQUEST_ATTEMPT_CAPACITY`) and
+history to 64 (`EJIT_SRE_REQUEST_HISTORY_CAPACITY`). Exhaustion falls back
+to AOT rather than creating an independent compile.
 
 ## Three separately owned events
 
@@ -71,15 +71,15 @@ callback return, queue-full rollback, pending batch publication, lifecycle
 toggle, cancellation, and owner shutdown. Existing behavior remains selected
 when request attempts are disabled.
 
-The opt-in policy accepts only Async plus normal online PGO. Its shared mode and
-PGO controls are immutable after Ready. Unsupported combinations fail before a
-request record, dedup claim, PGO admission, or queue item is created.
+The opt-in policy accepts only Async plus normal online PGO. The sampling
+interval can change online; the profile mode cannot. Unsupported combinations
+fail before a request record, dedup claim, PGO admission, or queue item is
+created.
 
-## Remaining integration
+## Integration
 
-The product configuration and wrapper/runtime C ABI do not yet enable or expose
-the protocol. A later milestone must return tokens and completion status to the
-caller that owns borrowed-object lifetime, then connect representative groups,
-isolated sampling sessions, the complete immutable profile bundle, and prepared
-physical-code publication. Until that adapter exists, this is reviewable
-taskpool infrastructure rather than a deployable sharing feature.
+The worker connects group selection and representative sampling to a frozen
+profile bundle and prepared-code publication. A candidate match alone does
+not authorize a shared logical alias: final identities must compare equal.
+See [asynchronous sampling](EJIT_REPRESENTATIVE_ASYNC_SAMPLING.md) and
+[prepared-code reuse](EJIT_CODE_REUSE_BACKEND.md).

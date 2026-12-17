@@ -104,7 +104,10 @@ capture without blocking compilation, sampling or representative reuse.
 
 This branch uses shared-pool ABI 33. Rebuild/relink the EJIT package consistently
 on all participating cores and restart; do not mix different shared-pool ABIs.
-Clang, AOT wrappers, C initialization signatures and lipo roots are unchanged.
+The capacity change alone does not change Clang, AOT wrappers, initialization
+signatures or lipo roots. The integrated [selective policy](EJIT_SELECTIVE_MULTI_VERSION.md)
+does require the matching compiler and rebuilt objects to embed a new list.
+Keep the diagnostic lipo roots when packaging the runtime.
 
 ## Interpret physical and logical records
 

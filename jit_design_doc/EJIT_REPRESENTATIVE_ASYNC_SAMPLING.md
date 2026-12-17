@@ -158,9 +158,11 @@ is replaced by snapshot counters in `ejit_taskpool_print_stats`.
 
 Shared ABI v30 includes pressure counters. Cancellation snapshots use private
 dynamic storage rather than an array proportional to capacity on the task
-stack. Native AArch64 measured 208 bytes per attempt and 2,133,952 bytes for
-the complete shared state in the test configuration. The request-array growth
-is 1,650,688 bytes; it does not allocate more executable code pools.
+stack. In that v30 native AArch64 test configuration, each attempt measured
+208 bytes and the complete shared state measured 2,133,952 bytes. The full
+array was 8,192 x 208 = 1,703,936 bytes; the increase over 256 slots was
+(8,192 - 256) x 208 = 1,650,688 bytes. These are historical measurements,
+not ABI v33 sizes. This array does not allocate executable code pools.
 
 The pressure fixture uses the real peer queue, classifier hook and attempt
 lifecycle with mock compilation, not 7200 ORC compilations. It covers 7200

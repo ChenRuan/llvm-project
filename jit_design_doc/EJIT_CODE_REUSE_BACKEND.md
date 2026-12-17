@@ -20,11 +20,11 @@ identity/address, with no duplicate CodeGen, object linking or allocation.
 This boundary must not run IRTransform or another optimization pipeline after
 the identity decision.
 
-There are no changes to `ejit_init`, taskpool dispatch, PGO admission, wrapper
-generation, shared state layout, code-pool selection or sealing policy. No
-product runtime path instantiates the emitter yet. The stage1 experiment flag
-still controls only the preserved-dimension replacement strategy; it does not
-enable production code sharing.
+The initial backend milestone did not change dispatch or PGO admission.
+The integrated representative path now instantiates the emitter in
+`EJitCompileDriver` for prepared Tier-2 code. Select it with
+`ejit_init_representative`; neither ordinary PGO nor the experimental
+preserved-dimension build default enables physical sharing.
 
 ## Exact Identity
 

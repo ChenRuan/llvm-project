@@ -81,8 +81,9 @@ not an RSS or LLVM heap limit. Default 64 MiB; range 1 KiB through 1 GiB.
 In-progress capture reserves capacity before allocation; readers keep their
 reservation across reset until the last reader releases it. Insufficient
 capacity rejects capture, not compilation.
-Each compilation can retain at most 8 MiB / 16384 field records, and the version
-table has 16384 rows. Truncation is reported rather than evicting BASE silently.
+Each compilation can retain at most 8 MiB / 16,384 field records. The separate
+version table has 2,000 rows (`VersionHashCapacity` in `EJitVersionHashes.h`).
+Truncation is reported rather than evicting BASE silently.
 LLVMContext-owned metadata, temporary compiler structures and print-time copies
 add memory beyond the snapshot-data budget. Detaching private metadata does not
 necessarily release its allocation until the LLVM context is destroyed.
