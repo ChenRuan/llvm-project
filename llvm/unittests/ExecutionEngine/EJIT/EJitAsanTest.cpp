@@ -708,6 +708,87 @@ TEST(EJitAsan, MismatchHookDriftProtocolObservesAndFreezes) {
   EXPECT_EQ(R.driftChanges.loadRelaxed(), 2u);
 }
 
+TEST(EJitAsan, BudgetExhaustedCompileCountsItsDroppedFolds) {
+  // The exact-exhaustion case: the site table filled up before this
+  // compile. The watermark pre-check drops the whole capture BEFORE
+  // ejitAsanPublishSite can count it, so the emitter itself must count
+  // the wholesale drop — otherwise entry_sites_dropped stays 0 and the
+  // FULL marker never lights despite a fully un-instrumented function.
+  resetAsanBlob();
+  auto C = std::make_unique<LLVMContext>();
+  auto M = makeBoundFoldModule(*C);
+  ASSERT_TRUE(M);
+  uint64_t Object[1] = {uint64_t(kBoundExpected) << 32};
+  PeriodArrayRegistry Registry;
+  SpecializationContext Ctx;
+  Ctx.fnName = "probe";
+  Ctx.dimensions.push_back({"cell", 1});
+  Ctx.boundPointers.push_back({reinterpret_cast<const uint8_t *>(Object),
+                                /*size=*/8, /*argIndex=*/1, /*instance=*/1});
+  Ctx.asanMode = true;
+  EJitAsanCapture Capture;
+  Ctx.asanCapture = &Capture;
+
+  gEJitAsanState.siteCounter.storeRelaxed(EJIT_ASAN_MAX_SITES);
+  EJitOptimizer(Registry).runPipeline(*M, Ctx);
+  ASSERT_FALSE(verifyModule(*M, &errs()));
+
+  EXPECT_EQ(gEJitAsanState.slotsUsed.loadRelaxed(), 0u); // no slot parked
+  EXPECT_GT(gEJitAsanState.sitesDropped.loadRelaxed(), 0u);
+  EXPECT_EQ(gEJitAsanState.slotsDropped.loadRelaxed(), 0u);
+  // No stub was emitted: no gate call site exists.
+  EXPECT_EQ(countCallsTo(*M, "__ejit_asan_gate"), 0u);
+}
+
+TEST(EJitAsan, DumpNowRejectsAReentrantReport) {
+  // A second synchronous report while the first is still printing (the
+  // reentry happens at a yield point inside the first print) must fail
+  // without printing — and with the boolean now propagating through the
+  // pool callback, that failure reaches ejit_asan_dump as
+  // EJIT_ERR_NOT_ACTIVE instead of a false OK.
+  resetAsanBlob();
+  auto C = std::make_unique<LLVMContext>();
+  auto M = makeBoundFoldModule(*C);
+  ASSERT_TRUE(M);
+  uint64_t Object[1] = {uint64_t(kBoundExpected) << 32};
+  PeriodArrayRegistry Registry;
+  SpecializationContext Ctx;
+  Ctx.fnName = "probe";
+  Ctx.dimensions.push_back({"cell", 1});
+  Ctx.boundPointers.push_back({reinterpret_cast<const uint8_t *>(Object),
+                                /*size=*/8, /*argIndex=*/1, /*instance=*/1});
+  Ctx.asanMode = true;
+  EJitAsanCapture Capture;
+  Ctx.asanCapture = &Capture;
+  EJitOptimizer(Registry).runPipeline(*M, Ctx);
+
+  EJitCompileRequest Req{};
+  Req.funcIndex = 1;
+  Req.generation = 1;
+  Req.numDims = 1;
+  Req.dims[0] = {0, 1};
+  Req.versions[0] = 1;
+  EJitSharedTaskPool Pool;
+  EJitAsan Verifier;
+  Verifier.onCompiled(Req, 0, std::move(Capture));
+  static EJitAsan *ReentryTarget;
+  static const EJitSharedTaskPool *ReentryPool;
+  static bool InnerResult;
+  static unsigned Reentered;
+  ReentryTarget = &Verifier;
+  ReentryPool = &Pool;
+  InnerResult = true;
+  Reentered = 0;
+  EJitAsan::VerifyYieldFn ReenteringYield = [](void *, uint32_t) {
+    if (Reentered++)
+      return;
+    InnerResult = ReentryTarget->dumpNow(*ReentryPool);
+  };
+  EXPECT_TRUE(Verifier.dumpNow(Pool, ReenteringYield));
+  EXPECT_EQ(Reentered, 1u);
+  EXPECT_FALSE(InnerResult); // the nested report was rejected
+}
+
 TEST(EJitAsan, EmitsDriftObservationStubForBoundField) {
   for (bool Enabled : {false, true}) {
     SCOPED_TRACE(Enabled);
