@@ -593,10 +593,10 @@ EJitCompileDriver::EJitCompileDriver(const Config &config,
         *Fn = Driver->compileNow(Req, /*CollectAsan=*/true);
         return *Fn != nullptr;
       },
-      [](void *Ctx, bool Dump) {
+      [](void *Ctx, bool Dump) -> bool {
         auto *Driver = static_cast<EJitCompileDriver *>(Ctx);
         if (!Driver->asan_)
-          return;
+          return true;
         // Same platform primitive as the worker loop's per-round yield, so a
         // verifier slice feeds the watchdog exactly like the loop; report
         // rows pace themselves with the verifier's fixed yield delay.
@@ -605,9 +605,9 @@ EJitCompileDriver::EJitCompileDriver(const Config &config,
         // scan, Dump=false) or directly from ejit_asan_dump() (the
         // synchronous report, Dump=true, in the caller's context).
         if (Dump)
-          Driver->asan_->dumpNow(Driver->sharedPool_, Delay);
-        else
-          Driver->asan_->idle(Driver->sharedPool_, Delay);
+          return Driver->asan_->dumpNow(Driver->sharedPool_, Delay);
+        Driver->asan_->idle(Driver->sharedPool_, Delay);
+        return true;
       },
       this);
 #endif

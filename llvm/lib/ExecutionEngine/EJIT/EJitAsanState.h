@@ -24,6 +24,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ExecutionEngine/EJIT/EJitAtomic.h"
 #include "llvm/ExecutionEngine/EJIT/EJitSharedPlatform.h"
+#include <atomic>
 #include <cstdint>
 #include <type_traits>
 
@@ -74,6 +75,10 @@ static_assert(EJIT_ASAN_SCANS_PER_FUNCTION <= 0xFFFF,
 static_assert(EJIT_ASAN_WATCHDOG_CALLS >= 0,
               "watchdog calls must be non-negative");
 static_assert(EJIT_ASAN_MAX_SLOTS >= 1, "slot capacity must be >= 1");
+// EJitAsanSite::slot is uint8_t: the site's slot join wraps past 256 and
+// the dump would attribute rows to the wrong function.
+static_assert(EJIT_ASAN_MAX_SLOTS <= 256,
+              "slot capacity must fit EJitAsanSite::slot (uint8_t)");
 static_assert(EJIT_ASAN_MAX_SITES >= 1, "site budget must be >= 1");
 
 namespace llvm {
@@ -170,6 +175,11 @@ struct EJitAsanSticky {
 // only change between scans, so a scan-time copy would always show them
 // reset.
 struct EJitAsanCellShadow {
+  // Seqlock discipline for the cross-core readers (rotation_status, dump):
+  // the owning core bumps the version (odd = writing) with release/acquire
+  // around the field copy, and a reader retries while the version is odd
+  // or changed. Fields stay plain — the version orders them.
+  EJitAtomicU32 version;
   uint32_t active;
   uint32_t bound;
   uint32_t scans;
@@ -178,8 +188,37 @@ struct EJitAsanCellShadow {
   uint32_t checks;
 };
 
+// Seqlock read of one mirror row: retries while a writer holds the row or
+// rewrote it during the copy. The result is a consistent multi-field
+// snapshot for the diagnostics.
+inline EJitAsanCellShadow ejitAsanReadShadow(const EJitAsanCellShadow &D) {
+  EJitAsanCellShadow S{};
+  unsigned Tries = 4;
+  do {
+    const uint32_t V1 = D.version.loadAcquire();
+    if (V1 & 1u)
+      continue; // Mid-write; retry.
+    S.active = D.active;
+    S.bound = D.bound;
+    S.scans = D.scans;
+    S.nextRank = D.nextRank;
+    S.sweeps = D.sweeps;
+    S.checks = D.checks;
+    // Acquire fence: pairs with the writer's release fence so the plain
+    // field reads complete before the version recheck observes the bump.
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (D.version.loadRelaxed() == V1)
+      return S;
+  } while (--Tries);
+  // A continuously-writing core: return the last copy (diagnostic-only).
+  return S;
+}
+
 struct EJitAsanState {
   EJitAtomicU32 sitesDropped; // Total budget-rejected sites (single writer).
+  EJitAtomicU32 slotsDropped; // Whole captures lost to a full slot table
+                              // (single writer; distinct from the site
+                              // budget so the FULL marker stays truthful).
   EJitAsanCellShadow cellShadow[EJIT_ASAN_MAX_CORES];
   EJitAsanSlot slots[EJIT_ASAN_MAX_SLOTS];
   EJitAtomicU32 slotsUsed;   // Monotonic claimed-slot count (single writer).

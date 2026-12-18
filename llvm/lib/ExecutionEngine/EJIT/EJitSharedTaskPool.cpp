@@ -1084,8 +1084,7 @@ bool EJitSharedTaskPool::requestAsanDump() {
   // the verifier lives on) and return only when the report is complete.
   // The verifier excludes the worker's periodic scan while the report
   // prints, so compile/publish work keeps the core but never the scan.
-  asanFn_(asanCtx_, true);
-  return true;
+  return asanFn_(asanCtx_, true);
 }
 
 std::optional<bool>

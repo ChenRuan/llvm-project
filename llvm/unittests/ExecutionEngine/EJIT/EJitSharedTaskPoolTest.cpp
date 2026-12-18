@@ -3148,6 +3148,41 @@ TEST_F(SharedTaskPoolTest, OrdinaryOwnerRejectsPreservedPeer) {
                            EJitSharedTaskPool::InitResult::FingerprintMismatch);
 }
 
+TEST_F(SharedTaskPoolTest, PeerInitCannotMixAsanCompilePolicy) {
+  // The compile-policy fingerprint must encode enableAsan: a mixed boot
+  // (plain-owner + ASAN peer, or the reverse) would otherwise attach and
+  // the single worker compiles per the OWNER's mode — the ASAN peer silently
+  // loses every check. Same-core init exclusivity cannot see this.
+  using Result = EJitSharedTaskPool::InitResult;
+  Config Plain, Asan;
+  Asan.enableAsan = true;
+  const auto Fingerprint = [](const Config &C) {
+    return sharedCompilePolicyFingerprint(12, 34, C);
+  };
+  ASSERT_NE(Fingerprint(Plain), Fingerprint(Asan));
+  auto Boot = [&](const Config &Owner, const Config &Peer) {
+    EJitCoreId::setCurrentForTest(0);
+    EJitSharedTaskPool O;
+    O.bind(state_.get());
+    O.setCompiler(&mockCompile, nullptr);
+    O.setMode(EJitCompileMode::Async);
+    O.setRegistrationFingerprint(Fingerprint(Owner));
+    EXPECT_EQ(O.init(), Result::BecameOwner);
+    EJitCoreId::setCurrentForTest(1);
+    EJitSharedTaskPool P;
+    P.bind(state_.get());
+    P.setCompiler(&mockCompile, nullptr);
+    P.setMode(EJitCompileMode::Async);
+    P.setRegistrationFingerprint(Fingerprint(Peer));
+    const Result R = P.init();
+    O.ownerShutdown();
+    return R;
+  };
+  EXPECT_EQ(Boot(Plain, Asan), Result::FingerprintMismatch);
+  EXPECT_EQ(Boot(Asan, Plain), Result::FingerprintMismatch);
+  EXPECT_EQ(Boot(Asan, Asan), Result::AttachedReady);
+}
+
 TEST_F(SharedTaskPoolTest, PeerInitCannotChangeOwnerProfilePolicy) {
   using Result = EJitSharedTaskPool::InitResult;
   Config Baseline;

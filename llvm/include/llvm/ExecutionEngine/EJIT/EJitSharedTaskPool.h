@@ -638,7 +638,10 @@ public:
     periodConstRankingCtx_ = ctx;
   }
 #ifdef EJIT_ASAN
-  using AsanCallback = void (*)(void *, bool);
+  /// Returns whether the requested service actually ran: the idle scan
+  /// always succeeds; a synchronous dump report returns false when another
+  /// report is still printing on this core (EJIT_ERR_NOT_ACTIVE upstream).
+  using AsanCallback = bool (*)(void *, bool);
   void setAsanCallbacks(CompileCallback Compile, AsanCallback Fn,
                                 void *Ctx) {
     asanCompileFn_ = Compile;

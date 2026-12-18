@@ -1691,7 +1691,8 @@ ejit_status_t ejit_asan_rotation_status(void) {
     const EJitAsanSlot &S = gEJitAsanState.slots[I];
     uint32_t InflightCore = kEJitAsanNoSlot, InflightScans = 0;
     for (uint32_t K = 0; K < EJIT_ASAN_MAX_CORES; ++K) {
-      const EJitAsanCellShadow &D = gEJitAsanState.cellShadow[K];
+      const EJitAsanCellShadow D =
+          ejitAsanReadShadow(gEJitAsanState.cellShadow[K]);
       if (D.active == I + 1) {
         InflightCore = K;
         InflightScans = D.scans;
@@ -1715,7 +1716,8 @@ ejit_status_t ejit_asan_rotation_status(void) {
   // small. The lines read the scan-time display mirror: the cells
   // themselves are per-core private.
   for (uint32_t I = 0; I < EJIT_ASAN_MAX_CORES; ++I) {
-    const EJitAsanCellShadow &D = gEJitAsanState.cellShadow[I];
+    const EJitAsanCellShadow D =
+        ejitAsanReadShadow(gEJitAsanState.cellShadow[I]);
     if (D.bound == 0 && D.checks == 0)
       continue;
     const uint32_t Slot = D.active ? D.active - 1 : 0;
