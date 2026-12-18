@@ -437,6 +437,12 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
   // (or worse, rename a dead slot and bury the previous claimant's trace).
   const uint32_t SiteWatermark = gEJitAsanState.siteCounter.loadRelaxed();
   if (SiteWatermark >= EJIT_ASAN_MAX_SITES) {
+    // Count the wholesale-dropped folds so the exact-exhaustion case (a
+    // budget that filled up before this compile) still shows a nonzero
+    // entry_sites_dropped and the FULL marker in the dump — the per-fold
+    // rejection path inside ejitAsanPublishSite is unreachable here.
+    gEJitAsanState.sitesDropped.fetchAddRelaxed(
+        Cap->entryFolds.size() - Foreign);
     EJIT_DIAG("[EJIT-ASAN] capture DROPPED: site budget full (cap=%d) "
               "fn=%s folds=%zu",
               EJIT_ASAN_MAX_SITES, Ctx.fnName.c_str(), Cap->entryFolds.size());
@@ -444,6 +450,9 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
   }
   const uint32_t Slot = ejitAsanClaimSlot(Ctx.fnName);
   if (Slot == kEJitAsanNoSlot) {
+    // Whole-capture loss to a full SLOT table: counted separately from the
+    // site budget so entry_sites_dropped stays about sites.
+    gEJitAsanState.slotsDropped.fetchAddRelaxed(1);
     EJIT_DIAG("[EJIT-ASAN] capture DROPPED: slot table full (cap=%d) fn=%s",
               EJIT_ASAN_MAX_SLOTS, Ctx.fnName.c_str());
     return;
@@ -562,6 +571,16 @@ static void emitAsanEntryChecks(Module &M, const SpecializationContext &Ctx) {
   B.SetInsertPoint(Dec);
   B.CreateAlignedStore(B.CreateSub(Cd, B.getInt32(1), "asan.next"), CdAddr,
                        Align(4));
+#if EJIT_ASAN_WATCHDOG_CALLS != 0
+  // A countdown decrement is progress toward the next scan, not a stall:
+  // clear the watchdog inline so a round-robin over many functions never
+  // trips it (the cold-armed-function wedge still accumulates).
+  B.CreateAlignedStore(
+      B.getInt32(0),
+      B.CreateGEP(B.getInt8Ty(), Cell,
+                  B.getInt64(offsetof(EJitAsanCell, watchdog)), "asan.wclr"),
+      Align(4));
+#endif
   B.CreateBr(Cont);
   B.SetInsertPoint(GateBB);
 #else

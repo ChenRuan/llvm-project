@@ -89,8 +89,10 @@ inline uint64_t sharedCompilePolicyFingerprint(uint64_t Functions,
   constexpr uint64_t AuditOnlyTag = 0x50474F5F41554454ULL;
   const uint64_t Profile = Cfg.enablePgo ? OnlinePgoTag
                                          : (Cfg.enableProfileAudit ? AuditOnlyTag : 0);
+  constexpr uint64_t AsanTag = 0x4153414E5F44454DULL; // "ASAN_DEM"
   return Legacy ^ Profile ^ (Preserved ? PreservedTag : 0) ^
-         (Cfg.enableRepresentativeSharing ? 0x5245505F53484152ULL : 0);
+         (Cfg.enableRepresentativeSharing ? 0x5245505F53484152ULL : 0) ^
+         (Cfg.enableAsan ? AsanTag : 0);
 }
 
 } // namespace ejit

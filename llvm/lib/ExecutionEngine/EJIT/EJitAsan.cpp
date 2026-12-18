@@ -246,6 +246,12 @@ extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
   }
   if (C.countdown != 0) {
     --C.countdown;
+    // The served function is being called: this is progress toward the
+    // next scan, not a stall. Clearing here keeps the watchdog a
+    // wedge detector (a round-robin over many functions never trips
+    // it) while the cold-armed-function wedge still accumulates.
+    if (EJIT_ASAN_WATCHDOG_CALLS != 0)
+      C.watchdog = 0;
     return -1;
   }
   // Scan this call: one argument, all its fields.
@@ -265,12 +271,18 @@ extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
 #endif
   if (Core < EJIT_ASAN_MAX_CORES) {
     EJitAsanCellShadow &D = gEJitAsanState.cellShadow[Core];
+    D.version.storeRelaxed(D.version.loadRelaxed() + 1); // odd: writing
+    // Release fence: the relaxed version store orders nothing by itself,
+    // so without this the plain field writes could hoist above the odd
+    // marker and a reader would copy new fields under the old version.
+    std::atomic_thread_fence(std::memory_order_release);
     D.active = C.active;
     D.bound = C.bound;
     D.scans = C.scans;
     D.nextRank = C.nextRank;
     D.sweeps = C.sweeps;
     D.checks = C.checks;
+    D.version.storeRelease(D.version.loadRelaxed() + 1); // even: stable
   }
   return Rank;
 }
@@ -483,8 +495,19 @@ void EJitAsan::advance() {
     cursor_ = 0;
 }
 
+namespace {
+// Row pacing for report dumps: only rows that actually print at the active
+// log level pay the per-row delay; silent rows (VERBOSE rows at INFO) are
+// traversed in batches with one yield every kSilentRowBatch rows, keeping
+// the worker heartbeat without a per-row cost. A dump of 20000 unchanged
+// sites at INFO no longer blocks for minutes of pure delay.
+constexpr unsigned kSilentRowBatch = 256;
+bool asanRowPrintsAtVerbose() { return gEJitDiagLevel >= EJIT_LOG_LVL_VERBOSE; }
+} // namespace
+
 void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
                                            void *YieldCtx) const {
+  unsigned SilentRows = 0; // Batched pacing for rows silenced at this level.
   // Dump-only console output. Every location that has EVER mismatched is
   // reported (sticky: recovery does not unregister it), with its saturating
   // count/samples pair as a rate and the value seen at the FIRST mismatch
@@ -598,8 +621,12 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
             PeriodName, Sl.name, (unsigned long long)S.byteOffset,
             S.argNo, (unsigned long long)S.expected,
             (unsigned long long)R.lastSeen.loadRelaxed(), Changes, Samples);
-        if (Yield)
+        if (asanRowPrintsAtVerbose()) {
+          if (Yield)
+            Yield(YieldCtx, YieldDelayTicks);
+        } else if (Yield && ++SilentRows % kSilentRowBatch == 0) {
           Yield(YieldCtx, YieldDelayTicks);
+        }
         continue;
       }
       EJIT_DIAG_RAW(
@@ -651,8 +678,12 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
           FS.period.c_str(), FS.object.c_str(),
           (unsigned long long)FS.base, (unsigned long long)FS.offset,
           FS.instance, FS.instanceCount);
-      if (Yield)
+      if (asanRowPrintsAtVerbose()) {
+        if (Yield)
+          Yield(YieldCtx, YieldDelayTicks);
+      } else if (Yield && ++SilentRows % kSilentRowBatch == 0) {
         Yield(YieldCtx, YieldDelayTicks);
+      }
       continue;
     }
     if (FS.changes) {
@@ -680,6 +711,9 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
           (unsigned long long)FS.base, (unsigned long long)FS.offset,
           FS.instance, FS.instanceCount, (unsigned long long)FS.initial,
           (unsigned long long)FS.lastSeen, FS.changes, FS.samples);
+      if (!asanRowPrintsAtVerbose() && Yield &&
+          ++SilentRows % kSilentRowBatch != 0)
+        continue;
     }
     if (Yield)
       Yield(YieldCtx, YieldDelayTicks);
@@ -703,8 +737,8 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
   // vs drift changes), and the drift observation volume.
   uint64_t EntryChecks = 0, EntryFoldedSites = 0, EntryDriftSites = 0,
            EntryDriftChanged = 0, EntryDriftChecks = 0;
-  for (const auto &D : gEJitAsanState.cellShadow)
-    EntryChecks += D.checks;
+  for (const auto &Raw : gEJitAsanState.cellShadow)
+    EntryChecks += ejitAsanReadShadow(Raw).checks;
   const uint32_t Sites = gEJitAsanState.siteCounter.loadRelaxed();
   for (uint32_t Si = 0; Si < Sites && Si < EJIT_ASAN_MAX_SITES; ++Si) {
     if (!gEJitAsanState.sites[Si].published.loadAcquire())
@@ -753,6 +787,7 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
       "[EJIT-ASAN] drift: entry_checks=%llu entry_folded_sites=%llu "
       "entry_drift_sites=%llu entry_drift_changed=%llu "
       "entry_drift_checks=%llu entry_sites=%u/%d%s entry_sites_dropped=%llu "
+      "entry_slots_dropped=%llu "
       "fullscope_sites=%llu/%u%s "
       "fullscope_folded=%llu fullscope_changed=%llu "
       "fullscope_samples=%llu fullscope_sweeps=%llu "
@@ -762,8 +797,12 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
       (unsigned long long)EntryDriftChanged,
       (unsigned long long)EntryDriftChecks,
       gEJitAsanState.siteCounter.loadRelaxed(), EJIT_ASAN_MAX_SITES,
-      gEJitAsanState.sitesDropped.loadRelaxed() ? " FULL" : "",
+      (gEJitAsanState.siteCounter.loadRelaxed() >= EJIT_ASAN_MAX_SITES ||
+       gEJitAsanState.sitesDropped.loadRelaxed())
+          ? " FULL"
+          : "",
       (unsigned long long)gEJitAsanState.sitesDropped.loadRelaxed(),
+      (unsigned long long)gEJitAsanState.slotsDropped.loadRelaxed(),
       (unsigned long long)fullSites_.size(), MaxFullSites,
       FullSites ? " FULL" : "", (unsigned long long)FullscopeFolded,
       (unsigned long long)FullscopeChanged, (unsigned long long)FullscopeSamples,

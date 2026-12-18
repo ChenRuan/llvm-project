@@ -505,6 +505,51 @@ TEST(EJitAsan, GateScansOnSkipCadenceAndRotatesRanks) {
   EJitCoreId::resetForTest();
 }
 
+TEST(EJitAsan, GateWatchdogToleratesMultiFunctionRoundRobin) {
+  // A round-robin over many functions must never trip the watchdog: the
+  // served function's countdown decrements are progress toward the next
+  // scan and clear it. Before the fix, (N-1)*(INTERVAL+1) bounced calls
+  // accumulated between two scans of the served function, so with the
+  // board knobs (INTERVAL=6400) any N >= 9 wedged rank rotation on rank 0
+  // forever (the handoff resets nextRank, so rank 1 was never served).
+  // The host TU compiles at INTERVAL=16, where the bounce volume between
+  // two scans is tiny — so the test pins the STARVATION PRECONDITION
+  // directly: pre-charge the watchdog to just under the threshold the way
+  // a slow board round-robin would have, then verify the decrement clears
+  // it and the schedule still completes scans of every rank.
+  if (EJIT_ASAN_WATCHDOG_CALLS == 0 || EJIT_ASAN_SCAN_INTERVAL == 0)
+    GTEST_SKIP() << "test assumes nonzero watchdog and interval";
+  resetAsanBlob();
+  constexpr unsigned N = 16;
+  uint32_t Slots[N];
+  for (unsigned I = 0; I < N; ++I) {
+    Slots[I] = ejitAsanClaimSlot("rr_" + std::to_string(I));
+    ejitAsanSetSlotBound(Slots[I], 2);
+  }
+  EJitCoreId::setCurrentForTest(0);
+  unsigned Rank0 = 0, Rank1 = 0;
+  for (unsigned Round = 0; Round < 8192; ++Round) {
+    // Simulate the board's bounce-to-scan ratio: before each served
+    // countdown pass, charge the watchdog as if (N-1)*(INTERVAL+1) other
+    // functions had been called since the last scan — under the old code
+    // this alone force-rotates (and rank 1 is starved); with the fix the
+    // next served call's decrement clears it.
+    if (Round % N == 0)
+      gEJitAsanHostCells[0].watchdog = EJIT_ASAN_WATCHDOG_CALLS - 1;
+    const int32_t R = __ejit_asan_gate(Slots[Round % N]);
+    if (R == 0)
+      ++Rank0;
+    else if (R == 1)
+      ++Rank1;
+  }
+  // Every rank is served and the schedule keeps rotating; a wedged rank 0
+  // shows Rank1 == 0 (with the old code the pre-charge trips the watchdog
+  // on every cycle, rotating before rank 1 is ever scanned).
+  EXPECT_GT(Rank0, 0u);
+  EXPECT_GT(Rank1, 0u);
+  EJitCoreId::resetForTest();
+}
+
 TEST(EJitAsan, GateWatchdogRotatesOffStalledFunction) {
   // The stall watchdog fires only with a nonzero threshold.
   if (EJIT_ASAN_WATCHDOG_CALLS == 0)
