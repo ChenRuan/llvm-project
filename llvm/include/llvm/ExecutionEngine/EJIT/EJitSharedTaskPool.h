@@ -637,23 +637,23 @@ public:
     periodConstRankingFn_ = fn;
     periodConstRankingCtx_ = ctx;
   }
-#ifdef EJIT_ASAN
+#ifdef EJIT_DSAN
   /// Returns whether the requested service actually ran: the idle scan
   /// always succeeds; a synchronous dump report returns false when another
   /// report is still printing on this core (EJIT_ERR_NOT_ACTIVE upstream).
-  using AsanCallback = bool (*)(void *, bool);
-  void setAsanCallbacks(CompileCallback Compile, AsanCallback Fn,
+  using DsanCallback = bool (*)(void *, bool);
+  void setDsanCallbacks(CompileCallback Compile, DsanCallback Fn,
                                 void *Ctx) {
-    asanCompileFn_ = Compile;
-    asanFn_ = Fn;
-    asanCtx_ = Ctx;
+    dsanCompileFn_ = Compile;
+    dsanFn_ = Fn;
+    dsanCtx_ = Ctx;
   }
   /// Print the verify report synchronously in the caller's context (this
   /// must be the owner core) and return when it is complete; false when
   /// called from another core or while another report is printing.
-  bool requestAsanDump();
+  bool requestDsanDump();
   /// nullopt means the cache identity could not be snapshotted this time.
-  std::optional<bool> asanLive(const EJitCompileRequest &Req,
+  std::optional<bool> dsanLive(const EJitCompileRequest &Req,
                                        uintptr_t Fn) const;
 #endif
   void setReleaser(ReleaseCallback fn, void *ctx) {
@@ -1802,10 +1802,10 @@ private:
   void *codePoolStatsCtx_ = nullptr;
   PeriodConstRankingCallback periodConstRankingFn_ = nullptr;
   void *periodConstRankingCtx_ = nullptr;
-#ifdef EJIT_ASAN
-  CompileCallback asanCompileFn_ = nullptr;
-  AsanCallback asanFn_ = nullptr;
-  void *asanCtx_ = nullptr;
+#ifdef EJIT_DSAN
+  CompileCallback dsanCompileFn_ = nullptr;
+  DsanCallback dsanFn_ = nullptr;
+  void *dsanCtx_ = nullptr;
 #endif
   CodeReadyCallback codeReadyFn_ = nullptr;
   CodeBatchFlushCallback codeBatchFlushFn_ = nullptr;

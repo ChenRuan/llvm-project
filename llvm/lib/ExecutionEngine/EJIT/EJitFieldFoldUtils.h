@@ -8,9 +8,9 @@
 #include "llvm/ExecutionEngine/EJIT/EJitFieldFoldSupport.h"
 #include "llvm/ADT/APInt.h"
 
-#ifdef EJIT_ASAN
+#ifdef EJIT_DSAN
 namespace llvm::ejit {
-struct EJitAsanCapture;
+struct EJitDsanCapture;
 }
 #endif
 
@@ -147,12 +147,12 @@ void logReplaceFailure(LoadInst *LI, const GVPeriodMap &gvMap,
                               PeriodArrayRegistry &reg, const DataLayout &DL,
                               const EJitFreeDimAssumptions &Assumed);
 
-#ifdef EJIT_ASAN
-void captureAsan(EJitAsanCapture &Capture, LoadInst &LI, Constant *Frozen,
+#ifdef EJIT_DSAN
+void captureDsan(EJitDsanCapture &Capture, LoadInst &LI, Constant *Frozen,
                  FoldSource Source, bool Absolute,
                  const GVPeriodMap &Periods, PeriodArrayRegistry &Reg,
                  const DataLayout &DL, const EJitFreeDimAssumptions &Assumed);
-void captureBoundAsan(EJitAsanCapture &Capture, LoadInst &LI,
+void captureBoundDsan(EJitDsanCapture &Capture, LoadInst &LI,
                       Constant *Frozen, const uint8_t *Data, uint32_t DataSize,
                       StringRef PeriodName, const AssumedArgMap &BoundArguments,
                       const DataLayout &DL,

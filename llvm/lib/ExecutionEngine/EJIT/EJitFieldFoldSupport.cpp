@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include "llvm/ExecutionEngine/EJIT/EJitFieldFoldSupport.h"
-#ifdef EJIT_ASAN
-#include "EJitAsan.h"
+#ifdef EJIT_DSAN
+#include "EJitDsan.h"
 #include "llvm/ExecutionEngine/EJIT/EJitStructFieldPass.h"
 #endif
 #include "llvm/ADT/MapVector.h"
@@ -2517,11 +2517,11 @@ Constant *tryReplacePhiWitness(
 ///                     tryReplaceDirectGEP)
 ///   unsupported-type  — createConstantFromMemory cannot build the load type
 
-#ifdef EJIT_ASAN
+#ifdef EJIT_DSAN
 namespace {
 // Widest remainder domain a watch may enumerate; the per-residue sticky
-// record arrays in EJitAsanWatch are sized to this.
-constexpr unsigned MaxAsanResidues = EJitAsanWatch::MaxResidues;
+// record arrays in EJitDsanWatch are sized to this.
+constexpr unsigned MaxDsanResidues = EJitDsanWatch::MaxResidues;
 
 // A single free dim may appear repeatedly, but only behind the same urem.
 // Do not extrapolate the zero witness into a runtime-dependent raw index.
@@ -2562,7 +2562,7 @@ struct VerifyDomain {
         Assumed.values.contains(Op->getOperand(0))) {
       auto *Mod = dyn_cast<ConstantInt>(Op->getOperand(1));
       if (!Mod || Mod->getValue().getLimitedValue() < 2 ||
-          Mod->getValue().getLimitedValue() > MaxAsanResidues)
+          Mod->getValue().getLimitedValue() > MaxDsanResidues)
         return false;
       unsigned M = Mod->getZExtValue();
       if (slot && (slot != Op->getOperand(0) || modulus != M))
@@ -2603,7 +2603,7 @@ std::optional<uint64_t> verifyBits(Constant *C) {
 }
 } // namespace
 
-void captureAsan(EJitAsanCapture &Capture, LoadInst &LI,
+void captureDsan(EJitDsanCapture &Capture, LoadInst &LI,
                  Constant *Frozen, FoldSource Source, bool Absolute,
                  const GVPeriodMap &Periods, PeriodArrayRegistry &Reg,
                  const DataLayout &DL,
@@ -2612,12 +2612,12 @@ void captureAsan(EJitAsanCapture &Capture, LoadInst &LI,
 
   auto Uncovered = [&](const char *Reason) {
     ++Capture.uncovered;
-    EJIT_DIAG_VERBOSE("[EJIT-ASAN] uncovered fn=%s reason=%s",
+    EJIT_DIAG_VERBOSE("[EJIT-DSAN] uncovered fn=%s reason=%s",
                       LI.getFunction()->getName().str().c_str(), Reason);
   };
   if (It == Periods.end())
     return Uncovered("no-shared-period-source");
-  if (Capture.watches.size() >= EJitAsanCapture::MaxWatches) {
+  if (Capture.watches.size() >= EJitDsanCapture::MaxWatches) {
     ++Capture.dropped;
     return;
   }
@@ -2635,7 +2635,7 @@ void captureAsan(EJitAsanCapture &Capture, LoadInst &LI,
   const auto &Info = It->second;
   uintptr_t Base = 0;
   uint64_t Extent = 0;
-  EJitAsanWatch Watch;
+  EJitDsanWatch Watch;
   Watch.function = LI.getFunction()->getName().take_front(128).str();
   Watch.object = GV->getName().take_front(128).str();
   Watch.period = It->second.periodName;
@@ -2714,7 +2714,7 @@ void captureAsan(EJitAsanCapture &Capture, LoadInst &LI,
 // would be reused after return and produce false mismatches). The report row
 // pins the member with object=bound@<rawPtr> offset=<bytes> and kind=bound;
 // a runtime-borrowed buffer has no source symbol to name.
-void captureBoundAsan(EJitAsanCapture &Capture, LoadInst &LI,
+void captureBoundDsan(EJitDsanCapture &Capture, LoadInst &LI,
                       Constant *Frozen, const uint8_t *Data,
                       uint32_t DataSize, StringRef PeriodName,
                       const AssumedArgMap &BoundArguments,
@@ -2722,10 +2722,10 @@ void captureBoundAsan(EJitAsanCapture &Capture, LoadInst &LI,
                       const EJitFreeDimAssumptions &Assumed) {
   auto Uncovered = [&](const char *Reason) {
     ++Capture.uncovered;
-    EJIT_DIAG_VERBOSE("[EJIT-ASAN] uncovered fn=%s reason=%s",
+    EJIT_DIAG_VERBOSE("[EJIT-DSAN] uncovered fn=%s reason=%s",
                       LI.getFunction()->getName().str().c_str(), Reason);
   };
-  if (Capture.watches.size() >= EJitAsanCapture::MaxWatches) {
+  if (Capture.watches.size() >= EJitDsanCapture::MaxWatches) {
     ++Capture.dropped;
     return;
   }
@@ -2737,7 +2737,7 @@ void captureBoundAsan(EJitAsanCapture &Capture, LoadInst &LI,
       (Width != 1 && Width != 8 && Width != 16 && Width != 32 && Width != 64))
     return Uncovered("unsupported-load-type");
   const unsigned Size = (Width + 7) / 8;
-  EJitAsanWatch Watch;
+  EJitDsanWatch Watch;
   Watch.function = LI.getFunction()->getName().take_front(128).str();
   Watch.object = "bound";
   Watch.period = PeriodName.empty() ? StringRef("bound") : PeriodName;
@@ -2775,7 +2775,7 @@ void captureBoundAsan(EJitAsanCapture &Capture, LoadInst &LI,
     // recompute the free-dim index per call.
     if (Domain.modulus == 1 && R == 0) {
       if (const auto *RootArg = findRootArgument(Ptr)) {
-        EJitAsanEntryFold &EF = Capture.entryFolds.emplace_back();
+        EJitDsanEntryFold &EF = Capture.entryFolds.emplace_back();
         EF.function = Watch.function;
         EF.period = Watch.period;
         EF.argNo = static_cast<uint32_t>(RootArg->getArgNo());
@@ -2783,7 +2783,7 @@ void captureBoundAsan(EJitAsanCapture &Capture, LoadInst &LI,
         EF.expected = *Expected;
         EF.width = static_cast<uint8_t>(Width);
         EF.align = static_cast<uint8_t>(LI.getAlign().value());
-        EF.siteId = kEJitAsanNoSite;
+        EF.siteId = kEJitDsanNoSite;
       }
     }
   }
@@ -2922,14 +2922,14 @@ Constant *readPreservedConstant(const uint8_t *Data, uint64_t Size,
 
 } // namespace llvm::ejit::fieldfold
 
-#ifdef EJIT_ASAN
+#ifdef EJIT_DSAN
 void llvm::ejit::EJitStructFieldPass::captureDriftSites(
-    const Module &M, EJitAsanCapture &Capture) const {
+    const Module &M, EJitDsanCapture &Capture) const {
   assert(mapsBuilt_ && "initFromModule() must precede the drift walk");
   const DataLayout &DL = M.getDataLayout();
   auto Uncovered = [&](const char *Reason, const Instruction &I) {
     ++Capture.driftUncovered;
-    EJIT_DIAG_VERBOSE("[EJIT-ASAN] drift uncovered fn=%s reason=%s",
+    EJIT_DIAG_VERBOSE("[EJIT-DSAN] drift uncovered fn=%s reason=%s",
                       I.getFunction()->getName().str().c_str(), Reason);
   };
 
@@ -3026,7 +3026,7 @@ void llvm::ejit::EJitStructFieldPass::captureDriftSites(
             Uncovered("baseline-undecodable", I);
             continue;
           }
-          EJitAsanEntryFold &EF = Capture.entryFolds.emplace_back();
+          EJitDsanEntryFold &EF = Capture.entryFolds.emplace_back();
           EF.function = F.getName().take_front(128).str();
           EF.period =
               State->periodName.empty() ? std::string("bound") : State->periodName;
@@ -3037,7 +3037,7 @@ void llvm::ejit::EJitStructFieldPass::captureDriftSites(
           EF.align = static_cast<uint8_t>(LI->getAlign().value());
           EF.folded = false;
           EF.atomic = LI->isAtomic();
-          EF.siteId = kEJitAsanNoSite;
+          EF.siteId = kEJitDsanNoSite;
           continue;
         }
         // Global-anchored survivors: only bound arguments are observable at
@@ -3095,7 +3095,7 @@ void llvm::ejit::EJitStructFieldPass::captureDriftSites(
       Element = Array->getElementType();
     }
     if (It->second.isArray && It->second.arraySize != Instances) {
-      EJIT_DIAG_VERBOSE("[EJIT-ASAN] drift field enumeration skipped "
+      EJIT_DIAG_VERBOSE("[EJIT-DSAN] drift field enumeration skipped "
                         "gv=%s instance-count-mismatch registered=%llu "
                         "ir=%llu",
                         GV->getName().str().c_str(),
@@ -3105,7 +3105,7 @@ void llvm::ejit::EJitStructFieldPass::captureDriftSites(
     }
     void *Base = resolveBase(GV, It->second, registry_);
     if (!Base) {
-      EJIT_DIAG_VERBOSE("[EJIT-ASAN] drift field enumeration skipped "
+      EJIT_DIAG_VERBOSE("[EJIT-DSAN] drift field enumeration skipped "
                         "gv=%s reason=base-unresolved",
                         GV->getName().str().c_str());
       continue;
@@ -3118,13 +3118,13 @@ void llvm::ejit::EJitStructFieldPass::captureDriftSites(
       unsigned Width = annotatedFieldWidth(Element, FieldOff, DL);
       if (Width != 1 && Width != 8 && Width != 16 && Width != 32 &&
           Width != 64) {
-        EJIT_DIAG_VERBOSE("[EJIT-ASAN] drift field skipped gv=%s offset=%llu "
+        EJIT_DIAG_VERBOSE("[EJIT-DSAN] drift field skipped gv=%s offset=%llu "
                           "reason=unsupported-field-width",
                           GV->getName().str().c_str(),
                           (unsigned long long)FieldOff);
         continue;
       }
-      EJitAsanAnnotatedField AF;
+      EJitDsanAnnotatedField AF;
       AF.object = GV->getName().str();
       AF.period = It->second.periodName;
       AF.offset = FieldOff;

@@ -1074,9 +1074,9 @@ bool EJitSharedTaskPool::versionsCurrent(const EJitCompileRequest &req) const {
   return true;
 }
 
-#ifdef EJIT_ASAN
-bool EJitSharedTaskPool::requestAsanDump() {
-  if (!asyncServiceAvailable() || !asanFn_ ||
+#ifdef EJIT_DSAN
+bool EJitSharedTaskPool::requestDsanDump() {
+  if (!asyncServiceAvailable() || !dsanFn_ ||
       state_->ownerCoreId.loadAcquire() != EJitCoreId::current())
     return false;
   // Synchronous report: print rows + stats in the CALLER's context (the
@@ -1084,11 +1084,11 @@ bool EJitSharedTaskPool::requestAsanDump() {
   // the verifier lives on) and return only when the report is complete.
   // The verifier excludes the worker's periodic scan while the report
   // prints, so compile/publish work keeps the core but never the scan.
-  return asanFn_(asanCtx_, true);
+  return dsanFn_(dsanCtx_, true);
 }
 
 std::optional<bool>
-EJitSharedTaskPool::asanLive(const EJitCompileRequest &Req,
+EJitSharedTaskPool::dsanLive(const EJitCompileRequest &Req,
                                     uintptr_t Fn) const {
   if (!state_ || !Fn || Req.numDims > kEJitSharedMaxDims ||
       state_->initState.loadAcquire() != kReady ||
@@ -6303,9 +6303,9 @@ void EJitSharedTaskPool::runCompile(const EJitCompileRequest &req,
     return;
   }
   void *fn = nullptr;
-#ifdef EJIT_ASAN
-  bool ok = asanCompileFn_
-                ? asanCompileFn_(asanCtx_, req, &fn)
+#ifdef EJIT_DSAN
+  bool ok = dsanCompileFn_
+                ? dsanCompileFn_(dsanCtx_, req, &fn)
                 : compileFn_ && compileFn_(compileCtx_, req, &fn);
 #else
   bool ok = compileFn_ && compileFn_(compileCtx_, req, &fn);
@@ -6539,14 +6539,14 @@ bool EJitSharedTaskPool::pollOne() {
     EJIT_STAT_INC(state_->counters.compileFailed);
     return true;
   }
-  // ASAN mode runs every compile as a plain Baseline and has no publication
+  // DSAN mode runs every compile as a plain Baseline and has no publication
   // cadence to flush the batch on (PGO flows never hit the staging: their
-  // first compile is Instrumented and immediate). Keep ASAN-mode Baselines
+  // first compile is Instrumented and immediate). Keep DSAN-mode Baselines
   // on the immediate path — the unbatched one — giving up the allocation
   // sorting a diagnostic mode does not need.
   if (codeReadyFn_ && codeBatchFlushFn_ &&
-#ifdef EJIT_ASAN
-      !asanCompileFn_ &&
+#ifdef EJIT_DSAN
+      !dsanCompileFn_ &&
 #endif
       decodeReqTier(Req.funcIndex) == kEJitTierBaseline) {
     if (pendingBatchCompiles_.size() >= kEJitSharedQueueSlots) {
@@ -6572,11 +6572,11 @@ bool EJitSharedTaskPool::pollOne() {
     return true;
   }
   runCompile(Req);
-#ifdef EJIT_ASAN
-  // The immediate ASAN compile parks its result in the batch publication
+#ifdef EJIT_DSAN
+  // The immediate DSAN compile parks its result in the batch publication
   // (freshly linked code stays RW until the flush seals it); flush here so
   // the version goes live without any business-side publish call.
-  if (asanCompileFn_ && decodeReqTier(Req.funcIndex) == kEJitTierBaseline)
+  if (dsanCompileFn_ && decodeReqTier(Req.funcIndex) == kEJitTierBaseline)
     (void)flushCodeBatch();
 #endif
   return true;
@@ -6638,9 +6638,9 @@ EJitWorkerStep EJitSharedTaskPool::workerPollOnce() {
       return EJitWorkerStep::Consumed;
     if (Consumed)
       return EJitWorkerStep::Consumed;
-#ifdef EJIT_ASAN
-    if (asanFn_)
-      asanFn_(asanCtx_, false);
+#ifdef EJIT_DSAN
+    if (dsanFn_)
+      dsanFn_(dsanCtx_, false);
 #endif
     return EJitWorkerStep::Idle;
   }

@@ -1609,13 +1609,13 @@ TEST(EJitPointerPeriod, LightweightNonzeroOnlinePgoRecompilesWithoutBounds) {
 }
 
 #if defined(EJIT_SRE_PGO_BRANCH_AUDIT) && defined(EJIT_DIAG_ENABLE) && \
-    defined(EJIT_ASAN)
-// ASAN has priority over online-PGO and the audit tier flow: in audit
+    defined(EJIT_DSAN)
+// DSAN has priority over online-PGO and the audit tier flow: in audit
 // builds plain ejit_init defaults the flow on (an Instrumented version,
-// then a Tier-2 recompile); ejit_init_asan must suppress both gates —
+// then a Tier-2 recompile); ejit_init_dsan must suppress both gates —
 // every compile is a plain Baseline and the pool never publishes a PGO
 // Tier-1.
-TEST(EJitPointerPeriod, AsanModeSuppressesProfileStages) {
+TEST(EJitPointerPeriod, DsanModeSuppressesProfileStages) {
   InitializeNativeTarget();
   InitializeNativeTargetAsmPrinter();
   PointerFixture Fixture(10);
@@ -1696,15 +1696,15 @@ TEST(EJitPointerPeriod, AsanModeSuppressesProfileStages) {
 
   Reset();
   Register();
-  // Payload: ASAN mode keeps every compile a plain Baseline.
-  ASSERT_EQ(ejit_init_asan(nullptr), EJIT_OK);
+  // Payload: DSAN mode keeps every compile a plain Baseline.
+  ASSERT_EQ(ejit_init_dsan(nullptr), EJIT_OK);
   ASSERT_EQ(ejit_activate("cell", 1), EJIT_OK);
-  std::string Asan;
-  bool AsanOk = false;
-  Compile(Asan, AsanOk);
-  EXPECT_TRUE(AsanOk);
-  EXPECT_NE(Asan.find("tier=0"), std::string::npos);
-  EXPECT_EQ(Asan.find("tier=1"), std::string::npos);
-  EXPECT_EQ(Asan.find("PGO Tier-1 published"), std::string::npos);
+  std::string Dsan;
+  bool DsanOk = false;
+  Compile(Dsan, DsanOk);
+  EXPECT_TRUE(DsanOk);
+  EXPECT_NE(Dsan.find("tier=0"), std::string::npos);
+  EXPECT_EQ(Dsan.find("tier=1"), std::string::npos);
+  EXPECT_EQ(Dsan.find("PGO Tier-1 published"), std::string::npos);
 }
 #endif

@@ -1445,8 +1445,8 @@ TEST_F(SharedTaskPoolTest, PgoBoundPointerIsReadOnlyDuringCompile) {
   EXPECT_EQ(Observer.lastRawPtr, nullptr);
 }
 
-#ifdef EJIT_ASAN
-TEST_F(SharedTaskPoolTest, AsanModeBaselinesSkipBatchStaging) {
+#ifdef EJIT_DSAN
+TEST_F(SharedTaskPoolTest, DsanModeBaselinesSkipBatchStaging) {
   EJitSharedTaskPool owner;
   BatchPublishCtx Batch;
   PublishObserver Observer;
@@ -1455,14 +1455,14 @@ TEST_F(SharedTaskPoolTest, AsanModeBaselinesSkipBatchStaging) {
   owner.setCompiler(&mockBatchCompile, &Batch);
   owner.setPublishCallback(&PublishObserver::notify, &Observer);
   owner.setCodeBatchCallbacks(&mockBatchReady, &mockBatchFlush, &Batch);
-  owner.setAsanCallbacks(&mockBatchCompile, nullptr, &Batch);
+  owner.setDsanCallbacks(&mockBatchCompile, nullptr, &Batch);
   owner.setMode(EJitCompileMode::Async);
   ASSERT_EQ(owner.init(), EJitSharedTaskPool::InitResult::BecameOwner);
 
   ASSERT_EQ(owner.compileOrGet(2, nullptr, 0, nullptr).status,
             EJitCompileOrGetStatus::EnqueuedPending);
   ASSERT_TRUE(owner.pollOne());
-  // ASAN mode compiles every request as a plain Baseline with no explicit
+  // DSAN mode compiles every request as a plain Baseline with no explicit
   // publication to flush the batch on, so the request must compile (and
   // publish) immediately instead of staging.
   ASSERT_EQ(Batch.compileOrder.size(), 1u);
@@ -3148,18 +3148,18 @@ TEST_F(SharedTaskPoolTest, OrdinaryOwnerRejectsPreservedPeer) {
                            EJitSharedTaskPool::InitResult::FingerprintMismatch);
 }
 
-TEST_F(SharedTaskPoolTest, PeerInitCannotMixAsanCompilePolicy) {
-  // The compile-policy fingerprint must encode enableAsan: a mixed boot
-  // (plain-owner + ASAN peer, or the reverse) would otherwise attach and
-  // the single worker compiles per the OWNER's mode — the ASAN peer silently
+TEST_F(SharedTaskPoolTest, PeerInitCannotMixDsanCompilePolicy) {
+  // The compile-policy fingerprint must encode enableDsan: a mixed boot
+  // (plain-owner + DSAN peer, or the reverse) would otherwise attach and
+  // the single worker compiles per the OWNER's mode — the DSAN peer silently
   // loses every check. Same-core init exclusivity cannot see this.
   using Result = EJitSharedTaskPool::InitResult;
-  Config Plain, Asan;
-  Asan.enableAsan = true;
+  Config Plain, Dsan;
+  Dsan.enableDsan = true;
   const auto Fingerprint = [](const Config &C) {
     return sharedCompilePolicyFingerprint(12, 34, C);
   };
-  ASSERT_NE(Fingerprint(Plain), Fingerprint(Asan));
+  ASSERT_NE(Fingerprint(Plain), Fingerprint(Dsan));
   auto Boot = [&](const Config &Owner, const Config &Peer) {
     EJitCoreId::setCurrentForTest(0);
     EJitSharedTaskPool O;
@@ -3178,9 +3178,9 @@ TEST_F(SharedTaskPoolTest, PeerInitCannotMixAsanCompilePolicy) {
     O.ownerShutdown();
     return R;
   };
-  EXPECT_EQ(Boot(Plain, Asan), Result::FingerprintMismatch);
-  EXPECT_EQ(Boot(Asan, Plain), Result::FingerprintMismatch);
-  EXPECT_EQ(Boot(Asan, Asan), Result::AttachedReady);
+  EXPECT_EQ(Boot(Plain, Dsan), Result::FingerprintMismatch);
+  EXPECT_EQ(Boot(Dsan, Plain), Result::FingerprintMismatch);
+  EXPECT_EQ(Boot(Dsan, Dsan), Result::AttachedReady);
 }
 
 TEST_F(SharedTaskPoolTest, PeerInitCannotChangeOwnerProfilePolicy) {

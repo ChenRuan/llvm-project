@@ -143,7 +143,7 @@ protected:
     AssumedArgMap boundArguments;
     SmallVector<std::pair<uint64_t, uint64_t>, 4> periodConstFields;
     /// Period name from the ejit_bound_ptr annotation (empty when the bound
-    /// metadata carries none); used by the ASAN report rows.
+    /// metadata carries none); used by the DSAN report rows.
     std::string periodName;
   };
   SmallVector<BoundPointerState, kEJitMaxBoundPointers> boundStates_;

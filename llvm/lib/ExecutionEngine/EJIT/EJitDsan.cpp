@@ -1,4 +1,4 @@
-//===-- EJitAsan.cpp - Worker-only substitution checks ----------===//
+//===-- EJitDsan.cpp - Worker-only substitution checks ----------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -6,8 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "EJitAsan.h"
-#include "EJitAsanState.h"
+#include "EJitDsan.h"
+#include "EJitDsanState.h"
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
 #include "llvm/ExecutionEngine/EJIT/EJitSharedTaskPool.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -45,7 +45,7 @@ uint64_t readWatch(uintptr_t Address, unsigned Width, bool LittleEndian) {
 } // namespace
 
 //===----------------------------------------------------------------------===//
-// Shared entry-instrumentation state (EJitAsanState.h).
+// Shared entry-instrumentation state (EJitDsanState.h).
 //
 // One blob for every core: emitted entry stubs call the gate and the
 // mismatch hook from whichever core executes the specialized function, so
@@ -54,18 +54,18 @@ uint64_t readWatch(uintptr_t Address, unsigned Width, bool LittleEndian) {
 //===----------------------------------------------------------------------===//
 namespace llvm {
 namespace ejit {
-EJIT_SHARED_SECTION EJitAsanState gEJitAsanState;
+EJIT_SHARED_SECTION EJitDsanState gEJitDsanState;
 } // namespace ejit
 } // namespace llvm
 
 #ifdef EJIT_FREESTANDING
 extern "C" {
-EJitAsanCell __ejit_asan_cell; // Per-core private by the platform.
+EJitDsanCell __ejit_dsan_cell; // Per-core private by the platform.
 }
 #else
 namespace llvm {
 namespace ejit {
-EJitAsanCell gEJitAsanHostCells[EJIT_ASAN_MAX_CORES];
+EJitDsanCell gEJitDsanHostCells[EJIT_DSAN_MAX_CORES];
 } // namespace ejit
 } // namespace llvm
 #endif
@@ -73,15 +73,15 @@ EJitAsanCell gEJitAsanHostCells[EJIT_ASAN_MAX_CORES];
 namespace llvm {
 namespace ejit {
 
-uint32_t ejitAsanClaimSlot(StringRef FunctionName) {
-  EJitAsanState &St = gEJitAsanState;
+uint32_t ejitDsanClaimSlot(StringRef FunctionName) {
+  EJitDsanState &St = gEJitDsanState;
   const uint32_t Used = St.slotsUsed.loadRelaxed();
   for (uint32_t I = 0; I < Used; ++I)
     if (FunctionName == St.slots[I].name)
       return I;
-  if (Used < EJIT_ASAN_MAX_SLOTS) {
-    EJitAsanSlot &S = St.slots[Used];
-    ejitAsanCopyName(S.name, sizeof(S.name), FunctionName);
+  if (Used < EJIT_DSAN_MAX_SLOTS) {
+    EJitDsanSlot &S = St.slots[Used];
+    ejitDsanCopyName(S.name, sizeof(S.name), FunctionName);
     S.activeSites.storeRelaxed(0);
     St.slotsUsed.storeRelease(Used + 1);
     return Used;
@@ -90,57 +90,57 @@ uint32_t ejitAsanClaimSlot(StringRef FunctionName) {
   // frees slots on retirement, so only a renamed dead slot is ever safe.
   // The reuse resets the per-function aggregates so the new function's
   // status and the rank rotation start from a clean slate.
-  for (uint32_t I = 0; I < EJIT_ASAN_MAX_SLOTS; ++I)
+  for (uint32_t I = 0; I < EJIT_DSAN_MAX_SLOTS; ++I)
     if (St.slots[I].activeSites.loadRelaxed() == 0) {
-      EJitAsanSlot &S = St.slots[I];
-      ejitAsanCopyName(S.name, sizeof(S.name), FunctionName);
+      EJitDsanSlot &S = St.slots[I];
+      ejitDsanCopyName(S.name, sizeof(S.name), FunctionName);
       S.boundCount.storeRelaxed(0);
       S.scans.storeRelaxed(0);
       return I;
     }
-  return kEJitAsanNoSlot;
+  return kEJitDsanNoSlot;
 }
 
-void ejitAsanSetSlotBound(uint32_t Slot, uint32_t Bound) {
-  if (Slot >= EJIT_ASAN_MAX_SLOTS || Bound == 0)
+void ejitDsanSetSlotBound(uint32_t Slot, uint32_t Bound) {
+  if (Slot >= EJIT_DSAN_MAX_SLOTS || Bound == 0)
     return;
-  EJitAsanSlot &S = gEJitAsanState.slots[Slot];
+  EJitDsanSlot &S = gEJitDsanState.slots[Slot];
   uint32_t Cur = S.boundCount.loadRelaxed();
   while (Bound > Cur && !S.boundCount.compareExchange(Cur, Bound))
     if (Cur >= Bound)
       break; // Lost the race to a writer that already raised the maximum.
 }
 
-uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
+uint32_t ejitDsanPublishSite(uint32_t Slot, StringRef Function,
                              StringRef Period, uint8_t Kind, uint8_t Tier,
                              uint8_t ArgNo, uint8_t Width, uint8_t FieldAlign,
                              uint64_t ByteOffset, uint64_t Expected) {
-  EJitAsanState &St = gEJitAsanState;
+  EJitDsanState &St = gEJitDsanState;
   const uint32_t Id = St.siteCounter.loadRelaxed();
-  if (Id >= EJIT_ASAN_MAX_SITES) {
+  if (Id >= EJIT_DSAN_MAX_SITES) {
     // The FULL marker: one counter in the blob answers "was the budget
     // enough" from any core's dump.
     St.sitesDropped.fetchAddRelaxed(1);
-    if (Slot < EJIT_ASAN_MAX_SLOTS)
+    if (Slot < EJIT_DSAN_MAX_SLOTS)
       St.slots[Slot].sitesDropped.fetchAddRelaxed(1);
-    return kEJitAsanNoSite;
+    return kEJitDsanNoSite;
   }
   St.siteCounter.storeRelaxed(Id + 1);
-  EJitAsanSlot &Sl = St.slots[Slot];
+  EJitDsanSlot &Sl = St.slots[Slot];
   // Dedup the period name into the slot's table; a site stores the index.
   uint8_t PeriodId = 0;
-  for (; PeriodId < kEJitAsanMaxPeriodsPerSlot; ++PeriodId) {
+  for (; PeriodId < kEJitDsanMaxPeriodsPerSlot; ++PeriodId) {
     if (Sl.periods[PeriodId][0] == '\0') {
-      ejitAsanCopyName(Sl.periods[PeriodId], sizeof(Sl.periods[PeriodId]),
+      ejitDsanCopyName(Sl.periods[PeriodId], sizeof(Sl.periods[PeriodId]),
                        Period);
       break;
     }
     if (Period == Sl.periods[PeriodId])
       break;
   }
-  if (PeriodId == kEJitAsanMaxPeriodsPerSlot)
+  if (PeriodId == kEJitDsanMaxPeriodsPerSlot)
     PeriodId = 0; // Table full: join to the first name (display-only).
-  EJitAsanSite &S = St.sites[Id];
+  EJitDsanSite &S = St.sites[Id];
   S.slot = static_cast<uint8_t>(Slot);
   S.periodId = PeriodId;
   S.kind = Kind;
@@ -172,15 +172,15 @@ uint32_t ejitAsanPublishSite(uint32_t Slot, StringRef Function,
 namespace {
 // Rotate the core's schedule to the next live slot: the completion path of
 // the scan budget and the stall watchdog share this step.
-void ejitAsanHandoff(EJitAsanCell &C) {
+void ejitDsanHandoff(EJitDsanCell &C) {
   const uint32_t ServedSlot = C.active - 1;
-  uint32_t Used = gEJitAsanState.slotsUsed.loadRelaxed();
+  uint32_t Used = gEJitDsanState.slotsUsed.loadRelaxed();
   if (Used <= ServedSlot)
     Used = ServedSlot + 1; // A stale slotsUsed read must not clip the search.
   uint32_t Next = ServedSlot;
   for (uint32_t Off = 1; Off <= Used; ++Off) {
     const uint32_t Cand = (ServedSlot + Off) % Used;
-    if (gEJitAsanState.slots[Cand].boundCount.loadRelaxed() != 0) {
+    if (gEJitDsanState.slots[Cand].boundCount.loadRelaxed() != 0) {
       Next = Cand;
       break;
     }
@@ -188,7 +188,7 @@ void ejitAsanHandoff(EJitAsanCell &C) {
   if (Next <= ServedSlot)
     ++C.sweeps; // Wrapped the table, or re-armed the only live slot.
   C.active = Next + 1;
-  C.bound = gEJitAsanState.slots[Next].boundCount.loadRelaxed();
+  C.bound = gEJitDsanState.slots[Next].boundCount.loadRelaxed();
   C.scans = 0;
   C.nextRank = 0;
   C.countdown = 0; // The next function's first call scans immediately.
@@ -199,31 +199,31 @@ void ejitAsanHandoff(EJitAsanCell &C) {
 /// Entry-scan gate, one call per instrumented function entry. Each core
 /// runs its own serial schedule: at most one function slot is active per
 /// core at a time, and a core only hands the slot over once it has
-/// completed EJIT_ASAN_SCANS_PER_FUNCTION scans of it. Between two scans
-/// the core skips EJIT_ASAN_SCAN_INTERVAL calls. A scan checks exactly one
+/// completed EJIT_DSAN_SCANS_PER_FUNCTION scans of it. Between two scans
+/// the core skips EJIT_DSAN_SCAN_INTERVAL calls. A scan checks exactly one
 /// bound argument of the active function (all its published fields), so
 /// the returned rank rotates 0..bound-1 across consecutive scans. Returns
 /// the rank to scan or -1 when this core is serving another function or
 /// the calling slot is not armable.
-extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
-  if (Slot >= EJIT_ASAN_MAX_SLOTS)
+extern "C" int32_t __ejit_dsan_gate(uint32_t Slot) {
+  if (Slot >= EJIT_DSAN_MAX_SLOTS)
     return -1; // Stale stub with an out-of-table id: never arm it.
 #ifdef EJIT_FREESTANDING
   // The cell is a plain global: this core's private instance, one constant
   // address, no identity lookup. The core id is only needed for the display
   // mirror below, at scan frequency.
-  EJitAsanCell &C = __ejit_asan_cell;
+  EJitDsanCell &C = __ejit_dsan_cell;
 #else
   const uint32_t Core = EJitCoreId::current();
-  if (Core >= EJIT_ASAN_MAX_CORES)
+  if (Core >= EJIT_DSAN_MAX_CORES)
     return -1; // Safely degraded: this core never checks.
-  EJitAsanCell &C = gEJitAsanHostCells[Core];
+  EJitDsanCell &C = gEJitDsanHostCells[Core];
 #endif
   if (C.active == 0) {
     // Idle core: arm the CALLING slot, but only when it is live — a dead
     // slot can never complete a scan budget and would wedge this core's
     // schedule forever.
-    const uint32_t Bound = gEJitAsanState.slots[Slot].boundCount.loadRelaxed();
+    const uint32_t Bound = gEJitDsanState.slots[Slot].boundCount.loadRelaxed();
     if (Bound == 0)
       return -1;
     C.active = Slot + 1;
@@ -236,12 +236,12 @@ extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
 #ifndef EJIT_FREESTANDING
     // Host stubs call the gate directly, so the bounce is counted here; the
     // freestanding stub counts inline and only calls on a trip.
-    if (EJIT_ASAN_WATCHDOG_CALLS != 0)
+    if (EJIT_DSAN_WATCHDOG_CALLS != 0)
       ++C.watchdog;
 #endif
-    if (EJIT_ASAN_WATCHDOG_CALLS != 0 &&
-        C.watchdog >= EJIT_ASAN_WATCHDOG_CALLS)
-      ejitAsanHandoff(C);
+    if (EJIT_DSAN_WATCHDOG_CALLS != 0 &&
+        C.watchdog >= EJIT_DSAN_WATCHDOG_CALLS)
+      ejitDsanHandoff(C);
     return -1; // This core is serving another function.
   }
   if (C.countdown != 0) {
@@ -250,12 +250,12 @@ extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
     // next scan, not a stall. Clearing here keeps the watchdog a
     // wedge detector (a round-robin over many functions never trips
     // it) while the cold-armed-function wedge still accumulates.
-    if (EJIT_ASAN_WATCHDOG_CALLS != 0)
+    if (EJIT_DSAN_WATCHDOG_CALLS != 0)
       C.watchdog = 0;
     return -1;
   }
   // Scan this call: one argument, all its fields.
-  C.countdown = EJIT_ASAN_SCAN_INTERVAL;
+  C.countdown = EJIT_DSAN_SCAN_INTERVAL;
   const uint32_t ServedSlot = C.active - 1;
   const int32_t Rank = static_cast<int32_t>(C.nextRank);
   C.nextRank = C.nextRank + 1 >= C.bound ? 0 : C.nextRank + 1;
@@ -263,14 +263,14 @@ extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
   if (C.checks != 0xFFFFFFFFu)
     ++C.checks;
   C.watchdog = 0; // Progress: the stall watchdog restarts here.
-  gEJitAsanState.slots[ServedSlot].scans.fetchAddRelaxed(1);
-  if (C.scans >= EJIT_ASAN_SCANS_PER_FUNCTION)
-    ejitAsanHandoff(C);
+  gEJitDsanState.slots[ServedSlot].scans.fetchAddRelaxed(1);
+  if (C.scans >= EJIT_DSAN_SCANS_PER_FUNCTION)
+    ejitDsanHandoff(C);
 #ifdef EJIT_FREESTANDING
   const uint32_t Core = EJitCoreId::current(); // Display mirror only.
 #endif
-  if (Core < EJIT_ASAN_MAX_CORES)
-    ejitAsanPublishShadow(gEJitAsanState.cellShadow[Core], C);
+  if (Core < EJIT_DSAN_MAX_CORES)
+    ejitDsanPublishShadow(gEJitDsanState.cellShadow[Core], C);
   return Rank;
 }
 
@@ -278,15 +278,15 @@ extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
 /// site's kind dispatches the protocol: a folded site records a mismatch
 /// against the baked constant; a drift site records an observation against
 /// the last-seen baseline — a change is annotation evidence, never a fault.
-extern "C" void __ejit_asan_mismatch(uint32_t SiteId, const void *Arg,
+extern "C" void __ejit_dsan_mismatch(uint32_t SiteId, const void *Arg,
                                      uint64_t ValueSeen) {
-  if (SiteId >= EJIT_ASAN_MAX_SITES)
+  if (SiteId >= EJIT_DSAN_MAX_SITES)
     return;
-  EJitAsanSite &S = gEJitAsanState.sites[SiteId];
+  EJitDsanSite &S = gEJitDsanState.sites[SiteId];
   if (S.published.loadAcquire() == 0)
     return;
-  EJitAsanSticky &R = gEJitAsanState.sticky[SiteId];
-  if (S.kind == kEJitAsanKindDrift) {
+  EJitDsanSticky &R = gEJitDsanState.sticky[SiteId];
+  if (S.kind == kEJitDsanKindDrift) {
     if (R.samples.loadRelaxed() != 0xFFFFFFFFu)
       R.samples.fetchAddRelaxed(1);
     uint64_t Cur = R.lastSeen.loadRelaxed();
@@ -326,7 +326,7 @@ extern "C" void __ejit_asan_mismatch(uint32_t SiteId, const void *Arg,
   }
 }
 
-bool EJitAsan::sameRequest(const EJitCompileRequest &A,
+bool EJitDsan::sameRequest(const EJitCompileRequest &A,
                                      const EJitCompileRequest &B) {
   if (A.funcIndex != B.funcIndex || A.numDims != B.numDims ||
       A.generation != B.generation)
@@ -339,7 +339,7 @@ bool EJitAsan::sameRequest(const EJitCompileRequest &A,
   return true;
 }
 
-void EJitAsan::mergeAnnotatedFields(const EJitAsanCapture &Capture) {
+void EJitDsan::mergeAnnotatedFields(const EJitDsanCapture &Capture) {
   // Boot-lifetime table, address-deduped across compiles.
   unsigned Dropped = 0;
   for (const auto &AF : Capture.annotatedFields) {
@@ -354,7 +354,7 @@ void EJitAsan::mergeAnnotatedFields(const EJitAsanCapture &Capture) {
         ++Dropped;
         continue;
       }
-      EJitAsanFullSite FS;
+      EJitDsanFullSite FS;
       FS.object = AF.object;
       FS.period = AF.period;
       FS.base = AF.base;
@@ -381,20 +381,20 @@ void EJitAsan::mergeAnnotatedFields(const EJitAsanCapture &Capture) {
     }
   if (Dropped) {
     driftDropped_ += Dropped;
-    EJIT_DIAG("[EJIT-ASAN] capture DROPPED: full-scope site budget full "
+    EJIT_DIAG("[EJIT-DSAN] capture DROPPED: full-scope site budget full "
               "(cap=%u dropped=%u)",
               MaxFullSites, Dropped);
   }
 }
 
-void EJitAsan::onCompiled(const EJitCompileRequest &Req, uintptr_t Fn,
-                                   EJitAsanCapture Capture) {
+void EJitDsan::onCompiled(const EJitCompileRequest &Req, uintptr_t Fn,
+                                   EJitDsanCapture Capture) {
   // Backfill the version generation on the emitted entry sites now that the
   // request identity is known; the pipeline-end emitter publishes them
   // during the compile itself.
   for (const auto &EF : Capture.entryFolds)
-    if (EF.siteId != kEJitAsanNoSite)
-      gEJitAsanState.sites[EF.siteId].gen = Req.generation;
+    if (EF.siteId != kEJitDsanNoSite)
+      gEJitDsanState.sites[EF.siteId].gen = Req.generation;
   // Full-scope tier: merged regardless of the version lifecycle.
   mergeAnnotatedFields(Capture);
   driftUncovered_ += Capture.driftUncovered;
@@ -405,7 +405,7 @@ void EJitAsan::onCompiled(const EJitCompileRequest &Req, uintptr_t Fn,
     dropped_ += Capture.watches.size() + Capture.uncovered + Capture.dropped;
     // Budget failures must be discoverable at compile time, not only in a
     // later dump: one line per dropped capture (rare anomaly, not scanning).
-    EJIT_DIAG("[EJIT-ASAN] capture DROPPED: version budget full "
+    EJIT_DIAG("[EJIT-DSAN] capture DROPPED: version budget full "
               "(tracked=%llu cap=%u) fn=%u watches=%u uncovered=%u",
               (unsigned long long)(pending_.size() + live_.size()),
               MaxVersions, stripReqTier(Req.funcIndex),
@@ -419,9 +419,9 @@ void EJitAsan::onCompiled(const EJitCompileRequest &Req, uintptr_t Fn,
     ++Trimmed;
   }
   if (Capture.dropped) {
-    // Either the per-capture fold cap (EJitAsanCapture::MaxWatches)
+    // Either the per-capture fold cap (EJitDsanCapture::MaxWatches)
     // or the global watch budget trimmed this capture.
-    EJIT_DIAG("[EJIT-ASAN] capture TRIMMED: dropped=%u (global watch "
+    EJIT_DIAG("[EJIT-DSAN] capture TRIMMED: dropped=%u (global watch "
               "budget trim=%u, retained=%u+%llu cap=%u) fn=%u",
               Capture.dropped, Trimmed, retainedWatches_,
               (unsigned long long)Capture.watches.size(), MaxWatches,
@@ -439,7 +439,7 @@ void EJitAsan::onCompiled(const EJitCompileRequest &Req, uintptr_t Fn,
   pending_.push_back({Identity, Fn, std::move(Capture)});
 }
 
-void EJitAsan::onPublished(const EJitCompileRequest &Req,
+void EJitDsan::onPublished(const EJitCompileRequest &Req,
                                     bool Published) {
   for (auto I = pending_.begin(); I != pending_.end(); ++I) {
     if (!sameRequest(I->request, Req))
@@ -461,7 +461,7 @@ void EJitAsan::onPublished(const EJitCompileRequest &Req,
   }
 }
 
-void EJitAsan::dropCurrent() {
+void EJitDsan::dropCurrent() {
   auto &Current = live_[cursor_];
   for (const auto &W : Current.capture.watches) {
     activeProbes_ -= W.addresses.size();
@@ -477,7 +477,7 @@ void EJitAsan::dropCurrent() {
   ++retired_;
 }
 
-void EJitAsan::advance() {
+void EJitDsan::advance() {
   if (++cursor_ == live_.size())
     cursor_ = 0;
 }
@@ -489,10 +489,10 @@ namespace {
 // the worker heartbeat without a per-row cost. A dump of 20000 unchanged
 // sites at INFO no longer blocks for minutes of pure delay.
 constexpr unsigned kSilentRowBatch = 256;
-bool asanRowPrintsAtVerbose() { return gEJitDiagLevel >= EJIT_LOG_LVL_VERBOSE; }
+bool dsanRowPrintsAtVerbose() { return gEJitDiagLevel >= EJIT_LOG_LVL_VERBOSE; }
 } // namespace
 
-void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
+void EJitDsan::printRecordedRows(VerifyYieldFn Yield,
                                            void *YieldCtx) const {
   unsigned SilentRows = 0; // Batched pacing for rows silenced at this level.
   // Dump-only console output. Every location that has EVER mismatched is
@@ -533,7 +533,7 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
                                      : "value";
         if (W.freeArg != 0xFF)
           EJIT_DIAG_RAW(
-              "[EJIT-ASAN] MISMATCH tier=%u gen=%u "
+              "[EJIT-DSAN] MISMATCH tier=%u gen=%u "
               "dims=%u:%u@%u,%u:%u@%u,%u:%u@%u,%u:%u@%u "
               "period=%s fn=%s object=%s@0x%llx offset=0x%llx src=arg%u "
               "residue=%u/%llu kind=%s expected=0x%llx first=0x%llx "
@@ -552,7 +552,7 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
               W.count[R], W.samples[R], Rate / 10u, Rate % 10u);
         else
           EJIT_DIAG_RAW(
-              "[EJIT-ASAN] MISMATCH tier=%u gen=%u "
+              "[EJIT-DSAN] MISMATCH tier=%u gen=%u "
               "dims=%u:%u@%u,%u:%u@%u,%u:%u@%u,%u:%u@%u "
               "period=%s fn=%s object=%s@0x%llx offset=0x%llx src=const "
               "residue=%u/%llu kind=%s expected=0x%llx first=0x%llx "
@@ -582,18 +582,18 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
   // annotation does not hold. A changed site prints its core row at INFO
   // plus a forensic detail line at VERBOSE; a never-changed site prints at
   // VERBOSE only (the stats line carries the aggregate).
-  const uint32_t Sites = gEJitAsanState.siteCounter.loadRelaxed();
-  for (uint32_t Si = 0; Si < Sites && Si < EJIT_ASAN_MAX_SITES; ++Si) {
-    const EJitAsanSite &S = gEJitAsanState.sites[Si];
+  const uint32_t Sites = gEJitDsanState.siteCounter.loadRelaxed();
+  for (uint32_t Si = 0; Si < Sites && Si < EJIT_DSAN_MAX_SITES; ++Si) {
+    const EJitDsanSite &S = gEJitDsanState.sites[Si];
     if (S.published.loadAcquire() == 0)
       continue;
     // Slim sites store a slot join; resolve the names through it.
-    const EJitAsanSlot &Sl =
-        gEJitAsanState.slots[S.slot < EJIT_ASAN_MAX_SLOTS ? S.slot : 0];
+    const EJitDsanSlot &Sl =
+        gEJitDsanState.slots[S.slot < EJIT_DSAN_MAX_SLOTS ? S.slot : 0];
     const char *PeriodName =
-        S.periodId < kEJitAsanMaxPeriodsPerSlot ? Sl.periods[S.periodId] : "";
-    const EJitAsanSticky &R = gEJitAsanState.sticky[Si];
-    if (S.kind == kEJitAsanKindDrift) {
+        S.periodId < kEJitDsanMaxPeriodsPerSlot ? Sl.periods[S.periodId] : "";
+    const EJitDsanSticky &R = gEJitDsanState.sticky[Si];
+    if (S.kind == kEJitDsanKindDrift) {
       const unsigned Recorded = R.recorded.loadAcquire();
       if (Recorded == 1)
         continue; // Caught mid-freeze.
@@ -602,13 +602,13 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
       if (Recorded == 0) {
         // Never changed: VERBOSE only; no diverging member to name.
         EJIT_DIAG_VERBOSE(
-            "[EJIT-ASAN] DRIFT period=%s fn=%s "
+            "[EJIT-DSAN] DRIFT period=%s fn=%s "
             "offset=0x%llx src=bound%u kind=drift initial=0x%llx last=0x%llx "
             "changes=%u samples=%u",
             PeriodName, Sl.name, (unsigned long long)S.byteOffset,
             S.argNo, (unsigned long long)S.expected,
             (unsigned long long)R.lastSeen.loadRelaxed(), Changes, Samples);
-        if (asanRowPrintsAtVerbose()) {
+        if (dsanRowPrintsAtVerbose()) {
           if (Yield)
             Yield(YieldCtx, YieldDelayTicks);
         } else if (Yield && ++SilentRows % kSilentRowBatch == 0) {
@@ -617,7 +617,7 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
         continue;
       }
       EJIT_DIAG_RAW(
-          "[EJIT-ASAN] DRIFT period=%s fn=%s object=bound@0x%llx "
+          "[EJIT-DSAN] DRIFT period=%s fn=%s object=bound@0x%llx "
           "offset=0x%llx src=bound%u kind=drift initial=0x%llx last=0x%llx "
           "changes=%u samples=%u",
           PeriodName, Sl.name, (unsigned long long)R.firstArg,
@@ -625,7 +625,7 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
           (unsigned long long)S.expected,
           (unsigned long long)R.lastSeen.loadRelaxed(), Changes, Samples);
       EJIT_DIAG_VERBOSE(
-          "[EJIT-ASAN] DRIFT-DETAIL fn=%s offset=0x%llx first=0x%llx "
+          "[EJIT-DSAN] DRIFT-DETAIL fn=%s offset=0x%llx first=0x%llx "
           "tier=%u gen=%u",
           Sl.name, (unsigned long long)S.byteOffset,
           (unsigned long long)R.firstValue, S.tier, S.gen);
@@ -639,7 +639,7 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
     if (Count > 0xFFFF)
       Count = 0xFFFF;
     EJIT_DIAG_RAW(
-        "[EJIT-ASAN] MISMATCH tier=%u gen=%u period=%s fn=%s "
+        "[EJIT-DSAN] MISMATCH tier=%u gen=%u period=%s fn=%s "
         "object=bound@0x%llx offset=0x%llx src=bound%u kind=entry "
         "expected=0x%llx first=0x%llx count=%u",
         S.tier, S.gen, PeriodName, Sl.name,
@@ -657,15 +657,15 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
   // sampled here, and the version watch rows carry their evidence
   // (MISMATCH on divergence).
   for (size_t Fi = 0; Fi < fullSites_.size(); ++Fi) {
-    const EJitAsanFullSite &FS = fullSites_[Fi];
+    const EJitDsanFullSite &FS = fullSites_[Fi];
     if (FS.folded) {
       EJIT_DIAG_VERBOSE(
-          "[EJIT-ASAN] DRIFT period=%s object=%s@0x%llx offset=0x%llx "
+          "[EJIT-DSAN] DRIFT period=%s object=%s@0x%llx offset=0x%llx "
           "instance=%u/%u src=metadata kind=folded-covered",
           FS.period.c_str(), FS.object.c_str(),
           (unsigned long long)FS.base, (unsigned long long)FS.offset,
           FS.instance, FS.instanceCount);
-      if (asanRowPrintsAtVerbose()) {
+      if (dsanRowPrintsAtVerbose()) {
         if (Yield)
           Yield(YieldCtx, YieldDelayTicks);
       } else if (Yield && ++SilentRows % kSilentRowBatch == 0) {
@@ -675,7 +675,7 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
     }
     if (FS.changes) {
       EJIT_DIAG_RAW(
-          "[EJIT-ASAN] DRIFT period=%s object=%s@0x%llx offset=0x%llx "
+          "[EJIT-DSAN] DRIFT period=%s object=%s@0x%llx offset=0x%llx "
           "instance=%u/%u src=metadata kind=drift initial=0x%llx "
           "last=0x%llx changes=%u samples=%u",
           FS.period.c_str(), FS.object.c_str(),
@@ -683,7 +683,7 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
           FS.instance, FS.instanceCount, (unsigned long long)FS.initial,
           (unsigned long long)FS.lastSeen, FS.changes, FS.samples);
       EJIT_DIAG_VERBOSE(
-          "[EJIT-ASAN] DRIFT-DETAIL object=%s@0x%llx offset=0x%llx "
+          "[EJIT-DSAN] DRIFT-DETAIL object=%s@0x%llx offset=0x%llx "
           "instance=%u/%u first=0x%llx",
           FS.object.c_str(), (unsigned long long)FS.base,
           (unsigned long long)FS.offset, FS.instance, FS.instanceCount,
@@ -691,14 +691,14 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
     } else {
       // Never changed: full visibility at VERBOSE only.
       EJIT_DIAG_VERBOSE(
-          "[EJIT-ASAN] DRIFT period=%s object=%s@0x%llx offset=0x%llx "
+          "[EJIT-DSAN] DRIFT period=%s object=%s@0x%llx offset=0x%llx "
           "instance=%u/%u src=metadata kind=drift initial=0x%llx "
           "last=0x%llx changes=%u samples=%u",
           FS.period.c_str(), FS.object.c_str(),
           (unsigned long long)FS.base, (unsigned long long)FS.offset,
           FS.instance, FS.instanceCount, (unsigned long long)FS.initial,
           (unsigned long long)FS.lastSeen, FS.changes, FS.samples);
-      if (!asanRowPrintsAtVerbose() && Yield &&
+      if (!dsanRowPrintsAtVerbose() && Yield &&
           ++SilentRows % kSilentRowBatch != 0)
         continue;
     }
@@ -707,7 +707,7 @@ void EJitAsan::printRecordedRows(VerifyYieldFn Yield,
   }
 }
 
-void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
+void EJitDsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
   unsigned Recorded = 0;
   for (const auto &V : live_)
     for (const auto &W : V.capture.watches)
@@ -725,14 +725,14 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
   uint64_t EntryChecks = 0, EntryFoldedSites = 0, EntryDriftSites = 0,
            EntryDriftChanged = 0, EntryDriftChecks = 0;
   // A single counter needs no row snapshot. A busy core still contributes.
-  for (const auto &Raw : gEJitAsanState.cellShadow)
+  for (const auto &Raw : gEJitDsanState.cellShadow)
     EntryChecks += Raw.checks.loadRelaxed();
-  const uint32_t Sites = gEJitAsanState.siteCounter.loadRelaxed();
-  for (uint32_t Si = 0; Si < Sites && Si < EJIT_ASAN_MAX_SITES; ++Si) {
-    if (!gEJitAsanState.sites[Si].published.loadAcquire())
+  const uint32_t Sites = gEJitDsanState.siteCounter.loadRelaxed();
+  for (uint32_t Si = 0; Si < Sites && Si < EJIT_DSAN_MAX_SITES; ++Si) {
+    if (!gEJitDsanState.sites[Si].published.loadAcquire())
       continue;
-    const EJitAsanSticky &R = gEJitAsanState.sticky[Si];
-    if (gEJitAsanState.sites[Si].kind == kEJitAsanKindDrift) {
+    const EJitDsanSticky &R = gEJitDsanState.sticky[Si];
+    if (gEJitDsanState.sites[Si].kind == kEJitDsanKindDrift) {
       EntryDriftChecks += R.samples.loadRelaxed();
       ++EntryDriftSites;
       EntryDriftChanged += R.recorded.loadAcquire() >= 2;
@@ -753,12 +753,12 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
   }
   const bool FullSites = fullSites_.size() >= MaxFullSites;
   // The dormant folded tier prints only when it has something to report —
-  // in no-fold ASAN mode that is never, and an all-zero line is noise.
+  // in no-fold DSAN mode that is never, and an all-zero line is noise.
   if (live_.size() || pending_.size() || retainedWatches_ || checks_ ||
       mismatchSamples_ || Recorded || uncovered_ || dropped_ ||
       blockedRoot_ || retired_)
     EJIT_DIAG_RAW(
-        "[EJIT-ASAN] probe: versions=%llu staged=%llu watches=%u/%u%s "
+        "[EJIT-DSAN] probe: versions=%llu staged=%llu watches=%u/%u%s "
         "checked_active=%llu/%llu checks=%llu mismatch_samples=%llu "
         "rate=%u.%u%% recorded=%u uncovered=%llu dropped=%llu "
         "blocked_root=%llu retired=%llu",
@@ -772,7 +772,7 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
         Recorded, (unsigned long long)uncovered_, (unsigned long long)dropped_,
         (unsigned long long)blockedRoot_, (unsigned long long)retired_);
   EJIT_DIAG_RAW(
-      "[EJIT-ASAN] drift: entry_checks=%llu entry_folded_sites=%llu "
+      "[EJIT-DSAN] drift: entry_checks=%llu entry_folded_sites=%llu "
       "entry_drift_sites=%llu entry_drift_changed=%llu "
       "entry_drift_checks=%llu entry_sites=%u/%d%s entry_sites_dropped=%llu "
       "entry_slots_dropped=%llu "
@@ -784,13 +784,13 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
       (unsigned long long)EntryDriftSites,
       (unsigned long long)EntryDriftChanged,
       (unsigned long long)EntryDriftChecks,
-      gEJitAsanState.siteCounter.loadRelaxed(), EJIT_ASAN_MAX_SITES,
-      (gEJitAsanState.siteCounter.loadRelaxed() >= EJIT_ASAN_MAX_SITES ||
-       gEJitAsanState.sitesDropped.loadRelaxed())
+      gEJitDsanState.siteCounter.loadRelaxed(), EJIT_DSAN_MAX_SITES,
+      (gEJitDsanState.siteCounter.loadRelaxed() >= EJIT_DSAN_MAX_SITES ||
+       gEJitDsanState.sitesDropped.loadRelaxed())
           ? " FULL"
           : "",
-      (unsigned long long)gEJitAsanState.sitesDropped.loadRelaxed(),
-      (unsigned long long)gEJitAsanState.slotsDropped.loadRelaxed(),
+      (unsigned long long)gEJitDsanState.sitesDropped.loadRelaxed(),
+      (unsigned long long)gEJitDsanState.slotsDropped.loadRelaxed(),
       (unsigned long long)fullSites_.size(), MaxFullSites,
       FullSites ? " FULL" : "", (unsigned long long)FullscopeFolded,
       (unsigned long long)FullscopeChanged, (unsigned long long)FullscopeSamples,
@@ -801,7 +801,7 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
     Yield(YieldCtx, YieldDelayTicks);
 }
 
-void EJitAsan::scanSlice(const EJitSharedTaskPool &Pool,
+void EJitDsan::scanSlice(const EJitSharedTaskPool &Pool,
                                    VerifyYieldFn Yield, void *YieldCtx) {
   bool Worked = false;
   for (unsigned N = 0; N < StepBudget && !live_.empty(); ++N) {
@@ -809,15 +809,15 @@ void EJitAsan::scanSlice(const EJitSharedTaskPool &Pool,
     // Interleave a platform tick inside one slice so a print-heavy dump or a
     // large configured step budget cannot starve the worker's heartbeat
     // (bare-metal watchdog) between the loop's own per-round yields.
-    if (Yield && EJIT_ASAN_YIELD_EVERY &&
-        N % EJIT_ASAN_YIELD_EVERY == 0 && N != 0)
+    if (Yield && EJIT_DSAN_YIELD_EVERY &&
+        N % EJIT_DSAN_YIELD_EVERY == 0 && N != 0)
       Yield(YieldCtx, YieldDelayTicks);
     // References are taken fresh every step: during a direct dump these
     // in-slice yields let the worker task consume compiles, and a completed
     // compile appends to live_ (reallocating it), so nothing may be held
     // across a yield.
     auto &V = live_[cursor_];
-    auto IsLive = Pool.asanLive(V.request, V.function);
+    auto IsLive = Pool.dsanLive(V.request, V.function);
     if (!IsLive || !*IsLive) {
       if (IsLive)
         dropCurrent();
@@ -838,7 +838,7 @@ void EJitAsan::scanSlice(const EJitSharedTaskPool &Pool,
       Root = __atomic_load_n(PointerSlot, __ATOMIC_ACQUIRE);
       ChangedRoot = Root != W.expectedRoot;
     }
-    IsLive = Pool.asanLive(V.request, V.function);
+    IsLive = Pool.dsanLive(V.request, V.function);
     if (!IsLive || !*IsLive) {
       if (IsLive)
         dropCurrent();
@@ -885,12 +885,12 @@ void EJitAsan::scanSlice(const EJitSharedTaskPool &Pool,
   // destroy the long-run evidence).
   for (unsigned N = 0; N < StepBudget && !fullSites_.empty(); ++N) {
     Worked = true;
-    if (Yield && EJIT_ASAN_YIELD_EVERY &&
-        N % EJIT_ASAN_YIELD_EVERY == 0 && N != 0)
+    if (Yield && EJIT_DSAN_YIELD_EVERY &&
+        N % EJIT_DSAN_YIELD_EVERY == 0 && N != 0)
       Yield(YieldCtx, YieldDelayTicks);
     // Fresh reference each step: a yield lets the worker consume compiles
     // whose merges append to (and may reallocate) fullSites_.
-    EJitAsanFullSite &FS = fullSites_[fullCursor_];
+    EJitDsanFullSite &FS = fullSites_[fullCursor_];
     if (++fullCursor_ == fullSites_.size()) {
       fullCursor_ = 0;
       ++fullSweeps_;
@@ -916,7 +916,7 @@ void EJitAsan::scanSlice(const EJitSharedTaskPool &Pool,
     Yield(YieldCtx, YieldDelayTicks);
 }
 
-void EJitAsan::idle(const EJitSharedTaskPool &Pool,
+void EJitDsan::idle(const EJitSharedTaskPool &Pool,
                               VerifyYieldFn Yield, void *YieldCtx) {
   // Periodic worker path: never prints, and stands down entirely while a
   // direct dump is printing on this core.
@@ -928,7 +928,7 @@ void EJitAsan::idle(const EJitSharedTaskPool &Pool,
   scanSlice(Pool, Yield, YieldCtx);
 }
 
-bool EJitAsan::dumpNow(const EJitSharedTaskPool &Pool,
+bool EJitDsan::dumpNow(const EJitSharedTaskPool &Pool,
                                  VerifyYieldFn Yield, void *YieldCtx) {
   // Direct report: run in the CALLER's context (the worker core) and return
   // only when the whole report is out — one scan slice, then one row per

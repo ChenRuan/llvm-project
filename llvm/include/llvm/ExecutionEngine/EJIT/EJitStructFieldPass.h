@@ -13,7 +13,7 @@
 
 namespace llvm::ejit {
 
-struct EJitAsanCapture;
+struct EJitDsanCapture;
 
 /// PASS6: JIT-time specialization pass. Scans the module for load instructions
 /// with !ejit.period_const metadata, reads the actual runtime values from process
@@ -25,18 +25,18 @@ public:
   using EJitFieldFoldSupport::EJitFieldFoldSupport;
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
 
-#ifdef EJIT_ASAN
-  void setAsanCapture(EJitAsanCapture *Capture) {
-    asanCapture_ = Capture;
+#ifdef EJIT_DSAN
+  void setDsanCapture(EJitDsanCapture *Capture) {
+    dsanCapture_ = Capture;
   }
 
-  /// ASAN mode keeps the version annotation-blind: period_const and
+  /// DSAN mode keeps the version annotation-blind: period_const and
   /// bound-pointee folds are suppressed so the business computation reads
   /// the real memory (dimension substitution — caller-provided runtime
   /// facts — still folds). Surviving annotated loads flow into the drift
   /// walk with the compile-time observed value as baseline.
-  void setAsanNoFoldLoads(bool NoFold) {
-    asanNoFoldLoads_ = NoFold;
+  void setDsanNoFoldLoads(bool NoFold) {
+    dsanNoFoldLoads_ = NoFold;
   }
 
   /// Final-module drift walk (pipeline end, BEFORE stub emission): classify
@@ -44,13 +44,13 @@ public:
   /// drift entry records, others count into driftUncovered with a reason —
   /// and enumerate every registered object's annotated fields into the
   /// capture for the full-scope probe watch.
-  void captureDriftSites(const Module &M, EJitAsanCapture &Capture) const;
+  void captureDriftSites(const Module &M, EJitDsanCapture &Capture) const;
 #endif
 
 private:
-#ifdef EJIT_ASAN
-  EJitAsanCapture *asanCapture_ = nullptr;
-  bool asanNoFoldLoads_ = false;
+#ifdef EJIT_DSAN
+  EJitDsanCapture *dsanCapture_ = nullptr;
+  bool dsanNoFoldLoads_ = false;
 #endif
 };
 } // namespace llvm::ejit

@@ -1,4 +1,4 @@
-//===-- EJitAsan.h - Worker-only substitution checks ---*- C++ -*-===//
+//===-- EJitDsan.h - Worker-only substitution checks ---*- C++ -*-===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -6,10 +6,10 @@
 //
 //===----------------------------------------------------------------------===//
 
-#ifndef LLVM_LIB_EXECUTIONENGINE_EJIT_EJITASAN_H
-#define LLVM_LIB_EXECUTIONENGINE_EJIT_EJITASAN_H
+#ifndef LLVM_LIB_EXECUTIONENGINE_EJIT_EJITDSAN_H
+#define LLVM_LIB_EXECUTIONENGINE_EJIT_EJITDSAN_H
 
-#include "EJitAsanState.h"
+#include "EJitDsanState.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ExecutionEngine/EJIT/EJitTaskPoolTypes.h"
@@ -19,45 +19,45 @@
 namespace llvm::ejit {
 
 // Scan pacing and budgets, overridable at build time (target-scoped
-// definitions on LLVMEJIT from the EJIT_ASAN_* CMake cache
+// definitions on LLVMEJIT from the EJIT_DSAN_* CMake cache
 // variables). The #ifndef defaults keep standalone consumers — including the
 // host unit tests, which drive idle() directly and rely on deterministic
 // budgets — independent of any board configuration.
 // Product clock calibration: 1 platform tick ~ 1 ms, so the default
 // IDLE_TICKS is one probe slice every ~5 seconds.
-#ifndef EJIT_ASAN_IDLE_TICKS
-#define EJIT_ASAN_IDLE_TICKS 5000
+#ifndef EJIT_DSAN_IDLE_TICKS
+#define EJIT_DSAN_IDLE_TICKS 5000
 #endif
-#ifndef EJIT_ASAN_STEP_BUDGET
-#define EJIT_ASAN_STEP_BUDGET 32
+#ifndef EJIT_DSAN_STEP_BUDGET
+#define EJIT_DSAN_STEP_BUDGET 32
 #endif
 // 0 disables in-slice yielding (tight-host builds only; leave >= 1 on the
 // board so a print-heavy dump slice cannot starve the watchdog heartbeat).
-#ifndef EJIT_ASAN_YIELD_EVERY
-#define EJIT_ASAN_YIELD_EVERY 8
+#ifndef EJIT_DSAN_YIELD_EVERY
+#define EJIT_DSAN_YIELD_EVERY 8
 #endif
 // Global budgets across all tracked versions: total watches (folded-load
 // sites, each with its residue addresses) and total simultaneous versions.
 // Overrun trims the NEWEST capture (existing watches are never evicted) and
 // counts into `dropped`; the stats line reports watches=<n>/<cap> with a FULL
 // marker once the budget is exhausted.
-#ifndef EJIT_ASAN_MAX_WATCHES
-#define EJIT_ASAN_MAX_WATCHES 81920
+#ifndef EJIT_DSAN_MAX_WATCHES
+#define EJIT_DSAN_MAX_WATCHES 81920
 #endif
-#ifndef EJIT_ASAN_MAX_VERSIONS
-#define EJIT_ASAN_MAX_VERSIONS 1024
+#ifndef EJIT_DSAN_MAX_VERSIONS
+#define EJIT_DSAN_MAX_VERSIONS 1024
 #endif
 // Full-scope drift watch: total (registered field instance) sites, merged
 // across every compile of the boot, deduplicated by address. Overrun drops
 // the newest capture's remaining sites with a log and counts into
 // drift_dropped.
-#ifndef EJIT_ASAN_MAX_FULLSITES
-#define EJIT_ASAN_MAX_FULLSITES 4096
+#ifndef EJIT_DSAN_MAX_FULLSITES
+#define EJIT_DSAN_MAX_FULLSITES 4096
 #endif
 
 class EJitSharedTaskPool;
 
-struct EJitAsanWatch {
+struct EJitDsanWatch {
   // Widest remainder domain a watch may enumerate (compile-side cap in
   // EJitStructFieldPass.cpp; arrays below are sized to it).
   static constexpr unsigned MaxResidues = 16;
@@ -102,15 +102,15 @@ struct EJitAsanWatch {
 // One bound fold eligible for the entry stub: a constant-offset fold through
 // a bound_ptr argument (modulus == 1). The specialized entry can re-load the
 // field through the CURRENT bound argument — the only place the current
-// family member is observable. siteId stays kEJitAsanNoSite until the
-// pipeline-end emitter publishes it (EJitOptimizer emitAsanEntryChecks).
+// family member is observable. siteId stays kEJitDsanNoSite until the
+// pipeline-end emitter publishes it (EJitOptimizer emitDsanEntryChecks).
 // A folded record compares the baked constant; a drift record (folded ==
 // false, from the final-module drift walk) observes against the value the
 // compile saw as its baseline.
-struct EJitAsanEntryFold {
+struct EJitDsanEntryFold {
   std::string function; // Owning function: the fold's load site lives here.
   std::string period;
-  uint32_t siteId = 0; // kEJitAsanNoSite until published
+  uint32_t siteId = 0; // kEJitDsanNoSite until published
   uint32_t argNo = 0;  // Bound-pointer argument index (of `function`).
   uint64_t byteOffset = 0;
   uint64_t expected = 0;
@@ -124,7 +124,7 @@ struct EJitAsanEntryFold {
 // the full-scope drift watch; independent of any fold, load, or version.
 // The probe merges these into its boot-lifetime site table and computes
 // instance addresses as registryBase + instance * stride + offset.
-struct EJitAsanAnnotatedField {
+struct EJitDsanAnnotatedField {
   std::string object;
   std::string period;
   uint64_t offset = 0;       // Field offset within one element.
@@ -140,7 +140,7 @@ struct EJitAsanAnnotatedField {
 // records value transfers as annotation-truthfulness evidence. Plain
 // fields: only the worker core (probe and dump run there) ever touches
 // them.
-struct EJitAsanFullSite {
+struct EJitDsanFullSite {
   std::string object;
   std::string period;
   uintptr_t base = 0;    // Registered object/array base (row identity).
@@ -162,20 +162,20 @@ struct EJitAsanFullSite {
 };
 
 // Compile-side only. No LLVM IR or borrowed calling arguments survive capture.
-struct EJitAsanCapture {
+struct EJitDsanCapture {
   static constexpr unsigned MaxWatches = 128;
-  std::vector<EJitAsanWatch> watches;
-  std::vector<EJitAsanEntryFold> entryFolds;
-  std::vector<EJitAsanAnnotatedField> annotatedFields;
+  std::vector<EJitDsanWatch> watches;
+  std::vector<EJitDsanEntryFold> entryFolds;
+  std::vector<EJitDsanAnnotatedField> annotatedFields;
   unsigned uncovered = 0;
   unsigned dropped = 0;
   unsigned driftUncovered = 0;
 };
 
-class EJitAsan {
+class EJitDsan {
 public:
   void onCompiled(const EJitCompileRequest &Req, uintptr_t Fn,
-                  EJitAsanCapture Capture);
+                  EJitDsanCapture Capture);
   void onPublished(const EJitCompileRequest &Req, bool Published);
 
   /// One throttled probe slice on the worker's periodic idle path. Normal
@@ -183,7 +183,7 @@ public:
   /// records and the global counters. Skipped while a direct dump is
   /// printing on this core.
   /// \p Yield, when non-null, feeds the platform tick: once per
-  /// EJIT_ASAN_YIELD_EVERY completed steps while scanning. The
+  /// EJIT_DSAN_YIELD_EVERY completed steps while scanning. The
   /// driver maps it to EJitSreTask::delay, the same primitive the worker
   /// loop's own per-round yield uses.
   using VerifyYieldFn = void (*)(void *Ctx, uint32_t Ticks);
@@ -205,13 +205,13 @@ private:
   struct Version {
     EJitCompileRequest request;
     uintptr_t function;
-    EJitAsanCapture capture;
+    EJitDsanCapture capture;
     unsigned watch = 0;
     unsigned residue = 0;
   };
   static bool sameRequest(const EJitCompileRequest &A,
                           const EJitCompileRequest &B);
-  void mergeAnnotatedFields(const EJitAsanCapture &Capture);
+  void mergeAnnotatedFields(const EJitDsanCapture &Capture);
   void dropCurrent();
   void advance();
   void scanSlice(const EJitSharedTaskPool &Pool, VerifyYieldFn Yield,
@@ -219,12 +219,12 @@ private:
   void printRecordedRows(VerifyYieldFn Yield, void *YieldCtx) const;
   void dump(VerifyYieldFn Yield, void *YieldCtx) const;
 
-  static constexpr unsigned MaxVersions = EJIT_ASAN_MAX_VERSIONS;
-  static constexpr unsigned MaxWatches = EJIT_ASAN_MAX_WATCHES;
-  static constexpr unsigned IdleTicks = EJIT_ASAN_IDLE_TICKS;
-  static constexpr unsigned StepBudget = EJIT_ASAN_STEP_BUDGET;
+  static constexpr unsigned MaxVersions = EJIT_DSAN_MAX_VERSIONS;
+  static constexpr unsigned MaxWatches = EJIT_DSAN_MAX_WATCHES;
+  static constexpr unsigned IdleTicks = EJIT_DSAN_IDLE_TICKS;
+  static constexpr unsigned StepBudget = EJIT_DSAN_STEP_BUDGET;
   // Verifier yield pacing, deliberately fixed (not a CMake knob): every
-  // platform yield the verifier makes — one per EJIT_ASAN_YIELD_EVERY
+  // platform yield the verifier makes — one per EJIT_DSAN_YIELD_EVERY
   // completed scan steps, after every printed problem row, and once after the
   // stats line — pauses this many platform ticks, so neither a large step
   // budget nor a long report can stress the console or the system.
@@ -233,8 +233,8 @@ private:
   size_t cursor_ = 0;
   // Full-scope drift watch: boot-lifetime field instances, address-deduped
   // across compiles, with their own scan cursor in the same slice budget.
-  static constexpr unsigned MaxFullSites = EJIT_ASAN_MAX_FULLSITES;
-  std::vector<EJitAsanFullSite> fullSites_;
+  static constexpr unsigned MaxFullSites = EJIT_DSAN_MAX_FULLSITES;
+  std::vector<EJitDsanFullSite> fullSites_;
   DenseMap<uintptr_t, uint32_t> fullIndex_;
   size_t fullCursor_ = 0;
   uint64_t fullSweeps_ = 0;

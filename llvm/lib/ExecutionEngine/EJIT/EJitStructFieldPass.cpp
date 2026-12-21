@@ -2,8 +2,8 @@
 
 #include "llvm/ExecutionEngine/EJIT/EJitStructFieldPass.h"
 #include "EJitFieldFoldUtils.h"
-#ifdef EJIT_ASAN
-#include "EJitAsan.h"
+#ifdef EJIT_DSAN
+#include "EJitDsan.h"
 #endif
 #include "llvm/ExecutionEngine/EJIT/EJitDiag.h"
 #include "llvm/IR/Constants.h"
@@ -53,11 +53,11 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
   SmallVector<Replacement, 8> Roots;
   SmallVector<LoadInst *, 16> PendingFields;
   SmallVector<Replacement, 16> replacements;
-#ifdef EJIT_ASAN
+#ifdef EJIT_DSAN
   auto Capture = [&](LoadInst &LI, Constant *C, FoldSource Source, bool Absolute,
                      const EJitFreeDimAssumptions *EffAssumed = nullptr) {
-    if (asanCapture_)
-      captureAsan(*asanCapture_, LI, C, Source, Absolute,
+    if (dsanCapture_)
+      captureDsan(*dsanCapture_, LI, C, Source, Absolute,
                           gvPeriodMap_, registry_, DL,
                           EffAssumed ? *EffAssumed : freeDimAssumptions_);
   };
@@ -86,15 +86,15 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
       // may_const fields. It has no may_const marker of its own, but replacing
       // it here exposes a concrete address to IPSCCP and later StructFieldPass
       // rounds, including when the field access lives in a non-inlined helper.
-#ifdef EJIT_ASAN
-      // ASAN mode suppresses the annotation-driven root bake too: a baked
+#ifdef EJIT_DSAN
+      // DSAN mode suppresses the annotation-driven root bake too: a baked
       // root pointer would let later address folding bake the pointee
       // fields, and the business computation must read the real memory.
-      if (!asanNoFoldLoads_)
+      if (!dsanNoFoldLoads_)
 #endif
       if (Constant *C = tryReplacePeriodPointerBase(
               LI, gvPeriodMap_, registry_, DL)) {
-#ifdef EJIT_ASAN
+#ifdef EJIT_DSAN
         Capture(*LI, C, {findRootGV(LI->getPointerOperand()), 0}, false);
 #endif
         Roots.push_back({LI, C});
@@ -112,9 +112,9 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
 #ifdef EJIT_DIAG_ENABLE
       ++periodConstLoads;
 #endif
-#ifdef EJIT_ASAN
-      if (asanNoFoldLoads_)
-        // ASAN mode: the annotated load survives into the version, and the
+#ifdef EJIT_DSAN
+      if (dsanNoFoldLoads_)
+        // DSAN mode: the annotated load survives into the version, and the
         // final drift walk captures it as an observation site with the
         // compile-time value as its baseline. Everything below (the fold
         // patterns and the fold-time capture) is annotation-truth-driven
@@ -127,14 +127,14 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
       // Try each access pattern in order.
       [[maybe_unused]] FoldSource Source;
       FoldSource *Observed = nullptr;
-#ifdef EJIT_ASAN
-      if (asanCapture_)
+#ifdef EJIT_DSAN
+      if (dsanCapture_)
         Observed = &Source;
 #endif
       Constant *C = tryReplacePeriodAbsoluteAddress(
           LI, F, gvPeriodMap_, periodConstFieldMap_, registry_, DL,
           freeDimAssumptions_, /*Witness=*/nullptr, Observed);
-#ifdef EJIT_ASAN
+#ifdef EJIT_DSAN
       const bool Absolute = C != nullptr;
 #endif
 
@@ -148,9 +148,9 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
                                      State.boundArguments, DL,
                                      freeDimAssumptions_);
           if (C) {
-#ifdef EJIT_ASAN
-            if (asanCapture_) {
-              captureBoundAsan(*asanCapture_, *LI, C,
+#ifdef EJIT_DSAN
+            if (dsanCapture_) {
+              captureBoundDsan(*dsanCapture_, *LI, C,
                                         State.view.rawPtr, State.view.size,
                                         State.periodName,
                                         State.boundArguments, DL,
@@ -191,7 +191,7 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
         C = tryReplaceIndirect(LI, PtrOp, gvPeriodMap_, registry_, DL);
 
       if (C) {
-#ifdef EJIT_ASAN
+#ifdef EJIT_DSAN
         if (!BoundFold)
           Capture(*LI, C, Source, Absolute);
 #endif
@@ -211,8 +211,8 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
   for (LoadInst *LI : PendingFields) {
     [[maybe_unused]] FoldSource Source;
     FoldSource *Observed = nullptr;
-#ifdef EJIT_ASAN
-    if (asanCapture_)
+#ifdef EJIT_DSAN
+    if (dsanCapture_)
       Observed = &Source;
 #endif
     Constant *C = Roots.empty() ? nullptr
@@ -220,7 +220,7 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
                                       LI, F, gvPeriodMap_, periodConstFieldMap_,
                                       registry_, DL, freeDimAssumptions_,
                                       /*Witness=*/nullptr, Observed);
-#ifdef EJIT_ASAN
+#ifdef EJIT_DSAN
     const bool Absolute = C != nullptr;
     // PHI-witness exports: the fold's source and the PHI binding the
     // residue enumeration must evaluate under (each feasible edge agrees
@@ -233,14 +233,14 @@ EJitStructFieldPass::run(Function &F, FunctionAnalysisManager &AM) {
           LI, gvPeriodMap_, periodConstFieldMap_, registry_, DL,
           freeDimAssumptions_,
           F.getName() == boundRootFunction_ ? &localWitnessPeriods_ : nullptr
-#ifdef EJIT_ASAN
+#ifdef EJIT_DSAN
               ,
-              asanCapture_ ? &PhiSource : nullptr,
-              asanCapture_ ? &PhiAssumed : nullptr
+              dsanCapture_ ? &PhiSource : nullptr,
+              dsanCapture_ ? &PhiAssumed : nullptr
 #endif
       );
     if (C) {
-#ifdef EJIT_ASAN
+#ifdef EJIT_DSAN
       if (!Absolute)
         // Folded through the witness path: Source was never filled by the
         // absolute attempt, so use the exported witness source and binding.

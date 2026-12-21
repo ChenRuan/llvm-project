@@ -69,7 +69,7 @@ public:
     return config_.enableRepresentativeSharing;
   }
   bool usesPgo() const { return config_.enablePgo; }
-  bool usesAsan() const { return config_.enableAsan; }
+  bool usesDsan() const { return config_.enableDsan; }
   void setOptimizationLevel(OptimizationLevel level);
   OptimizationLevel getOptimizationLevel() const;
 
