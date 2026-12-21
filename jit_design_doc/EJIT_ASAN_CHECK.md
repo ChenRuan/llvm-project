@@ -347,6 +347,14 @@ budget, completed sweeps, and the scans served. The live skip countdown
 and watchdog are per-core private state that only changes between
 scans, so they are not mirrored and not printed.
 
+Each core publishes its diagnostic row only on a scan. The reader accepts
+a row only if its sequence stays even and unchanged throughout the copy.
+After four unsuccessful attempts, the core line reports
+`rotation core=N snapshot=unavailable` and no partial row is used for
+in-flight progress. This does not mean the core has stopped scanning.
+The dump sums the atomic per-core check counters independently of row
+availability; it is not a simultaneous snapshot of all cores.
+
 ## Coverage and contract
 
 **Business immunity (the v4 contract).** An ASAN-mode version never

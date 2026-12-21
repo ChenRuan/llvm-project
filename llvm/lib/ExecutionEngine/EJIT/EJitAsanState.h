@@ -24,8 +24,8 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ExecutionEngine/EJIT/EJitAtomic.h"
 #include "llvm/ExecutionEngine/EJIT/EJitSharedPlatform.h"
-#include <atomic>
 #include <cstdint>
+#include <optional>
 #include <type_traits>
 
 // Entry-scan pacing, target-scoped definitions from the EJIT_ASAN_* CMake
@@ -175,11 +175,16 @@ struct EJitAsanSticky {
 // only change between scans, so a scan-time copy would always show them
 // reset.
 struct EJitAsanCellShadow {
-  // Seqlock discipline for the cross-core readers (rotation_status, dump):
-  // the owning core bumps the version (odd = writing) with release/acquire
-  // around the field copy, and a reader retries while the version is odd
-  // or changed. Fields stay plain — the version orders them.
   EJitAtomicU32 version;
+  EJitAtomicU32 active;
+  EJitAtomicU32 bound;
+  EJitAtomicU32 scans;
+  EJitAtomicU32 nextRank;
+  EJitAtomicU32 sweeps;
+  EJitAtomicU32 checks;
+};
+
+struct EJitAsanCellSnapshot {
   uint32_t active;
   uint32_t bound;
   uint32_t scans;
@@ -188,30 +193,39 @@ struct EJitAsanCellShadow {
   uint32_t checks;
 };
 
-// Seqlock read of one mirror row: retries while a writer holds the row or
-// rewrote it during the copy. The result is a consistent multi-field
-// snapshot for the diagnostics.
-inline EJitAsanCellShadow ejitAsanReadShadow(const EJitAsanCellShadow &D) {
-  EJitAsanCellShadow S{};
-  unsigned Tries = 4;
-  do {
+// Only the owning core publishes. If a reader observes any newer payload
+// store, its acquire also observes the preceding odd mark on recheck.
+inline void ejitAsanPublishShadow(EJitAsanCellShadow &D,
+                                  const EJitAsanCell &C) {
+  const uint32_t V = D.version.loadRelaxed();
+  D.version.storeRelaxed(V + 1);
+  D.active.storeRelease(C.active);
+  D.bound.storeRelease(C.bound);
+  D.scans.storeRelease(C.scans);
+  D.nextRank.storeRelease(C.nextRank);
+  D.sweeps.storeRelease(C.sweeps);
+  D.checks.storeRelease(C.checks);
+  D.version.storeRelease(V + 2);
+}
+
+// A diagnostic must not spin on a preempted writer or report a torn row.
+inline std::optional<EJitAsanCellSnapshot>
+ejitAsanReadShadow(const EJitAsanCellShadow &D) {
+  for (unsigned Try = 0; Try != 4; ++Try) {
     const uint32_t V1 = D.version.loadAcquire();
     if (V1 & 1u)
-      continue; // Mid-write; retry.
-    S.active = D.active;
-    S.bound = D.bound;
-    S.scans = D.scans;
-    S.nextRank = D.nextRank;
-    S.sweeps = D.sweeps;
-    S.checks = D.checks;
-    // Acquire fence: pairs with the writer's release fence so the plain
-    // field reads complete before the version recheck observes the bump.
-    std::atomic_thread_fence(std::memory_order_acquire);
+      continue;
+    EJitAsanCellSnapshot S;
+    S.active = D.active.loadAcquire();
+    S.bound = D.bound.loadAcquire();
+    S.scans = D.scans.loadAcquire();
+    S.nextRank = D.nextRank.loadAcquire();
+    S.sweeps = D.sweeps.loadAcquire();
+    S.checks = D.checks.loadAcquire();
     if (D.version.loadRelaxed() == V1)
       return S;
-  } while (--Tries);
-  // A continuously-writing core: return the last copy (diagnostic-only).
-  return S;
+  }
+  return std::nullopt;
 }
 
 struct EJitAsanState {

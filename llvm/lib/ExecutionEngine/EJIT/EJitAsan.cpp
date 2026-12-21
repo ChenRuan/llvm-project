@@ -269,21 +269,8 @@ extern "C" int32_t __ejit_asan_gate(uint32_t Slot) {
 #ifdef EJIT_FREESTANDING
   const uint32_t Core = EJitCoreId::current(); // Display mirror only.
 #endif
-  if (Core < EJIT_ASAN_MAX_CORES) {
-    EJitAsanCellShadow &D = gEJitAsanState.cellShadow[Core];
-    D.version.storeRelaxed(D.version.loadRelaxed() + 1); // odd: writing
-    // Release fence: the relaxed version store orders nothing by itself,
-    // so without this the plain field writes could hoist above the odd
-    // marker and a reader would copy new fields under the old version.
-    std::atomic_thread_fence(std::memory_order_release);
-    D.active = C.active;
-    D.bound = C.bound;
-    D.scans = C.scans;
-    D.nextRank = C.nextRank;
-    D.sweeps = C.sweeps;
-    D.checks = C.checks;
-    D.version.storeRelease(D.version.loadRelaxed() + 1); // even: stable
-  }
+  if (Core < EJIT_ASAN_MAX_CORES)
+    ejitAsanPublishShadow(gEJitAsanState.cellShadow[Core], C);
   return Rank;
 }
 
@@ -737,8 +724,9 @@ void EJitAsan::dump(VerifyYieldFn Yield, void *YieldCtx) const {
   // vs drift changes), and the drift observation volume.
   uint64_t EntryChecks = 0, EntryFoldedSites = 0, EntryDriftSites = 0,
            EntryDriftChanged = 0, EntryDriftChecks = 0;
+  // A single counter needs no row snapshot. A busy core still contributes.
   for (const auto &Raw : gEJitAsanState.cellShadow)
-    EntryChecks += ejitAsanReadShadow(Raw).checks;
+    EntryChecks += Raw.checks.loadRelaxed();
   const uint32_t Sites = gEJitAsanState.siteCounter.loadRelaxed();
   for (uint32_t Si = 0; Si < Sites && Si < EJIT_ASAN_MAX_SITES; ++Si) {
     if (!gEJitAsanState.sites[Si].published.loadAcquire())

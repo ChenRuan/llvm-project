@@ -26,9 +26,11 @@
 #include "llvm/Support/TargetSelect.h"
 #include "gtest/gtest.h"
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <set>
 #include <sstream>
+#include <thread>
 
 using namespace llvm;
 using namespace llvm::ejit;
@@ -506,47 +508,31 @@ TEST(EJitAsan, GateScansOnSkipCadenceAndRotatesRanks) {
 }
 
 TEST(EJitAsan, GateWatchdogToleratesMultiFunctionRoundRobin) {
-  // A round-robin over many functions must never trip the watchdog: the
-  // served function's countdown decrements are progress toward the next
-  // scan and clear it. Before the fix, (N-1)*(INTERVAL+1) bounced calls
-  // accumulated between two scans of the served function, so with the
-  // board knobs (INTERVAL=6400) any N >= 9 wedged rank rotation on rank 0
-  // forever (the handoff resets nextRank, so rank 1 was never served).
-  // The host TU compiles at INTERVAL=16, where the bounce volume between
-  // two scans is tiny — so the test pins the STARVATION PRECONDITION
-  // directly: pre-charge the watchdog to just under the threshold the way
-  // a slow board round-robin would have, then verify the decrement clears
-  // it and the schedule still completes scans of every rank.
-  if (EJIT_ASAN_WATCHDOG_CALLS == 0 || EJIT_ASAN_SCAN_INTERVAL == 0)
-    GTEST_SKIP() << "test assumes nonzero watchdog and interval";
+  // With the board's 6400-call interval, eight other functions bounce
+  // 51200 times before rank 1. Those calls must not evict an active slot.
+  constexpr unsigned N = 9;
+  if (EJIT_ASAN_MAX_SLOTS < N || EJIT_ASAN_WATCHDOG_CALLS < N ||
+      EJIT_ASAN_SCAN_INTERVAL == 0 || EJIT_ASAN_SCANS_PER_FUNCTION < 2)
+    GTEST_SKIP() << "requires nine slots and two scans before handoff";
   resetAsanBlob();
-  constexpr unsigned N = 16;
   uint32_t Slots[N];
   for (unsigned I = 0; I < N; ++I) {
     Slots[I] = ejitAsanClaimSlot("rr_" + std::to_string(I));
     ejitAsanSetSlotBound(Slots[I], 2);
   }
   EJitCoreId::setCurrentForTest(0);
-  unsigned Rank0 = 0, Rank1 = 0;
-  for (unsigned Round = 0; Round < 8192; ++Round) {
-    // Simulate the board's bounce-to-scan ratio: before each served
-    // countdown pass, charge the watchdog as if (N-1)*(INTERVAL+1) other
-    // functions had been called since the last scan — under the old code
-    // this alone force-rotates (and rank 1 is starved); with the fix the
-    // next served call's decrement clears it.
-    if (Round % N == 0)
+  EXPECT_EQ(__ejit_asan_gate(Slots[0]), 0);
+  for (unsigned Round = 0; Round < EJIT_ASAN_SCAN_INTERVAL; ++Round) {
+    for (unsigned I = 1; I < N; ++I)
+      EXPECT_EQ(__ejit_asan_gate(Slots[I]), -1);
+    // Exercise the near-trip case even on hosts with a short interval.
+    if (Round == 0)
       gEJitAsanHostCells[0].watchdog = EJIT_ASAN_WATCHDOG_CALLS - 1;
-    const int32_t R = __ejit_asan_gate(Slots[Round % N]);
-    if (R == 0)
-      ++Rank0;
-    else if (R == 1)
-      ++Rank1;
+    EXPECT_EQ(__ejit_asan_gate(Slots[0]), -1);
   }
-  // Every rank is served and the schedule keeps rotating; a wedged rank 0
-  // shows Rank1 == 0 (with the old code the pre-charge trips the watchdog
-  // on every cycle, rotating before rank 1 is ever scanned).
-  EXPECT_GT(Rank0, 0u);
-  EXPECT_GT(Rank1, 0u);
+  for (unsigned I = 1; I < N; ++I)
+    EXPECT_EQ(__ejit_asan_gate(Slots[I]), -1);
+  EXPECT_EQ(__ejit_asan_gate(Slots[0]), 1);
   EJitCoreId::resetForTest();
 }
 
@@ -2063,6 +2049,69 @@ TEST(EJitAsan, FullScopeProbeWatchesAnnotatedFields) {
   ejit_set_log_level(Level);
   EXPECT_NE(Verbose.find("DRIFT-DETAIL"), std::string::npos);
   EXPECT_NE(Verbose.find("first=0x9"), std::string::npos);
+}
+
+TEST(EJitAsan, BusyShadowIsUnavailableButChecksStillCount) {
+  resetAsanBlob();
+  auto &D = gEJitAsanState.cellShadow[0];
+  D.checks.storeRelaxed(17);
+  D.version.storeRelaxed(1); // Writer preempted with a partially updated row.
+  D.active.storeRelaxed(1);
+  EXPECT_FALSE(ejitAsanReadShadow(D));
+
+  EJitSharedTaskPool Pool;
+  EJitAsan Verifier;
+  const auto Level = ejit_get_log_level();
+  ejit_set_log_level(EJIT_LOG_INFO);
+  testing::internal::CaptureStdout();
+  EXPECT_EQ(ejit_asan_rotation_status(), EJIT_OK);
+  EXPECT_TRUE(Verifier.dumpNow(Pool));
+  const std::string Out = testing::internal::GetCapturedStdout();
+  ejit_set_log_level(Level);
+  resetAsanBlob();
+  EXPECT_NE(Out.find("rotation core=0 snapshot=unavailable"), std::string::npos);
+  EXPECT_EQ(Out.find("rotation core=0 slot="), std::string::npos);
+  EXPECT_NE(Out.find("entry_checks=17 "), std::string::npos);
+}
+
+TEST(EJitAsan, ConcurrentShadowReadsOnlyReturnCompleteScans) {
+  EJitAsanCellShadow D{};
+  auto Publish = [&](uint32_t N) {
+    EJitAsanCell C{};
+    C.active = 1;
+    C.bound = 2;
+    C.checks = N;
+    C.scans = N % 128;
+    C.nextRank = N % 2;
+    C.sweeps = N / 128;
+    ejitAsanPublishShadow(D, C);
+  };
+  Publish(1);
+  constexpr uint32_t Last = 100000;
+  std::atomic<bool> Start{false};
+  std::thread Writer([&] {
+    while (!Start.load(std::memory_order_acquire))
+      std::this_thread::yield();
+    for (uint32_t N = 2; N <= Last; ++N)
+      Publish(N);
+  });
+  Start.store(true, std::memory_order_release);
+  for (uint32_t I = 0; I < Last; ++I) {
+    const auto S = ejitAsanReadShadow(D);
+    if (!S)
+      continue;
+    if (!S->checks || S->active != 1 || S->bound != 2 ||
+        S->scans != S->checks % 128 || S->nextRank != S->checks % 2 ||
+        S->sweeps != S->checks / 128) {
+      ADD_FAILURE() << "Mixed scan snapshot: checks=" << S->checks
+                    << " scans=" << S->scans << " rank=" << S->nextRank;
+      break;
+    }
+  }
+  Writer.join();
+  const auto Final = ejitAsanReadShadow(D);
+  ASSERT_TRUE(Final);
+  EXPECT_EQ(Final->checks, Last);
 }
 
 TEST(EJitAsan, RotationStatusPrintsPerFunctionScanState) {
