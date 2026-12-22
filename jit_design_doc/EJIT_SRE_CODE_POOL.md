@@ -224,7 +224,7 @@ cmake -S llvm -B build-ejit-sre-pool \
 | `EJIT_SRE_CODE_POOL_PTNO` | 8 | 传给 `SRE_MemDbgAlloc` 的分区号 ptNo |
 | `EJIT_SRE_ENABLE_EX` | 随 `EJIT_SRE_CODE_POOL` | 关闭后代码仍走池，但不做权限翻转（bring-up/测量用） |
 | `EJIT_FIXED_CODE_POOL` | OFF | 固定区域代码池（**代码段**）：用链接脚本 `[__ejit_code_start, __ejit_code_end)`（段名 `.text.ejit`）替代 `SRE_MemDbgAlloc`，给 JIT 稳定地址（±128MiB 内直 `bl`/`adrp`）。写前 `enable_rw`（RX->RW）、finalize `enable_ex`（RW->RX）。需平台 `enable_rw`。仅在 `EJIT_SRE_CODE_POOL=ON` 时生效。详见 §14 |
-| `EJIT_FIXED_CODE_POOL_FOR_T1` | OFF | Online-PGO Tier-1（far 池）也固定化：预留区切两段，near（Baseline/Tier-2）用前段、far（Tier-1）用后段，摆脱 far 池对 `SRE_MemDbgAlloc` 的依赖。对半分（2MiB 粒度）。要求 `EJIT_SRE_CODE_POOL` 与 `EJIT_FIXED_CODE_POOL` 均 ON。详见 §14.4 |
+| `EJIT_FIXED_CODE_POOL_FOR_T1` | 通用 OFF，大端生产 preset ON | Online-PGO Tier-1（far 池）也固定化：预留区切两段，near（Baseline/Tier-2）用前段、far（Tier-1）用后段。对半分（2MiB 粒度）。要求 `EJIT_SRE_CODE_POOL` 与 `EJIT_FIXED_CODE_POOL` 均 ON。详见 §14.4 |
 
 平台接口（在 `EJitSrePlatform.cpp` 内**仅声明、不定义**，避免污染通用命名空间）：
 
@@ -629,9 +629,9 @@ peer 准备任一步失败（缺 `enable_rw` callback、`enable_rw`/`enable_ex` 
 
 ### 14.4 Tier-1 固定片（EJIT_FIXED_CODE_POOL_FOR_T1）
 
-**动机**：默认配置下 online-PGO Tier-1（far 池）走 `SRE_MemDbgAlloc` 动态申请，PGO 部署
-必须为 JIT 预留动态 debug 分区（ptNo=8）。开启本开关后 Tier-1 的代码池也从链接脚本预留
-的 `.text.ejit` 区域申请，整个 PGO 链路（T1 + T2/Baseline）不再依赖 `SRE_MemDbgAlloc`。
+**配置**：生产 preset `ejit-minimal-aarch64_be` 默认开启本开关。预留区满足分区条件时，
+online-PGO Tier-1（far 池）从 `.text.ejit` 后段分配，不再依赖 `SRE_MemDbgAlloc`。
+若需恢复动态分配（默认 ptNo=8），配置时显式传入 `-DEJIT_FIXED_CODE_POOL_FOR_T1=OFF`。
 
 **分区规则**（纯函数 `splitEjitFixedRegion`，near/far 两个 manager 各自独立调用同一函数
 推导，无共享状态，两个子区间永不重叠）：
@@ -669,9 +669,7 @@ peer 核须按 §14.3 的准备顺序对 `__profc_` 可写页 `enable_rw` 后才
 
 **容量指引**：宏 ON 缺省把 near 容量近似砍半（16M 区域 → near ~3 pool + far ~4 pool：
 usable ≈14M，扣除最多 2MiB 头部对齐 slack；对半向下取整到 2MiB，far 拿取整余量）。
-产品应按 T1/T2 实际代码量重新规划区域大小。生产 preset
-**不**自动开启本开关——容量对半是板级容量决策，须显式 opt-in（在 preset 或构建命令加
-`EJIT_FIXED_CODE_POOL_FOR_T1=ON`）。
+产品应按 T1/T2 实际代码量重新规划区域大小，尤其要确认前段能容纳全部 Baseline/Tier-2 代码。
 
 **板端验收清单**：
 
